@@ -66,11 +66,17 @@ def _rms(x: mx.array, weight: mx.array, eps: mx.array) -> mx.array:
 
 _EPS = {}
 
+# fp32-output RMSNorms (the 12288-wide mHC norm, q/k norms, final norms) through mx.fast.rms_norm:
+# same fp32 math, only the summation order differs (~4e-8 rel per norm). ~11% faster per layer on
+# an M5. False = the exact original path (bit-identical to the version checked against Sand AI's
+# torch layer).
+FAST_FP32_NORM = True
+
 
 def rms_norm(x: mx.array, weight: mx.array, eps: float = 1e-6, out_dtype=None) -> mx.array:
     """MAGI-2 RMSNorm: fp32 math, scale (weight + 1)."""
     od = x.dtype if out_dtype is None else out_dtype
-    if od == F32:
+    if od == F32 and FAST_FP32_NORM:
         # fused kernel: fp32 accumulation like _rms, only the summation order differs (~1e-7 rel);
         # 2x faster than _rms on the 12288-wide mHC norm
         return mx.fast.rms_norm(x, weight.astype(F32) + 1.0, eps)
