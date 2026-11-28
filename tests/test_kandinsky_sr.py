@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from shutter.adapters.kandinsky_sr import (CREATIVITY_TIMESTEPS, DEFAULT_TIMESTEPS, KandinskySRAdapter,
-                                           resolve_timestep)
+                                           resolve_tiles, resolve_timestep)
 from shutter.core.memory import GB
 from shutter.types import Job, JobRequest
 
@@ -86,6 +86,48 @@ def test_settings_for_reads_params_like_the_api_sends_them():
         a.settings_for(JobRequest(model=MODEL_ID, params={"upscale_factor": 3}))
 
 
+# ---- the fine tile knobs (no torch, no model)
+
+
+def test_resolve_tiles_returns_only_what_was_set():
+    assert resolve_tiles() == {}                                   # unset knobs keep the pipeline's defaults
+    assert resolve_tiles(tile_size=512) == {"tile_size": 512}
+    assert resolve_tiles(overlap=0.4, tile_batch_size=2) == {"overlap": 0.4, "tile_batch_size": 2}
+
+
+def test_resolve_tiles_refuses_beyond_the_pipeline_tile_logic():
+    for bad in (0, 240, 2064, 4096):                               # the honest 256..2048 window, whole 16s
+        with pytest.raises(ValueError, match="tile_size"):
+            resolve_tiles(tile_size=bad)
+    for bad in (260, 1032):
+        with pytest.raises(ValueError, match="multiple of 16"):
+            resolve_tiles(tile_size=bad)
+    for ov in (-0.1, 1.0, 2.0, "x"):
+        with pytest.raises(ValueError, match="overlap"):
+            resolve_tiles(overlap=ov)
+    for tb in (0, 5, 100, "x"):
+        with pytest.raises(ValueError, match="tile_batch_size"):
+            resolve_tiles(tile_batch_size=tb)
+
+
+def test_a_baked_folder_only_runs_the_tile_size_it_baked(tmp_path):
+    folder = _model_dir(tmp_path / "m")
+    (folder / "transformer" / "config.json").write_text(json.dumps({"baked_latent_size": 128}))
+    a = KandinskySRAdapter(MODEL_ID, folder, {})
+    assert a.tile_settings(JobRequest(model=MODEL_ID, params={"tile_size": 1024})) == {"tile_size": 1024}
+    assert a.tile_settings(JobRequest(model=MODEL_ID)) == {}        # unset: the pipeline's own default stands
+    with pytest.raises(ValueError, match="baked to 1024-pixel tiles"):
+        a.tile_settings(JobRequest(model=MODEL_ID, params={"tile_size": 512}))
+    # a folder whose config says nothing (an unbaked checkpoint): the range rules apply instead, and string
+    # values from the API are taken as numbers like everywhere else
+    b = KandinskySRAdapter(MODEL_ID, _model_dir(tmp_path / "plain"), {})
+    assert b.tile_settings(JobRequest(model=MODEL_ID, params={"tile_size": "512", "overlap": "0.4",
+                                                              "tile_batch_size": "2"})) \
+        == {"tile_size": 512, "overlap": 0.4, "tile_batch_size": 2}
+    with pytest.raises(ValueError, match="tile_batch_size"):
+        b.tile_settings(JobRequest(model=MODEL_ID, params={"tile_batch_size": 0}))
+
+
 # ---- one honest estimate, no rung ladder
 
 
@@ -136,6 +178,73 @@ def test_run_refuses_a_bad_strength_before_touching_torch(tmp_path):
     req = JobRequest(model=MODEL_ID, inputs={"image": str(src)}, params={"upscale_factor": 3})
     with pytest.raises(ValueError, match="upscale_factor"):
         a.run(Job(request=req), _ctx(tmp_path))
+
+
+def test_run_refuses_bad_tile_params_before_touching_torch(tmp_path, monkeypatch):
+    a = KandinskySRAdapter(MODEL_ID, _model_dir(tmp_path / "m"), {})
+    src = tmp_path / "in.png"
+    src.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)   # torch would change the message
+    for bad in ({"tile_size": 260}, {"tile_size": 4096}, {"overlap": 1.0},
+                {"tile_batch_size": 0}, {"tile_batch_size": 9}):
+        req = JobRequest(model=MODEL_ID, inputs={"image": str(src)}, params=bad)
+        with pytest.raises(ValueError, match=list(bad)[0]):
+            a.run(Job(request=req), _ctx(tmp_path))
+
+
+def test_run_passes_the_tile_knobs_to_the_pipeline(tmp_path, monkeypatch):
+    """params.tile_size / overlap / tile_batch_size reach pipe(...) and come back in the result; knobs the
+    request left out are not passed, so the pipeline's own defaults stand. torch and the pipeline family are
+    stood in — the assertions are about what the adapter asks for, not about running the model."""
+    import sys
+    from contextlib import nullcontext
+    from types import ModuleType, SimpleNamespace
+
+    class FakeDtype:
+        pass
+
+    fake_torch = SimpleNamespace(dtype=FakeDtype, float32=FakeDtype(),
+                                 device=lambda spec: SimpleNamespace(type="cpu"),
+                                 backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+                                 inference_mode=nullcontext)
+    monkeypatch.setattr("shutter.adapters.kandinsky_sr._require_torch_stack", lambda: fake_torch)
+    seen = {}
+
+    class FakeImage:
+        size = (256, 128)
+
+        def save(self, path):
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    class FakePipe:
+        @classmethod
+        def from_pretrained(cls, path, dtype=None):
+            return cls()
+
+        def to(self, device):
+            return self
+
+        def __call__(self, image, **kw):
+            seen.clear()
+            seen.update(kw)
+            return SimpleNamespace(images=[FakeImage()])
+
+    fake_family = ModuleType("shutter.families.kandinsky_sr")    # run imports the family at call time
+    fake_family.KandinskyImageSRPipeline = FakePipe
+    monkeypatch.setitem(sys.modules, "shutter.families.kandinsky_sr", fake_family)
+
+    src = tmp_path / "in.png"
+    src.write_bytes(b"\x89PNG\r\n\x1a\n")
+    a = KandinskySRAdapter(MODEL_ID, _model_dir(tmp_path / "m"), {})
+    res = a.run(Job(request=JobRequest(model=MODEL_ID, inputs={"image": str(src)},
+                                       params={"tile_size": 512, "overlap": 0.4, "tile_batch_size": 2})),
+                _ctx(tmp_path))
+    assert seen == {"upscale_factor": 2, "one_step_t": 0.15, "tile_size": 512, "overlap": 0.4,
+                    "tile_batch_size": 2}
+    assert res["tile_size"] == 512 and res["overlap"] == 0.4 and res["tile_batch_size"] == 2
+    res2 = a.run(Job(request=JobRequest(model=MODEL_ID, inputs={"image": str(src)})), _ctx(tmp_path))
+    assert seen == {"upscale_factor": 2, "one_step_t": 0.15}
+    assert "tile_size" not in res2 and "overlap" not in res2 and "tile_batch_size" not in res2
 
 
 # ---- the catalog entry
