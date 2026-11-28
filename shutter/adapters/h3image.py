@@ -68,6 +68,24 @@ def reference_paths(request: JobRequest) -> list[str]:
     return paths
 
 
+def machine_info() -> dict[str, Any]:
+    """Chip, GPU cores, macOS and MLX version: in every result, so a bad picture can be traced to the Mac it ran on."""
+    import platform
+    out: dict[str, Any] = {"macos": platform.mac_ver()[0]}
+    try:
+        from shutter.core.chip import chip_info
+        ci = chip_info()
+        out.update(chip=ci.get("name"), gpu_cores=ci.get("gpu_cores"))
+    except Exception:
+        pass
+    try:
+        from importlib.metadata import version
+        out["mlx"] = version("mlx")
+    except Exception:
+        pass
+    return out
+
+
 def image_tokens(h: int, w: int) -> int:
     return (h // 32) * (w // 32)
 
@@ -265,7 +283,9 @@ class H3ImageAdapter(ZImageAdapter):
 
         def save(i: int, seed: int, img) -> None:
             p = self.image_path(out_path, seeds, i)
-            p.write_bytes(png_bytes(img))
+            tmp = p.with_name(f".{p.name}.part")
+            tmp.write_bytes(png_bytes(img))
+            tmp.replace(p)                        # never a half-written PNG under the final name
             outputs.append(str(p))
 
         pipe.generate(s, rid, on_image=save)
@@ -282,6 +302,7 @@ class H3ImageAdapter(ZImageAdapter):
                   "variant": "minimax-h3-image", "notes": s.notes}
         if s.images:
             result["references"] = len(s.images)
+        result["machine"] = machine_info()
         result["texture_fix"] = s.texture.describe() if s.texture is not None else None
         if pipe.steer_stats:
             # measured mean projection before the shift vs the table's plain-run value: shows the table fits this build

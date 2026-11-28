@@ -107,6 +107,21 @@ class TorchRandn:
         return out
 
 
+class BrokenOutput(RuntimeError):
+    """The numbers went bad on this Mac (NaN / infinity): nothing is saved instead of a garbled picture."""
+
+    plain = True        # engine.plain_error shows the message as it is
+
+
+def check_finite(a, what: str) -> None:
+    """Raise BrokenOutput when `a` (mx.array or numpy) holds NaN or infinity, with how much of it is bad."""
+    arr = np.asarray(a, dtype=np.float32)
+    bad = ~np.isfinite(arr)
+    if bad.any():
+        raise BrokenOutput(f"{what} has {bad.mean() * 100:.1f}% invalid values (NaN or infinity): the picture would "
+                           "come out garbled, so it was not saved. Please report this with your Mac model.")
+
+
 def torch_randn(seed: int, n: int) -> np.ndarray:
     """`torch.manual_seed(seed); torch.randn(n)` on the CPU, in numpy."""
     return TorchRandn(seed).randn(n)
@@ -501,6 +516,7 @@ class H3ImagePipeline:
                     self.report(0.08 + 0.84 * done / total,
                                 f"step {done} of {total}" if len(seeds) == 1 else
                                 f"image {seeds.index(seed) + 1} of {len(seeds)}, step {k + 1} of {steps}")
+                check_finite(lat, f"the image model's result (seed {seed})")
                 latents_out.append(lat)
         finally:
             release()
@@ -513,8 +529,9 @@ class H3ImagePipeline:
         images = []
         for i, (seed, lat) in enumerate(zip(seeds, latents_out)):
             self.check()
-            img = vae.decode(lat, check=self.check)
-            img = (np.array(img) * 255).round().astype(np.uint8)
+            img = np.array(vae.decode(lat, check=self.check))
+            check_finite(img, f"the decoded picture (seed {seed})")
+            img = (img * 255).round().astype(np.uint8)
             images.append(img)
             if on_image:
                 on_image(i, seed, img)

@@ -186,6 +186,8 @@ def plain_error(e: BaseException, name: str = "", loading: bool = False) -> str:
         return "A part of the engine is missing. Restart Shuttrr; if it keeps happening, reinstall it."
     if isinstance(e, PermissionError):
         return f"Shuttrr may not read {name or 'this model'}'s files. Check the folder's permissions."
+    if getattr(e, "plain", False) and str(e).strip():
+        return str(e).strip()           # an error class written for people (e.g. h3image BrokenOutput)
     if type(e) in (ValueError, SubmitError) and str(e).strip():
         return str(e).strip()           # raised on purpose with a sentence for people (bad input, wrong model)
     if loading:
