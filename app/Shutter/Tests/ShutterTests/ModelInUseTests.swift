@@ -21,4 +21,11 @@ final class ModelInUseTests: XCTestCase {
         XCTAssertFalse(old.isInUse)
         XCTAssertTrue(old.isLoaded)
     }
+
+    func testTaskReadsTheUpscaleTaskAndStaysEmptyForTheRest() throws {
+        let up = try decode(#"{"id":"kandinsky-imagesr-2.0","kind":"image","task":"image-upscale"}"#)
+        XCTAssertEqual(up.task, "image-upscale")
+        let plain = try decode(#"{"id":"z-image-6bit","kind":"image"}"#)
+        XCTAssertEqual(plain.task, "")
+    }
 }

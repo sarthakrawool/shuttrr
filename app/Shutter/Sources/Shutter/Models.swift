@@ -356,6 +356,8 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
     var id: String = ""
     var family: String = ""
     var kind: String = ""
+    /// "image-upscale" for upscalers (Kandinsky ImageSR 2.0); "" for every other model.
+    var task: String = ""
     var dir: String = ""
     var installed: Bool = false
     /// not_loaded, loading, waiting_for_memory, loaded, in_use (a request runs on it now; 0.3.1)
@@ -385,7 +387,7 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, family, kind, dir, installed, state, waiting, name
+        case id, family, kind, task, dir, installed, state, waiting, name
         case loadedBytes = "loaded_bytes"
         case loadRequest = "load_request"
         case loadError = "load_error"
@@ -400,6 +402,7 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
         id = c.value(.id, "")
         family = c.value(.family, "")
         kind = c.value(.kind, "")
+        task = c.value(.task, "")
         dir = c.value(.dir, "")
         installed = c.value(.installed, false)
         state = c.value(.state, "")
