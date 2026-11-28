@@ -1,6 +1,8 @@
 """Kandinsky ImageSR 2.0: the adapter's rules and honest estimate, the catalog entry, and a /v1/jobs
 round-trip with the run monkeypatched. Nothing here needs torch, the 10.5 GB weights or the network; the tests
-that import the vendored PyTorch pipeline skip when torch is not installed.
+that import the vendored PyTorch pipeline skip when torch is not installed, and the two that drive the HTTP
+server skip when starlette (Shuttrr's own dev dependency) is not installed — both hold the same assertions
+wherever the dependency is there.
 """
 
 from __future__ import annotations
@@ -184,6 +186,7 @@ def engine(tmp_path, monkeypatch):
 
 
 def test_jobs_roundtrip_with_a_stood_in_run(tmp_path, engine, monkeypatch):
+    pytest.importorskip("starlette")                                   # the server stack is shutter's dev dep
     import numpy as np
     from starlette.testclient import TestClient
 
@@ -213,6 +216,7 @@ def test_jobs_roundtrip_with_a_stood_in_run(tmp_path, engine, monkeypatch):
 def test_jobs_roundtrip_reports_a_clear_failure(tmp_path, engine):
     """A bad upscale_factor fails the job with the adapter's sentence (no torch, no model needed): the error
     travels the normal failure path, plain for people."""
+    pytest.importorskip("starlette")
     from starlette.testclient import TestClient
 
     from shutter.server.api import create_app
