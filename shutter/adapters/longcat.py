@@ -106,6 +106,13 @@ SPLIT_TIME = 1.023             # +2.3% per block (prof5)
 STAGED_TIME = 1.020            # split + FFN 4: 3.52 vs 3.451 s/block
 VAE_DECODE_ALONE_GB = 13.8     # fp32 tile-64 decode with nothing else resident (vae2)
 STREAM_PREP_GB = 8.5           # MLX peak of the prep stage (prompt + audio encode) with streaming, measured stream_tight 480p
+# Streaming rungs, measured 2026-11-29 (Mac Studio 64 GB, 0.3.6, 480x832x93, 8 steps, fp32 VAE tile 64, stream_wide):
+# stage MLX peaks prep 4.0 / encode 8.4 / denoise 7.06 / decode 13.16 GB, process peak 14.6 GB. The window's blocks
+# are MLX slabs (SlotStreamer), counted inside the denoise peak (3.66 GB for 8 groups), and gone by the decode.
+STREAM_WORK_GB_480 = 3.15      # denoise activations at 37,440 tokens: 7.06 - 3.66 (window) - 0.25 (non-block)
+STREAM_WORK_TOKENS = 37_440
+STREAM_DECODE_GB = 13.16       # decode stage MLX peak with streaming (non-block tensors included)
+STREAM_DECODE_720_EXTRA_GB = 0.9   # catalog stream_tight peaks 12.9 (480x832) -> 13.8 GB (704x1312), same 93 frames
 VAE_DECODE_ALONE_BF16_GB = 7.1
 DIT_GB = 18.0                  # 8-bit DiT weights (REPORT.md memory table)
 LORA_GB = 2.52                 # one LoRA (bf16), the one LC_LORA_SWAP keeps
@@ -485,15 +492,23 @@ def estimate_rung(plan: RenderPlan, rung_id: str, *, resident_bytes: Optional[in
     plain = not plan.room_lock and not plan.vae_bf16 and plan.crop is None
     notes = []
     if measured and plain and measured.get("peak_bytes"):
-        peak_gb = measured["peak_bytes"] / GB + PROCESS_OVER_MLX_GB + host_gb
+        # a measured MLX peak already holds the streamed window (MLX slabs): nothing to add for it
+        peak_gb = measured["peak_bytes"] / GB + PROCESS_OVER_MLX_GB
         notes.append("measured")
     elif rung_id == "split":
         peak_gb -= SPLIT_SAVING_GB
     elif rung_id == "staged":
         peak_gb = max(peak_gb - STAGED_SAVING_GB, decode_gb)
     elif win:
-        step = peak_gb - STAGED_SAVING_GB - dit_gb - lora_gb + nonblock_gb + group_gb
-        peak_gb = max(step, decode_gb + nonblock_gb) + host_gb
+        # calibrated 2026-11-29: the window's blocks are MLX slabs held during the denoise only, so they add to the
+        # step, not to the decode (the old max(step, decode) + window over-counted ~3.7 GB at 480p, and its step,
+        # derived from the whole-tree peak, ~5.7 GB)
+        work = STREAM_WORK_GB_480 * (plan.tokens / STREAM_WORK_TOKENS)
+        step = work + nonblock_gb + host_gb + PROCESS_OVER_MLX_GB
+        a_tok, b_tok = MEASURED["p480"]["tokens"], MEASURED["full"]["tokens"]
+        dec = STREAM_DECODE_GB + STREAM_DECODE_720_EXTRA_GB * max(0.0, (plan.tokens - a_tok) / (b_tok - a_tok))
+        decode = (dec * (VAE_DECODE_ALONE_BF16_GB / VAE_DECODE_ALONE_GB) if plan.vae_bf16 else dec) + PROCESS_OVER_MLX_GB
+        peak_gb = max(step, decode)
     if n_segments > 1:
         peak_gb += kv_cache_bytes(plan) / GB
         notes.append(f"+{kv_cache_bytes(plan) / GB:.1f} GB continuation KV cache")
