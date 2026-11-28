@@ -83,3 +83,16 @@ def moe_weights(seed: int = 0) -> dict:
 
 def stream_input(L: int, seed: int = 1) -> mx.array:
     return (mx.random.normal((L, 4, HID), key=mx.random.key(seed))).astype(BF16)
+
+
+def dense_weights(seed: int = 0) -> dict:
+    """Multimodal dense layer (0, 1, 38, 39): per-modality attention, norms and SwiGLU7 MLP."""
+    k = mx.random.split(mx.random.key(seed), 4)
+    w = attn_weights(k[0], nm=3)
+    w.update({
+        "mlp.pre_norm.weight": _bf((3 * HID,), 0.1, k[1]),
+        "mlp.up_gate_proj.weight": _bf((3 * 2 * 8192, HID), 0.02, k[2]),
+        "mlp.down_proj.weight": _bf((3 * HID, 8192), 0.02, k[3]),
+    })
+    mx.eval(list(w.values()))
+    return w

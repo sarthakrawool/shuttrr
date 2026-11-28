@@ -16,7 +16,7 @@ import mlx.core as mx
 import numpy as np
 
 from shutter.families.magi2 import model as cur
-from shutter.families.magi2.bench.synth import moe_weights, stream_input
+from shutter.families.magi2.bench.synth import dense_weights, moe_weights, stream_input
 
 
 def load_mod(path):
@@ -52,10 +52,11 @@ def main(argv=None):
     ap.add_argument("--layer", type=int, default=0, help="also time layer_forward on this many tokens")
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--only", default="moe,mlp")
+    ap.add_argument("--dense", action="store_true", help="multimodal dense layer instead of MoE")
     a = ap.parse_args(argv)
     mx.set_cache_limit(1 << 30)
     t0 = time.time()
-    w = moe_weights(0)
+    w = dense_weights(0) if a.dense else moe_weights(0)
     print(f"weights {time.time() - t0:.1f}s, active {mx.get_active_memory() / 2**30:.2f} GB", flush=True)
     mods = [("cur", cur)]
     if a.base:
@@ -69,9 +70,9 @@ def main(argv=None):
         cfg = m.MoEConfig()
         seg = m.Segments((C - 600, 400, 200))
         pieces = seg.in_chunk(0, C)
-        spec = m.LayerSpec(5, False, True)
+        spec = m.LayerSpec(0, True, False) if a.dense else m.LayerSpec(5, False, True)
         res = {}
-        if "moe" in only:
+        if "moe" in only and not a.dense:
             mi = x  # moe input stands in for split_linear output
             res["moe"] = timeit(lambda: m.moe_forward(w, mi, cfg), a.reps)
             outs.setdefault("moe", {})[name] = m.moe_forward(w, mi, cfg)

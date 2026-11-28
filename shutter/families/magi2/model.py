@@ -178,13 +178,15 @@ def build_rope(video_thw: Tuple[int, int, int], audio_len: int, text_len: int, b
 
 
 @mx.compile
+def _rope(x1, x2, c, s):
+    return (x1 * c - x2 * s).astype(BF16), (x2 * c + x1 * s).astype(BF16)
+
+
 def apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-    """x: [L, H, D] fp32; cos/sin [L, 48] -> non-interleaved rotary on the first 96 dims."""
+    """x: [L, H, D] fp32; cos/sin [L, 48] -> non-interleaved rotary on the first 96 dims, bf16 out."""
     d = cos.shape[-1]
-    c = cos[:, None, :]
-    s = sin[:, None, :]
-    x1, x2, rest = x[..., :d], x[..., d:2 * d], x[..., 2 * d:]
-    return mx.concatenate([x1 * c - x2 * s, x2 * c + x1 * s, rest], axis=-1)
+    a, b = _rope(x[..., :d], x[..., d:2 * d], cos[:, None, :], sin[:, None, :])
+    return mx.concatenate([a, b, x[..., 2 * d:].astype(BF16)], axis=-1)
 
 
 # --------------------------------------------------------------------------------------------
@@ -224,21 +226,34 @@ def mhc_coeffs(w: Dict[str, mx.array], s: mx.array, which: str, pieces, num_mod:
                        w[f"mhc_bias_post_{which}"], w[f"mhc_alpha_res_{which}"], w[f"mhc_bias_res_{which}"])
 
 
+# Inside mx.compile, slicing or reshaping an input stops elementwise fusion (the sliced value is
+# materialised first, e.g. a whole fp32 copy of the streams). So the callers below pass views and
+# the compiled bodies are pure broadcasting elementwise math: same ops, same rounding, 3-4x faster.
+
+
 @mx.compile
+def _mhc_pre(h0, h1, h2, h3, s0, s1, s2, s3):
+    return (h0.astype(F32) * s0.astype(F32) + h1.astype(F32) * s1.astype(F32)
+            + h2.astype(F32) * s2.astype(F32) + h3.astype(F32) * s3.astype(F32)).astype(BF16)
+
+
 def mhc_pre(h_pre: mx.array, s: mx.array) -> mx.array:
-    h = h_pre.astype(F32)
-    sf = s.astype(F32)
-    return (h[:, 0:1] * sf[:, 0] + h[:, 1:2] * sf[:, 1] + h[:, 2:3] * sf[:, 2] + h[:, 3:4] * sf[:, 3]).astype(BF16)
+    """sum_j h_pre[:, j] * s[:, j] in fp32 -> [C, 3072] bf16."""
+    return _mhc_pre(h_pre[:, 0:1], h_pre[:, 1:2], h_pre[:, 2:3], h_pre[:, 3:4], s[:, 0], s[:, 1], s[:, 2], s[:, 3])
 
 
 @mx.compile
+def _mhc_post(s0, s1, s2, s3, out, hp, h0, h1, h2, h3):
+    # s_j, out: [C, 1, D]; hp, h_j: [C, 4, 1]
+    mixed = (h0.astype(F32) * s0.astype(F32) + h1.astype(F32) * s1.astype(F32)
+             + h2.astype(F32) * s2.astype(F32) + h3.astype(F32) * s3.astype(F32))
+    return (mixed + hp.astype(F32) * out.astype(F32)).astype(BF16)
+
+
 def mhc_post(s: mx.array, out: mx.array, h_post: mx.array, h_res: mx.array) -> mx.array:
-    hr = h_res.astype(F32)[:, :, :, None]  # [C, 4, 4, 1]
-    sf = s.astype(F32)                    # [C, 4, 3072]
-    # 4x4 mixing written as 4 broadcast terms so compile fuses it into one elementwise kernel
-    mixed = (hr[:, :, 0] * sf[:, 0:1] + hr[:, :, 1] * sf[:, 1:2]
-             + hr[:, :, 2] * sf[:, 2:3] + hr[:, :, 3] * sf[:, 3:4])
-    return (mixed + h_post.astype(F32)[:, :, None] * out.astype(F32)[:, None, :]).astype(BF16)
+    """new streams [C, 4, D]: s'_i = sum_j h_res[:, i, j] s_j + h_post[:, i] * out (fp32 math)."""
+    return _mhc_post(s[:, 0:1], s[:, 1:2], s[:, 2:3], s[:, 3:4], out[:, None, :], h_post[:, :, None],
+                     h_res[:, :, 0:1], h_res[:, :, 1:2], h_res[:, :, 2:3], h_res[:, :, 3:4])
 
 
 # --------------------------------------------------------------------------------------------
@@ -257,12 +272,21 @@ class MoEConfig:
 
 
 @mx.compile
+def _moe_combine6(y0, y1, y2, y3, y4, y5, p0, p1, p2, p3, p4, p5):
+    acc = y0.astype(F32) * p0
+    for yk, pk in ((y1, p1), (y2, p2), (y3, p3), (y4, p4), (y5, p5)):
+        acc = acc + yk.astype(F32) * pk
+    return acc.astype(BF16)
+
+
 def _moe_combine(y, probs):
-    """sum_k y[:, k] * probs[:, k] in fp32 (left to right, same rounding as ``.sum(axis=1)``)."""
-    yf = y.astype(F32)
-    acc = yf[:, 0] * probs[:, 0:1]
-    for k in range(1, y.shape[1]):
-        acc = acc + yf[:, k] * probs[:, k:k + 1]
+    """sum_k y[:, k] * probs[:, k] in fp32, left to right (same rounding as ``.sum(axis=1)``)."""
+    K = y.shape[1]
+    if K == 6:
+        return _moe_combine6(*(y[:, k] for k in range(6)), *(probs[:, k:k + 1] for k in range(6)))
+    acc = y[:, 0].astype(F32) * probs[:, 0:1]
+    for k in range(1, K):
+        acc = acc + y[:, k].astype(F32) * probs[:, k:k + 1]
     return acc.astype(BF16)
 
 
@@ -385,12 +409,13 @@ def layer_forward(
     nh, hd = 24, 128
     sinks = w["attention.sinks"].reshape(-1)
     # phase A: q, k, v, gate for every token (chunked)
-    qs, ks, vs, gs = [], [], [], []
+    qs, ks, vs, gs, hps, hrs = [], [], [], [], [], []
     for a in range(0, L, chunk):
         b = min(L, a + chunk)
         pieces = seq.seg.in_chunk(a, b)
         s = seq.s[a:b]
-        h_pre, _, _ = mhc_coeffs(w, s, "attn", pieces, nm)
+        h_pre, h_post, h_res = mhc_coeffs(w, s, "attn", pieces, nm)
+        hps.append(h_post), hrs.append(h_res)  # tiny; reused after attention
         x = mhc_pre(h_pre, s)
         if dbg is not None:
             dbg.setdefault("attn_in", []).append(x)
@@ -403,10 +428,10 @@ def layer_forward(
         v = qkv[:, 6144:].reshape(c, nh, hd)
         q = mod_norm(q, w["attention.q_norm.weight"], pieces, nm, out_dtype=F32)
         k = mod_norm(k, w["attention.k_norm.weight"], pieces, nm, out_dtype=F32)
-        q = apply_rope(q, seq.cos[a:b], seq.sin[a:b]).astype(BF16)
-        k = apply_rope(k, seq.cos[a:b], seq.sin[a:b]).astype(BF16)
+        q = apply_rope(q, seq.cos[a:b], seq.sin[a:b])
+        k = apply_rope(k, seq.cos[a:b], seq.sin[a:b])
         qs.append(q), ks.append(k), vs.append(v), gs.append(g)
-        mx.eval(qs[-1], ks[-1], vs[-1], gs[-1])
+        mx.eval(qs[-1], ks[-1], vs[-1], gs[-1], hps[-1], hrs[-1])
         if check:
             check()
     q = mx.concatenate(qs, 0).transpose(1, 0, 2)[None]
@@ -432,11 +457,11 @@ def layer_forward(
     g = mx.concatenate(gs, 0)
     # phase C: rest of the layer (chunked)
     outs = []
-    for a in range(0, L, chunk):
+    for ci, a in enumerate(range(0, L, chunk)):
         b = min(L, a + chunk)
         pieces = seq.seg.in_chunk(a, b)
         s = seq.s[a:b]
-        _, h_post, h_res = mhc_coeffs(w, s, "attn", pieces, nm)
+        h_post, h_res = hps[ci], hrs[ci]
         o = _gate_attn(attn[a:b], g[a:b]).reshape(b - a, nh * hd)
         o = mod_linear(o, w["attention.linear_proj.weight"], pieces, nm)
         if dbg is not None:
