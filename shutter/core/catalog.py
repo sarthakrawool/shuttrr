@@ -286,7 +286,7 @@ def preset_for(model_id: str, total_bytes: int) -> dict[str, Any]:
             "This Mac has under 24 GB of memory, so Shuttrr uses Lowest memory and the half-size final decode.",
             "The half-size decode is not bit-identical to the full one (a 46.6 dB match).",
         ]
-    elif entry.get("kind") == "image" and 0 < total_bytes < SMALL_MAC_BYTES:
+    elif entry.get("kind") == "image" and not entry.get("no_rungs") and 0 < total_bytes < SMALL_MAC_BYTES:
         out["notes"] = [f"This Mac has under {SMALL_MAC_BYTES // GB} GB of memory, so in Fast mode pictures use the "
                         "lowest memory step (the model is read from the SSD as it runs; the same picture, a little "
                         "slower), which leaves room for your other apps."]
@@ -349,6 +349,12 @@ def _wan_estimates(shape: dict[str, Any], variant: str, h: int, w: int, f: int,
 
 def _image_estimates(model_id: str, h: int, w: int) -> dict[str, int]:
     """Engine memory estimate (bytes) per memory step for an image model, before it is downloaded."""
+    if CATALOG[model_id].get("adapter") == "kandinsky-sr":
+        from shutter.adapters.kandinsky_sr import KandinskySRAdapter
+        from shutter.types import JobRequest
+        # no memory steps: one honest peak, reported as the whole-model step (its only one)
+        est = KandinskySRAdapter(model_id, Path("/nonexistent"), {}).estimate(JobRequest(model=model_id))
+        return {"resident": int(est.peak)}
     from shutter.adapters.h3image import H3ImageAdapter
     from shutter.adapters.zimage import ZImageAdapter
     from shutter.types import JobRequest
@@ -534,6 +540,41 @@ CATALOG["minimax-h3-image-8bit"] = {
                          "style, soft studio lighting", "width": 512, "height": 640, "seed": 42},
 }
 AUDIO_FRAMES_PER_S = 44100 / 2048
+
+# Kandinsky ImageSR 2.0 (photo upscaling; shutter/adapters/kandinsky_sr.py, pipeline vendored from
+# kandinskylab/kandinsky-image-sr into shutter/families/kandinsky_sr, MIT licence). The official repo is downloaded
+# as is, no conversion. It runs on PyTorch/MPS, not MLX: torch, diffusers and accelerate deliberately stay out of
+# `needs` (bootstrap.sh pip-installs and imports every entry on every Mac, which would ship ~2 GB of ML stack to
+# everyone) — a request without them fails with the command that installs them. Measured on the 16 GB M5 with the
+# engine running, fp16 on mps: 9.70 GiB process peak (the Metal budget there is about 10.7 GiB: close other apps).
+# bf16 measured 3.5x slower on mps (292 s per 1024 px tile against 84 s), so the adapter defaults to fp16.
+# The one measured run x2'd a 2000x1337 photo to 2674x4000; its size is the entry's default so the fit says
+# "measured" everywhere. x4 costs the same peak per tile (docs/KANDINSKY-SR.md).
+_KANDINSKY_M5 = {"date": "2026-11-28", "mac": "MacBook Pro M5 (Mac17,2)", "memory_gb": 16, "chip": "Apple M5",
+                 "gpu_cores": 10, "frames": 1, "steps": 1}
+KANDINSKY_SR_CHECKED = [
+    dict(_KANDINSKY_M5, size="2674x4000", peaks_gb={"resident": 9.70}, seconds={"resident": 1080},
+         note="x2 of a 2000x1337 photo in float16 on mps: 18 min (84 s per 1024 px tile; the model load adds 54 s). "
+              "On a 16 GB Mac the Metal budget is about 10.7 GiB, so close other apps. The t is the model's own "
+              "calibrated x2 value; x4 takes the same peak per tile"),
+]
+CATALOG["kandinsky-imagesr-2.0"] = {
+    "name": "Kandinsky ImageSR 2.0",
+    "summary": "Makes a photo bigger and sharper: twice or four times its size in one pass. Give it a picture.",
+    "kind": "image", "adapter": "kandinsky-sr", "family": "kandinsky-sr", "variant": "kandinsky-imagesr-2.0",
+    "repo": "kandinskylab/Kandinsky-ImageSR-2.0", "folder": "Kandinsky-ImageSR-2.0",
+    "size_gb": 10.5, "min_memory_gb": 16, "min_total_gb": 16,
+    "needs": ["huggingface_hub>=0.34", "Pillow"],
+    "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors.index.json",
+                    "vae/diffusion_pytorch_model.safetensors"],
+    "checked_on": KANDINSKY_SR_CHECKED,
+    # the output size of the measured x2 run (the fit classifier and the time line quote measured numbers at
+    # this size); steps 1: the model is a single flow step, which is why the row carries no sample
+    "image_default_size": (2674, 4000), "image_default_steps": 1,
+    # no memory steps: the whole model is in memory for the job and freed when it ends, so the image-kind
+    # preset note about the SSD-streaming step would be wrong here
+    "no_rungs": True,
+}
 
 
 def is_audio(model_id: str) -> bool:
