@@ -153,6 +153,9 @@ def _runs(entries, max_gap: int = 1 << 20, max_run: int = 0):
     return runs
 
 
+_MAX_SLAB = 1536 << 20
+
+
 def iter_nocache(path: str, keep=None, batch_bytes: int = 0):
     """Yield {name: mx.array} for the tensors ``keep(name)`` selects, read straight into page-aligned MLX slabs.
 
@@ -160,10 +163,12 @@ def iter_nocache(path: str, keep=None, batch_bytes: int = 0):
     (an unaligned per-tensor read would go through it). Tensors are zero-copy views of the slab when their offset
     suits their dtype (any file whose data offsets are dtype aligned; stfile layout always is), else copies.
     Works for any safetensors file, aligned layout or not; tensors ``keep`` rejects are never read (gaps over 1 MB
-    are skipped). With ``batch_bytes`` the tensors come in several dicts of about that size (each its own slab),
-    so a caller can convert/drop them batch by batch."""
+    are skipped). The tensors come in dicts of about ``batch_bytes`` (default and maximum 1.5 GiB; each its own
+    slab, since MLX slices with int32 offsets), so a caller can also convert/drop them batch by batch."""
     import mlx.core as mx
 
+    # MLX indexes with int32: keep every slab under 2 GiB (the Wan VAE decoder alone is 2.1 GB)
+    batch_bytes = min(batch_bytes or _MAX_SLAB, _MAX_SLAB)
     base, header = read_header(path)
     header.pop("__metadata__", None)
     ents = sorted(((k, base + v["data_offsets"][0], base + v["data_offsets"][1]) for k, v in header.items()
@@ -188,6 +193,8 @@ def iter_nocache(path: str, keep=None, batch_bytes: int = 0):
             for r in runs:
                 fs = r[1] - r[1] % PAGE
                 fe = r[2] + (-r[2]) % PAGE
+                if fe - fs >= 2**31:
+                    raise ValueError(f"{path}: a tensor over 2 GiB cannot be one MLX slab view")
                 spans.append((r, fs, total))
                 total += fe - fs
             slab = mx.zeros((total,), dtype=mx.uint8)

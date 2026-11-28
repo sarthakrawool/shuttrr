@@ -88,7 +88,7 @@ def load_vae_decoder(path: Path, bf16: bool = False):
     import mlx.core as mx
 
     from shutter.families.wan.model.vae22 import Wan22VAEDecoder
-    from .stfile import iter_nocache
+    from .stfile import iter_nocache, load_nocache
 
     def keep(k):
         return not k.startswith(("encoder.", "conv1."))
@@ -102,7 +102,7 @@ def load_vae_decoder(path: Path, bf16: bool = False):
             w.update(conv)
             del part
     else:
-        w = next(iter(iter_nocache(str(path), keep)), {})
+        w = load_nocache(str(path), keep)
     vae.load_weights(list(w.items()), strict=False)
     mx.eval(vae.parameters())
     return vae
@@ -148,22 +148,28 @@ def _pre_adapter_chunked(aw, vt, at, text_rows, t_video: float, t_audio: float, 
 
 
 def _post_adapter_chunked(aw, s, seg, chunk: int):
-    """model.post_adapter, token chunk by token chunk (its fp32 copies of the whole stream were ~2 GB per
-    sequence). Same ops per row as model.post_adapter, so identical values."""
+    """model.post_adapter with less memory: the fp32 cast + RMS norm run in row chunks (row-wise ops, identical),
+    the final matmuls run once on the whole normed block (a row-chunked [n, 12288] matmul rounds differently,
+    measured on the real weights), and nothing of both sequences is alive at once."""
     import mlx.core as mx
 
     from .model import F32, rms_norm
     nv, na, _ = seg.counts
     x = s.reshape(s.shape[0], -1)
-    vs = []
+    parts = []
     for a in range(0, nv, chunk):
         b = min(nv, a + chunk)
-        v = rms_norm(x[a:b].astype(F32), aw["post_adapter.final_norm_video.weight"]) @ aw["post_adapter.final_linear_video.weight"].T
-        mx.eval(v)
-        vs.append(v)
+        n = rms_norm(x[a:b].astype(F32), aw["post_adapter.final_norm_video.weight"])
+        mx.eval(n)
+        parts.append(n)
+    nrm = mx.concatenate(parts, 0) if len(parts) > 1 else parts[0]
+    mx.eval(nrm)
+    del parts
+    v = nrm @ aw["post_adapter.final_linear_video.weight"].T
+    mx.eval(v)
+    del nrm
     au = rms_norm(x[nv:nv + na].astype(F32), aw["post_adapter.final_norm_audio.weight"]) @ aw["post_adapter.final_linear_audio.weight"].T
-    v = mx.concatenate(vs, 0) if len(vs) > 1 else vs[0]
-    mx.eval(v, au)
+    mx.eval(au)
     return v, au
 
 
