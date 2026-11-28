@@ -160,23 +160,13 @@ class Qwen35Encoder:
         self._mx = mx
 
     def _embed(self, ids: List[int]):
+        """The prompt's rows of the 2.5 GB token embedding, read as page-aligned spans with F_NOCACHE (a plain
+        per-row pread at an unaligned offset would leave the pages in the page cache)."""
         mx = self._mx
-        from .stfile import read_header
+        from .stfile import read_rows_nocache
 
-        path = self.dir / "embed_tokens.safetensors"
-        base, h = read_header(str(path))
-        info = h["weight"]
-        d = info["shape"][1]
-        row = d * 2
-        out = np.empty((len(ids), d), np.uint16)
-        fd = os.open(str(path), os.O_RDONLY)
-        try:
-            start = base + info["data_offsets"][0]
-            for j, t in enumerate(ids):
-                out[j] = np.frombuffer(os.pread(fd, row, start + t * row), np.uint16)
-        finally:
-            os.close(fd)
-        return mx.array(out).view(mx.bfloat16)[None]
+        raw = read_rows_nocache(str(self.dir / "embed_tokens.safetensors"), "weight", ids)
+        return mx.array(raw.view(np.uint16)).view(mx.bfloat16)[None]
 
     def encode(self, text: str, check=None, on_layer=None):
         mx = self._mx
@@ -187,6 +177,7 @@ class Qwen35Encoder:
         if not ids:
             return mx.zeros((0, self.args.hidden_size), mx.bfloat16)
         h = self._embed(ids)
+        mx.eval(h)
         src = StreamedLayers(self.files, window=self.window)
         try:
             for i in range(self.n):

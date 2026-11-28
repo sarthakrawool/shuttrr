@@ -68,7 +68,10 @@ class OobleckDecoder:
     def __init__(self, model_dir: Path):
         import mlx.core as mx
 
-        self.w = mx.load(str(Path(model_dir) / "decoder.safetensors"))
+        from .stfile import load_nocache
+
+        # page aligned F_NOCACHE read (mx.load would leave the 312 MB in the page cache)
+        self.w = load_nocache(str(Path(model_dir) / "decoder.safetensors"))
         self._snake = mx.compile(_snake)
 
     def _conv(self, x, key: str, pad: int, dil: int = 1, bias: bool = True):
@@ -129,14 +132,43 @@ def resample_fft(audio: np.ndarray, factor: float) -> np.ndarray:
     return y.astype(np.float32)
 
 
-def decode_audio(model_dir: Path, latents) -> tuple:
-    """latents [L, 64] (25/s) -> (waveform [N, 2] float32 at 44.1 kHz, 44100)."""
+HALO = 24  # latents of context per side; the decoder's receptive field is ~10 latents (see decode_audio)
+SAMPLES_PER_LATENT = 2048
+
+
+def decode_audio(model_dir: Path, latents, chunk: int = 0, halo: int = HALO) -> tuple:
+    """latents [L, 64] (25/s) -> (waveform [N, 2] float32 at 44.1 kHz, 44100).
+
+    chunk > 0 decodes ``chunk`` latents at a time with ``halo`` latents of context on each side and keeps only the
+    middle (peak memory scales with chunk + 2 * halo instead of L). Receptive field per side, in latents: first
+    conv 3, then per upsampling block one input sample + 39 output samples of dilated convs (1 + 3 + 9) * 3,
+    i.e. 3 + (1 + 39/8) + (1/8 + 39/64) + ... ~= 9.9, so 24 leaves a wide margin. All windows have the same length
+    (chunk + 2 * halo); with chunk 64 the result was bit-identical to the whole-clip decode in tests (MLX switches
+    conv kernels for short inputs, which is why windows never shrink at the edges)."""
     import mlx.core as mx
 
     dec = OobleckDecoder(model_dir)
-    wav = dec(latents)
-    mx.eval(wav)
-    a = np.array(wav)
+    L = int(latents.shape[0])
+    if not chunk or chunk >= L:
+        wav = dec(latents)
+        mx.eval(wav)
+        a = np.array(wav)
+    else:
+        parts = []
+        win = min(L, chunk + 2 * halo)
+        for s0 in range(0, L, chunk):
+            s1 = min(L, s0 + chunk)
+            # every window has the same length (edge windows slide inward): MLX picks its conv kernels by size,
+            # and short edge windows (< ~88 latents) came out with different rounding
+            a0 = min(max(0, s0 - halo), L - win)
+            a1 = a0 + win
+            y = dec(latents[a0:a1])
+            y = y[(s0 - a0) * SAMPLES_PER_LATENT:(s1 - a0) * SAMPLES_PER_LATENT]
+            mx.eval(y)
+            parts.append(np.array(y))
+            del y
+        a = np.concatenate(parts, 0)
+    del dec
     return resample_fft(a, 441 / 512), 44100
 
 

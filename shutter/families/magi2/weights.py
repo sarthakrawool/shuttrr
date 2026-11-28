@@ -34,7 +34,10 @@ def layer_files(model_dir: Path) -> List[Path]:
 
 
 def load_adapters(model_dir: Path) -> Dict[str, mx.array]:
-    return mx.load(str(Path(model_dir) / "transformer" / "adapters.safetensors"))
+    """Pre/post adapters (fp32, 250 MB), read page aligned with F_NOCACHE (mx.load would fill the page cache)."""
+    from .stfile import load_nocache
+
+    return load_nocache(str(Path(model_dir) / "transformer" / "adapters.safetensors"))
 
 
 class PrefixedIndex(SafetensorsIndex):

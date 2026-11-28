@@ -122,6 +122,129 @@ def realign(path: str) -> bool:
     return True
 
 
+_MXDT = {"F32": "float32", "F16": "float16", "BF16": "bfloat16", "U8": "uint8", "I8": "int8", "U32": "uint32",
+         "I32": "int32", "U16": "uint16", "I16": "int16", "I64": "int64", "U64": "uint64", "BOOL": "bool_"}
+
+
+def _read_span(fd: int, host: np.ndarray, pos: int, fs: int, n: int, need: int, path: str) -> None:
+    """Read n bytes from file offset fs into host[pos:]; fs, pos page aligned. May stop at EOF once ``need``
+    bytes are in (n is rounded up to whole pages, the file need not be)."""
+    mv = memoryview(host)
+    done = 0
+    while done < n:
+        got = os.preadv(fd, [mv[pos + done:pos + min(n, done + (1 << 30))]], fs + done)
+        if got <= 0:
+            break  # EOF inside the last (rounded up) page
+        done += got
+    if done < need:
+        raise EOFError(f"{path}: short read at {fs + done}")
+
+
+def _runs(entries, max_gap: int = 1 << 20, max_run: int = 0):
+    """Group (name, a, b) sorted by offset into runs whose gaps are <= max_gap (read through small gaps)."""
+    runs, cur = [], None
+    for e in entries:
+        if cur is not None and e[1] - cur[2] <= max_gap and (not max_run or e[2] - cur[1] <= max_run):
+            cur[0].append(e)
+            cur[2] = max(cur[2], e[2])
+        else:
+            cur = [[e], e[1], e[2]]
+            runs.append(cur)
+    return runs
+
+
+def iter_nocache(path: str, keep=None, batch_bytes: int = 0):
+    """Yield {name: mx.array} for the tensors ``keep(name)`` selects, read straight into page-aligned MLX slabs.
+
+    Every read starts on a page boundary of the file and of the slab, so F_NOCACHE keeps it out of the page cache
+    (an unaligned per-tensor read would go through it). Tensors are zero-copy views of the slab when their offset
+    suits their dtype (any file whose data offsets are dtype aligned; stfile layout always is), else copies.
+    Works for any safetensors file, aligned layout or not; tensors ``keep`` rejects are never read (gaps over 1 MB
+    are skipped). With ``batch_bytes`` the tensors come in several dicts of about that size (each its own slab),
+    so a caller can convert/drop them batch by batch."""
+    import mlx.core as mx
+
+    base, header = read_header(path)
+    header.pop("__metadata__", None)
+    ents = sorted(((k, base + v["data_offsets"][0], base + v["data_offsets"][1]) for k, v in header.items()
+                   if keep is None or keep(k)), key=lambda e: e[1])
+    if not ents:
+        return
+    runs = _runs(ents, max_run=batch_bytes)
+    batches, cur, cur_b = [], [], 0
+    for r in runs:
+        nb = r[2] - r[1]
+        if cur and batch_bytes and cur_b + nb > batch_bytes:
+            batches.append(cur)
+            cur, cur_b = [], 0
+        cur.append(r)
+        cur_b += nb
+    batches.append(cur)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        _nocache(fd)
+        for runs in batches:
+            spans, total = [], 0
+            for r in runs:
+                fs = r[1] - r[1] % PAGE
+                fe = r[2] + (-r[2]) % PAGE
+                spans.append((r, fs, total))
+                total += fe - fs
+            slab = mx.zeros((total,), dtype=mx.uint8)
+            mx.eval(slab)
+            host = np.array(slab, copy=False)
+            if host.ctypes.data % PAGE:
+                raise RuntimeError("MLX slab is not page aligned")
+            out = {}
+            for r, fs, pos in spans:
+                _read_span(fd, host, pos, fs, (r[2] + (-r[2]) % PAGE) - fs, r[2] - fs, path)
+                for k, a, b in r[0]:
+                    v = header[k]
+                    dt = getattr(mx, _MXDT[v["dtype"]])
+                    off = pos + a - fs
+                    if off % _DT_SIZE[v["dtype"]] == 0:
+                        out[k] = slab[off:off + (b - a)].view(dt).reshape(v["shape"])
+                    else:  # unaligned tensor: copy out
+                        out[k] = mx.array(host[off:off + (b - a)].copy()).view(dt).reshape(v["shape"])
+            del host, slab
+            yield out
+    finally:
+        os.close(fd)
+
+
+def load_nocache(path: str, keep=None) -> dict:
+    """All selected tensors of a safetensors file (see iter_nocache), one slab, no page cache growth."""
+    out = {}
+    for part in iter_nocache(path, keep):
+        out.update(part)
+    return out
+
+
+def read_rows_nocache(path: str, tensor: str, rows) -> np.ndarray:
+    """Rows of a 2-D tensor (e.g. token embeddings) without filling the page cache: each row is read as the
+    page-aligned span that covers it, into a page-aligned buffer, with F_NOCACHE. Returns raw bytes [n, row_bytes]."""
+    base, header = read_header(path)
+    info = header[tensor]
+    row = int(np.prod(info["shape"][1:])) * _DT_SIZE[info["dtype"]]
+    start = base + info["data_offsets"][0]
+    span_max = row + 2 * PAGE
+    buf = _aligned_empty(span_max + (-span_max) % PAGE)
+    out = np.empty((len(rows), row), np.uint8)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        _nocache(fd)
+        for j, t in enumerate(rows):
+            a = start + int(t) * row
+            fs = a - a % PAGE
+            e = a + row
+            n = (e + (-e) % PAGE) - fs
+            _read_span(fd, buf, 0, fs, n, e - fs, path)
+            out[j] = buf[a - fs:a - fs + row]
+    finally:
+        os.close(fd)
+    return out
+
+
 if __name__ == "__main__":
     import glob
     import time

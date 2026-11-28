@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -34,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 from shutter.core.stream import SafetensorsIndex
+from .stfile import write_aligned
 
 NVFP4_GLOBAL = 448.0 * 6.0
 EXPERT_NAMES = ("W_gate", "W_up", "W_down")
@@ -76,6 +76,23 @@ def convert_expert(idx: SafetensorsIndex, key: str):
     scales = unswizzle(idx.read(key + ".weight_scale"), n, k // 16)
     gscale = (idx.read(key + ".weight_scale_2").astype(np.float64) * NVFP4_GLOBAL).astype(np.float32)
     return codes, scales, gscale
+
+
+def _raw(arr: np.ndarray, dtype: str):
+    """numpy array as read by SafetensorsIndex -> (safetensors dtype, shape, bytes) for stfile.write_aligned."""
+    a = np.ascontiguousarray(arr)
+    return dtype, a.shape, memoryview(a.reshape(-1).view(np.uint8))
+
+
+_ST_OF_MX = {"float32": "F32", "bfloat16": "BF16", "float16": "F16", "uint8": "U8", "uint32": "U32", "int32": "I32"}
+
+
+def _raw_mx(arr):
+    import mlx.core as mx
+
+    dt = _ST_OF_MX[str(arr.dtype).split(".")[-1]]
+    a = np.array(arr.view(mx.uint16)) if arr.dtype in (mx.bfloat16, mx.float16) else np.array(arr)
+    return dt, tuple(arr.shape), memoryview(np.ascontiguousarray(a).reshape(-1).view(np.uint8))
 
 
 def _mx(arr: np.ndarray, dtype: str):
@@ -124,7 +141,7 @@ def convert(src: Path, out: Path, check: bool = False, layers=None) -> dict:
     path = tdir / "adapters.safetensors"
     if not path.exists():
         names = [n for n in idx.names() if not n.startswith("block.")]
-        mx.save_safetensors(str(path), {n: _mx(idx.read(n), idx.entries[n].dtype) for n in names})
+        write_aligned(str(path), {n: _raw(idx.read(n), idx.entries[n].dtype) for n in names})
     want = range(ARCH["num_layers"]) if layers is None else layers
     for li in want:
         path = tdir / f"layer_{li:02d}.safetensors"
@@ -156,9 +173,9 @@ def convert(src: Path, out: Path, check: bool = False, layers=None) -> dict:
                 continue  # training statistic, unused at inference
             tensors[short] = _mx(idx.read(n), idx.entries[n].dtype)
         if not path.exists():
-            tmp = path.with_suffix(".tmp.safetensors")
-            mx.save_safetensors(str(tmp), tensors)
-            os.replace(tmp, path)
+            # aligned layout (stfile): header padded to 64 bytes, largest tensors first, so StreamedLayers can read the
+            # whole file at offset 0 into a page-aligned slab with F_NOCACHE (no stfile.realign pass needed)
+            write_aligned(str(path), {k: _raw_mx(v) for k, v in tensors.items()})
         del tensors
         mx.clear_cache()
         report["layers"][li] = {"seconds": round(time.time() - t0, 2), "check_rel_err": errs,
