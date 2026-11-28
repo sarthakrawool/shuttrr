@@ -17,6 +17,7 @@ nothing from these projects is modified.
 
 | [mlx-video](https://github.com/Blaizzy/mlx-video) Wan model code (vendored, adapted) | `shutter/families/wan/model/` | MIT, Copyright (c) 2025 Prince Canuma (`LICENSE.mlx-video` next to the files) |
 | [mflux](https://github.com/filipstrand/mflux) 0.24.0 Z-Image model code and low-memory VAE decoder (vendored, trimmed) | `shutter/families/zimage/model.py`, `vae_decode.py` | MIT, Copyright (c) 2026 Filip Strand (`NOTICE.md` next to the files) |
+| [kandinsky-image-sr](https://github.com/kandinskylab/kandinsky-image-sr) 1.0.0 ImageSR pipeline, tiling and baked-transformer code (vendored) | `shutter/families/kandinsky_sr/` | MIT, Copyright (c) 2026 kandinskylab (`LICENSE` and `NOTICE.md` next to the files) |
 
 The Wan model code in `shutter/families/wan/model/` was adapted for Shuttrr (bounded-memory VAE decode, loader
 changes) and keeps its MIT notice. The Z-Image code in `shutter/families/zimage/` is mflux's, trimmed to text to
@@ -49,3 +50,8 @@ LongCat-Video-Avatar model card from Meituan. Check those terms before commercia
 Z-Image Turbo (Tongyi-MAI, Apache License 2.0, https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) is downloaded on
 request as the mflux-community 8-bit build (https://huggingface.co/mflux-community/z-image-turbo-mflux-q8,
 Apache License 2.0), pinned to one revision and checked file by file against its SHA-256.
+
+Kandinsky ImageSR 2.0 (MIT License, https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0) is downloaded on
+request from its official Hugging Face repo, about 10.5 GB; it is never shipped. Its PyTorch side (torch,
+diffusers, accelerate) is not installed by Shuttrr's installer either: until the person installs it, the model
+refuses to run and names the command that installs it.
