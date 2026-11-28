@@ -309,17 +309,18 @@ def moe_route(w: Dict[str, mx.array], xh: mx.array, cfg: MoEConfig):
 
 def moe_head(w: Dict[str, mx.array], xh: mx.array, idx: mx.array, probs: mx.array, h: int,
              cfg: MoEConfig) -> mx.array:
-    """Experts of one head. xh [C, H, D], idx/probs [C, K] for head h -> [C, D] bf16.
+    """Experts of one head. xh [H, C, D] (head-major), idx/probs [C, K] for head h -> [C, D] bf16.
 
     One head at a time keeps gather_qmm on that head's 256 experts only, which on Apple GPUs is
     ~1.6x faster than one call over all 3072 experts (same kernel, same rows: bit-identical)."""
-    c = xh.shape[0]
+    c = xh.shape[1]
     E, K, D = cfg.num_experts, cfg.top_k, cfg.d_head
     sl = slice(h * E, (h + 1) * E)
     flat = idx.reshape(-1)
     order = mx.argsort(flat)
-    inv = mx.argsort(order)
-    xs = xh[:, h][order // K][:, None, :]  # [(C K), 1, D] sorted by expert
+    inv = mx.zeros_like(order)
+    inv[order] = mx.arange(order.size, dtype=order.dtype)  # inverse permutation (scatter, no 2nd sort)
+    xs = xh[h][order // K][:, None, :]  # [(C K), 1, D] sorted by expert
     es = flat[order]
 
     def gq(a, name):
@@ -338,7 +339,8 @@ def moe_forward(w: Dict[str, mx.array], x: mx.array, cfg: MoEConfig) -> mx.array
     H, D = cfg.num_heads, cfg.d_head
     xh = x.reshape(c, H, D)
     idx, probs = moe_route(w, xh, cfg)
-    outs = [moe_head(w, xh, idx[h], probs[h], h, cfg) for h in range(H)]
+    xt = mx.contiguous(xh.transpose(1, 0, 2))  # [H, C, D]: contiguous rows for the per-head gathers
+    outs = [moe_head(w, xt, idx[h], probs[h], h, cfg) for h in range(H)]
     return mx.concatenate(outs, axis=1)
 
 
@@ -385,10 +387,9 @@ def mlp_forward(w, spec: LayerSpec, x: mx.array, pieces, moe_cfg: MoEConfig) -> 
     moe_out = moe_out @ w["mlp.merge_linear.weight"].T
     x1 = nrm @ w["mlp.shared_expert_fc1.weight"].T
     x2 = mod_linear(nrm, w["mlp.modality_specific_shared_expert_fc1.weight"], pieces, 3)
-    a = swiglu7_interleaved(mx.concatenate([x1, x2], axis=-1))
-    n1 = x1.shape[-1] // 2
-    y1 = a[:, :n1] @ w["mlp.shared_expert_fc2.weight"].T
-    y2 = mod_linear(a[:, n1:], w["mlp.modality_specific_shared_expert_fc2.weight"], pieces, 3)
+    # the reference applies SwiGLU7 to concat([x1, x2]); it is elementwise per pair, so per part
+    y1 = swiglu7_interleaved(x1) @ w["mlp.shared_expert_fc2.weight"].T
+    y2 = mod_linear(swiglu7_interleaved(x2), w["mlp.modality_specific_shared_expert_fc2.weight"], pieces, 3)
     return moe_out + (y1 + y2)
 
 
