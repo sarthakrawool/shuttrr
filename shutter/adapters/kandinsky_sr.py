@@ -14,6 +14,13 @@ not used. Params:
                    out and the factor's calibrated value is used (0.15 at x2, 0.244 at x4).
   creativity       instead of one_step_t: the model's calibrated level 0..8 (0 keeps the picture most faithful,
                    8 invents the most detail). Mutually exclusive with one_step_t.
+  tile_size        pixels per output tile (default 1024). The released weights are baked to 1024-pixel tiles,
+                   so another value only runs on a model that is not baked; it is refused before the load.
+  overlap          how much two neighbouring tiles share, a fraction from 0 up to 1 (default 0.25); larger
+                   blends the seams more, smaller does more work per picture.
+  tile_batch_size  how many tiles the model works on at once, 1 to 4 (default 1). The measured 9.70 GiB peak
+                   is at 1: every extra tile in the batch adds its own share of activations, so raise it
+                   only on a roomier Mac.
 
 The model runs on PyTorch (MPS), not MLX, so it has no memory steps (docs/MODES.md): the whole model (~5.2 GB at
 16-bit) sits in memory while it works over the picture in 1024-pixel output tiles, and it is freed when the job
@@ -31,6 +38,7 @@ a request fails with the command that installs them.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import time
@@ -51,6 +59,15 @@ DEFAULT_TIMESTEPS = {2: 0.15, 4: 0.244}
 CREATIVITY_TIMESTEPS = {2: (0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30),
                        4: (0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38)}
 UPSCALE_FACTORS = (2, 4)
+#: the fine knobs of the vendored pipeline (pipeline.py::__call__), checked here before the 5.2 GB load.
+#: tile_size is a side of the output tile in pixels: it must split whole into the VAE's 8-pixel latents and
+#: those latents into the transformer's 2x2 patches, so a multiple of 16 (which also covers the pipeline's
+#: divisible-by-factor rule for x2 and x4). Below 256 px a tile sits far from the size the weights were
+#: trained at and only adds per-tile overhead; the measured 9.70 GiB peak is at 1024 px, and a 2048 tile
+#: quadruples that per-tile activation memory, so the honest window is 256..2048.
+TILE_SIZE_MIN, TILE_SIZE_MAX = 256, 2048
+#: tiles evaluated together; the measured 9.70 GiB is at 1 and each extra tile adds its own activations
+TILE_BATCH_MIN, TILE_BATCH_MAX = 1, 4
 #: measured 9.70 GiB process peak on a 16 GB M5, fp16 on mps (docs/KANDINSKY-SR.md): the Metal budget there is
 #: about 10.7 GiB, so it fits with roughly 1 GiB to spare and other heavy apps should be closed
 PEAK_BYTES = int(9.70 * GB)
@@ -105,6 +122,46 @@ def _as_float(name: str, value: Any) -> float:
         return float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{name} must be a number (got {value!r})") from None
+
+
+def resolve_tiles(tile_size: Optional[int] = None, overlap: Optional[float] = None,
+                  tile_batch_size: Optional[int] = None, baked_tile: Optional[int] = None) -> dict[str, Any]:
+    """The three fine knobs in the shape the vendored pipeline takes them, checked before the 5.2 GB load.
+    Only the fields the request set come back, so an unset knob keeps the pipeline's own default (1024-pixel
+    tiles, 0.25 overlap, one tile at a time). tile_batch_size is how many tiles the model scores together:
+    the measured 9.70 GiB peak is at 1 and every extra tile adds its own share of activations, so 1..4 is
+    offered as a speed/memory trade for roomier Macs. baked_tile is the tile size this folder's weights are
+    baked to when the model says it has one (the released model bakes 1024) — then it is the only value that
+    runs. Raises ValueError with a sentence for people."""
+    out: dict[str, Any] = {}
+    if tile_size is not None:
+        ts = _as_int("tile_size", tile_size)
+        if baked_tile is not None:
+            if ts != baked_tile:
+                raise ValueError(f"these Kandinsky weights are baked to {baked_tile}-pixel tiles, so tile_size "
+                                 f"must be {baked_tile}, got {ts}. Leave tile_size out to use {baked_tile}.")
+        else:
+            if ts % 16:
+                raise ValueError(f"tile_size must be a multiple of 16 pixels, got {ts}: the model works over a "
+                                 "tile in 8-pixel latents of 2x2 patches.")
+            if not TILE_SIZE_MIN <= ts <= TILE_SIZE_MAX:
+                raise ValueError(f"tile_size must be between {TILE_SIZE_MIN} and {TILE_SIZE_MAX} pixels, got "
+                                 f"{ts}. Leave it out for the model's own 1024.")
+        out["tile_size"] = ts
+    if overlap is not None:
+        ov = _as_float("overlap", overlap)
+        if not 0.0 <= ov < 1.0:
+            raise ValueError("overlap is the share two neighbouring tiles blend over, a fraction from 0 up to "
+                             f"1, got {ov:g}. Leave it out for the default 0.25.")
+        out["overlap"] = ov
+    if tile_batch_size is not None:
+        tb = _as_int("tile_batch_size", tile_batch_size)
+        if not TILE_BATCH_MIN <= tb <= TILE_BATCH_MAX:
+            raise ValueError(f"tile_batch_size must be a whole number from {TILE_BATCH_MIN} to "
+                             f"{TILE_BATCH_MAX}, got {tb}. The measured 9.70 GiB peak is at 1, so raise it "
+                             "only on a Mac with room to spare.")
+        out["tile_batch_size"] = tb
+    return out
 
 
 def _require_torch_stack():
@@ -164,6 +221,29 @@ class KandinskySRAdapter(Adapter):
                                         None if os_t is None else _as_float("one_step_t", os_t),
                                         None if cr is None else _as_int("creativity", cr))
 
+    def _baked_tile(self) -> Optional[int]:
+        """The pixel tile this folder's weights are baked to (transformer/config.json says 128 latents for
+        the released model, i.e. 1024 px), or None when the folder does not say. The pipeline checks it
+        again once loaded; naming it here saves a 54-second load from failing."""
+        try:
+            cfg = json.loads((self.model_dir / "transformer" / "config.json").read_text())
+        except (OSError, ValueError):
+            return None
+        latents = cfg.get("baked_latent_size") if isinstance(cfg, dict) else None
+        try:
+            return int(latents) * 8 if latents is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def tile_settings(self, request: JobRequest) -> dict[str, Any]:
+        """`params.tile_size` / `params.overlap` / `params.tile_batch_size` as the pipeline takes them,
+        checked before the 5.2 GB load; only the fields the request set come back, so the pipeline's own
+        defaults (1024-pixel tiles, 0.25 overlap, one tile at a time) stand for the rest."""
+        p = request.params or {}
+        return resolve_tiles(tile_size=p.get("tile_size"), overlap=p.get("overlap"),
+                             tile_batch_size=p.get("tile_batch_size"),
+                             baked_tile=self._baked_tile() if p.get("tile_size") is not None else None)
+
     def total_bytes(self, request: JobRequest) -> int:
         """This Mac's total memory in bytes; tests stand in another Mac with `params.total_bytes`."""
         p = request.params or {}
@@ -194,6 +274,7 @@ class KandinskySRAdapter(Adapter):
         if not os.path.isfile(src):
             raise ValueError(f"image file not found: {src}")
         factor, t = self.settings_for(req)
+        tiles = self.tile_settings(req)
         ok, why = self.can_load()
         if not ok:
             raise ValueError(why)
@@ -220,7 +301,7 @@ class KandinskySRAdapter(Adapter):
             pipe = KandinskyImageSRPipeline.from_pretrained(str(self.model_dir), dtype=dtype).to(device)
             ctx.report(0.1, "upscaling")
             with torch.inference_mode():
-                image = pipe(src, upscale_factor=factor, one_step_t=t).images[0]
+                image = pipe(src, upscale_factor=factor, one_step_t=t, **tiles).images[0]
             out_path.parent.mkdir(parents=True, exist_ok=True)
             image.save(out_path)                                   # PNG: the job's extension is .png
             ctx.check_cancelled()
@@ -236,6 +317,6 @@ class KandinskySRAdapter(Adapter):
                 pass
         w, h = image.size
         return {"output": str(out_path), "kind": "image", "width": int(w), "height": int(h),
-                "upscale_factor": factor, "one_step_t": t, "device": str(device),
+                "upscale_factor": factor, "one_step_t": t, **tiles, "device": str(device),
                 "dtype": str(dtype).replace("torch.", ""), "seconds": round(time.time() - t0, 1),
                 "variant": "kandinsky-imagesr-2.0"}
