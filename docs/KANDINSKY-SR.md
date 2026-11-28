@@ -47,8 +47,14 @@ after a failure or a cancel.
 
 Params: `upscale_factor` (2 or 4, default 2), and the strength as either `one_step_t` (one of the strengths the
 released model is baked to; leave it out for the calibrated value 0.15 at x2 / 0.244 at x4) or `creativity`
-(0..8, the model's calibrated ladder). The two are mutually exclusive. `prompt`, `steps`, `guidance` and
-`negative_prompt` are not used. Output: one 8-bit RGB PNG.
+(0..8, the model's calibrated ladder: 0 keeps the picture most faithful, 8 invents the most detail). The two
+are mutually exclusive. Three fine knobs go through to the pipeline, all optional, all checked before the
+load: `tile_size` (pixels per output tile, a multiple of 16 from 256 to 2048, default 1024 — the released
+weights are baked to 1024-pixel tiles, so the model folder's own bake is the last word), `overlap` (the share
+two neighbouring tiles blend over, a fraction from 0 up to 1, default 0.25) and `tile_batch_size` (tiles
+worked on at once, 1 to 4, default 1 — the measured 9.70 GiB peak below is at 1, every extra tile adds its
+own share of activations). `prompt`, `steps`, `guidance` and `negative_prompt` are not used. Output: one
+8-bit RGB PNG.
 
 ## Measured (MacBook Pro M5, 16 GB, torch 2.15, 2026-11-28)
 
@@ -66,7 +72,8 @@ should be closed while it runs. Below 16 GB of total memory the estimate refuses
 
 ## Not done yet
 
-- a creativity slider in the app or the dashboard (the API takes `creativity` now)
+- a strength control in the dashboard (the New Request form has the factor and strength pickers, and the API
+  takes `creativity` now)
 - a ComfyUI node for it (the Shuttrr node pack covers the MLX models)
 - keeping the model warm between jobs (each job pays the 54 s load; the pool can only evict MLX)
 - pinned downloads: the catalog entry tracks the repo head, not a pinned revision with checksums
