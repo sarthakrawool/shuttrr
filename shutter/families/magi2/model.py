@@ -258,44 +258,60 @@ class MoEConfig:
 
 @mx.compile
 def _moe_combine(y, probs):
-    return (y.astype(F32) * probs[:, :, None]).sum(axis=1).astype(BF16)
+    """sum_k y[:, k] * probs[:, k] in fp32 (left to right, same rounding as ``.sum(axis=1)``)."""
+    yf = y.astype(F32)
+    acc = yf[:, 0] * probs[:, 0:1]
+    for k in range(1, y.shape[1]):
+        acc = acc + yf[:, k] * probs[:, k:k + 1]
+    return acc.astype(BF16)
 
 
-def moe_forward(w: Dict[str, mx.array], x: mx.array, cfg: MoEConfig) -> mx.array:
-    """x: [C, 3072] bf16 (split_linear output) -> [C, 3072] bf16."""
-    c = x.shape[0]
+def moe_route(w: Dict[str, mx.array], xh: mx.array, cfg: MoEConfig):
+    """Router: (idx [H, C, K] local expert ids, probs [H, C, K] fp32, already route-scaled)."""
     H, E, K, D = cfg.num_heads, cfg.num_experts, cfg.top_k, cfg.d_head
-    xh = x.reshape(c, H, D)
     gate = w["mlp.moe_mlp.gate"].reshape(H, E, D)  # fp32
-    # router logits [H, C, E] in fp32
     logits = mx.einsum("chd,hed->hce", xh.astype(F32), gate)
     scores = mx.sigmoid(logits)
     biased = scores + w["mlp.moe_mlp.router.expert_bias"].reshape(H, 1, E)
     idx = mx.argpartition(-biased, kth=K - 1, axis=-1)[..., :K]  # [H, C, K]
     probs = mx.take_along_axis(scores, idx, axis=-1)
     probs = probs / mx.maximum(mx.sum(mx.abs(probs), axis=-1, keepdims=True), 1e-12)
-    probs = probs * cfg.route_scale
-    # rows = (token, head); global expert id = head * E + local
-    gidx = (idx + (mx.arange(H, dtype=idx.dtype) * E)[:, None, None])  # [H, C, K]
-    gidx = gidx.transpose(1, 0, 2).reshape(c * H, K)  # [(C H), K]
-    probs = probs.transpose(1, 0, 2).reshape(c * H, K)
-    rows = xh.reshape(c * H, 1, D)
-    flat = gidx.reshape(-1)
+    return idx, probs * cfg.route_scale
+
+
+def moe_head(w: Dict[str, mx.array], xh: mx.array, idx: mx.array, probs: mx.array, h: int,
+             cfg: MoEConfig) -> mx.array:
+    """Experts of one head. xh [C, H, D], idx/probs [C, K] for head h -> [C, D] bf16.
+
+    One head at a time keeps gather_qmm on that head's 256 experts only, which on Apple GPUs is
+    ~1.6x faster than one call over all 3072 experts (same kernel, same rows: bit-identical)."""
+    c = xh.shape[0]
+    E, K, D = cfg.num_experts, cfg.top_k, cfg.d_head
+    sl = slice(h * E, (h + 1) * E)
+    flat = idx.reshape(-1)
     order = mx.argsort(flat)
     inv = mx.argsort(order)
-    xs = rows[order // K]  # [(C H K), 1, D]
+    xs = xh[:, h][order // K][:, None, :]  # [(C K), 1, D] sorted by expert
     es = flat[order]
-    g = mx.gather_qmm(xs, w["mlp.moe.w_gate.weight"], w["mlp.moe.w_gate.scales"], rhs_indices=es,
-                      transpose=True, mode="nvfp4", global_scale=w["mlp.moe.w_gate.global_scale"],
-                      sorted_indices=True)
-    u = mx.gather_qmm(xs, w["mlp.moe.w_up.weight"], w["mlp.moe.w_up.scales"], rhs_indices=es,
-                      transpose=True, mode="nvfp4", global_scale=w["mlp.moe.w_up.global_scale"],
-                      sorted_indices=True)
-    hdn = swiglu7_split(g, u)
-    y = mx.gather_qmm(hdn, w["mlp.moe.w_down.weight"], w["mlp.moe.w_down.scales"], rhs_indices=es,
-                      transpose=True, mode="nvfp4", global_scale=w["mlp.moe.w_down.global_scale"],
-                      sorted_indices=True)  # [(C H K), 1, D]
-    return _moe_combine(y[inv].reshape(c * H, K, D), probs).reshape(c, H * D)
+
+    def gq(a, name):
+        return mx.gather_qmm(a, w[f"mlp.moe.{name}.weight"][sl], w[f"mlp.moe.{name}.scales"][sl], rhs_indices=es,
+                             transpose=True, mode="nvfp4", global_scale=w[f"mlp.moe.{name}.global_scale"][sl],
+                             sorted_indices=True)
+
+    hdn = swiglu7_split(gq(xs, "w_gate"), gq(xs, "w_up"))
+    y = gq(hdn, "w_down")  # [(C K), 1, D]
+    return _moe_combine(y[inv].reshape(c, K, D), probs)
+
+
+def moe_forward(w: Dict[str, mx.array], x: mx.array, cfg: MoEConfig) -> mx.array:
+    """x: [C, 3072] bf16 (split_linear output) -> [C, 3072] bf16."""
+    c = x.shape[0]
+    H, D = cfg.num_heads, cfg.d_head
+    xh = x.reshape(c, H, D)
+    idx, probs = moe_route(w, xh, cfg)
+    outs = [moe_head(w, xh, idx[h], probs[h], h, cfg) for h in range(H)]
+    return mx.concatenate(outs, axis=1)
 
 
 # --------------------------------------------------------------------------------------------
