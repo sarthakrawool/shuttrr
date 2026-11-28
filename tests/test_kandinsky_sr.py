@@ -168,6 +168,12 @@ def test_fit_is_honest_by_mac_size():
     assert C.preset_for(MODEL_ID, 16 * GB)["notes"] == []
 
 
+def test_registry_row_reports_the_upscale_task(engine):
+    """/v1/images/generations must be able to tell an upscaler from a writer (shutter/server/openai_images.py)."""
+    row = next(r for r in engine.registry.list() if r["id"] == MODEL_ID)
+    assert row["kind"] == "image" and row["task"] == "image-upscale"
+
+
 # ---- /v1/jobs round-trips with the heavy parts stood in
 
 

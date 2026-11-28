@@ -123,6 +123,7 @@ def _require_torch_stack():
 class KandinskySRAdapter(Adapter):
     family = "kandinsky-sr"
     kind = "image"
+    task = "image-upscale"
     extension = "png"
     needs_model_dir = True
 
@@ -147,7 +148,7 @@ class KandinskySRAdapter(Adapter):
 
     def describe(self) -> dict[str, Any]:
         d = super().describe()
-        d.update(label="Kandinsky ImageSR 2.0", variant="kandinsky-imagesr-2.0", task="image-upscale",
+        d.update(label="Kandinsky ImageSR 2.0", variant="kandinsky-imagesr-2.0", task=self.task,
                  licence="MIT License")
         return d
 

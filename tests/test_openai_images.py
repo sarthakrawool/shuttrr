@@ -98,7 +98,7 @@ def test_no_image_model_configured(tmp_path):
     eng = Engine(cfg, probe=FakeProbe(), protected=[], watch_interval_s=0)
     c = TestClient(create_app(eng))
     r = c.post("/v1/images/generations", json={"prompt": "x"})
-    assert r.status_code == 400 and "no image model" in r.json()["error"]["message"]
+    assert r.status_code == 400 and "no text-to-image model" in r.json()["error"]["message"]
 
 
 def red_png():
@@ -148,3 +148,26 @@ def test_disconnect_or_timeout_cancels_the_jobs(client, engine):
     while engine.get(jid).state.value not in ("cancelled", "failed") and time.monotonic() - t0 < 10:
         time.sleep(0.02)
     assert engine.get(jid).state.value == "cancelled"
+
+
+def test_the_upscaler_never_answers_the_images_api(tmp_path):
+    """kandinsky-imagesr-2.0, configured (folder absent, its registry row still there: kind "image",
+    task "image-upscale"): a default generation must not run its prompt-only job on an upscaler, and naming
+    the upscaler must be refused up front with the sentence that says how to run it."""
+    cfg = Config(home=str(tmp_path / "home"), memory_poll_s=0.01, busy_process_pattern=None,
+                 models={"kandinsky-imagesr-2.0": {"adapter": "kandinsky-sr", "dir": str(tmp_path / "ksr")},
+                         "dummy-image": {"adapter": "dummy-image"}})
+    eng = Engine(cfg, probe=FakeProbe(), protected=[], watch_interval_s=0, sample_interval_s=0.01)
+    client = TestClient(create_app(eng))
+    eng.start()
+    try:
+        rows = {m["id"]: m for m in eng.registry.list()}
+        assert rows["kandinsky-imagesr-2.0"]["kind"] == "image"
+        assert rows["kandinsky-imagesr-2.0"]["task"] == "image-upscale"
+        r = client.post("/v1/images/generations", json={"prompt": "a red fox", "params": FAST})
+        assert r.status_code == 200, r.text
+        assert all(j["request"]["model"] == "dummy-image" for j in client.get("/v1/jobs").json()["jobs"])
+        r = client.post("/v1/images/generations", json={"model": "kandinsky-imagesr-2.0", "prompt": "x"})
+        assert r.status_code == 400 and "inputs.image" in r.json()["error"]["message"]
+    finally:
+        eng.stop(timeout=5)

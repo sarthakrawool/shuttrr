@@ -169,12 +169,13 @@ class Registry:
             spec = self.spec(mid)
             family = spec["adapter"]
             row: dict[str, Any] = {
-                "id": mid, "family": family, "kind": "", "dir": spec["dir"],
+                "id": mid, "family": family, "kind": "", "task": "", "dir": spec["dir"],
                 "installed": False, "error": None, "options": spec.get("options") or {},
             }
             try:
                 cls = self.adapter_class(family)
                 row["kind"] = getattr(cls, "kind", "")
+                row["task"] = getattr(cls, "task", "")
                 needs_dir = getattr(cls, "needs_model_dir", True)
                 row["installed"] = os.path.isdir(spec["dir"]) or not needs_dir
                 # the folder was deleted (or its drive is unplugged): the engine hides the row and refuses requests
