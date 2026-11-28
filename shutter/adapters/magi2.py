@@ -42,6 +42,16 @@ def tokens_for(h: int, w: int) -> int:
     return 32 * (h // 16) * (w // 16) + 250 + 400
 
 
+def seconds_per_step(h: int, w: int) -> float:
+    """Two forward passes per step, fitted on an M5 Max (attention ~ tokens^2, the rest ~ tokens); scaled for other
+    chips later from measurements."""
+    t = tokens_for(h, w)
+    attn = 40 * 1.0 * (t / 57900) ** 2
+    rest = 40 * 1.3 * (t / 57900)
+    io = 67 / 12.0
+    return round(2 * (attn + rest) + io * 0, 1)
+
+
 def activation_bytes(tokens: int, chunk: int = 8192) -> int:
     """One layer's working memory for two sequences (cond + uncond), fitted to measurements on the Mac Studio:
     residual streams (2 x tokens x 12288 bf16), q/k/v + attention out of one sequence, MoE chunk intermediates."""

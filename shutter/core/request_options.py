@@ -227,8 +227,51 @@ def _clean_values(body: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# MAGI-2 preview: always 10 s (125 frames at 12.5 fps) with sound; width/height multiples of 16
+MAGI2_DEFAULTS = {"width": 256, "height": 448, "frames": 125, "steps": 40, "guidance": 5.0, "shift": 7.0,
+                  "vae_tile": False}
+LIMITS_MAGI2 = {"min_side": 128, "max_side": 1088, "size_multiple": 16, "frames_min": 125, "frames_max": 125,
+                "frames_rule": "fixed", "steps_min": 1, "steps_max": 200, "guidance_min": 1.0, "guidance_max": 20.0,
+                "shift_min": 0.5, "shift_max": 20.0, "max_area": 0}
+MAGI2_SIZES = [{"width": 256, "height": 448, "label": "256x448 (portrait, fastest)"},
+               {"width": 448, "height": 256, "label": "448x256 (landscape, fastest)"},
+               {"width": 512, "height": 896, "label": "512x896 (portrait, the model's own size, slow)"},
+               {"width": 896, "height": 512, "label": "896x512 (landscape, slow)"}]
+
+
+def _magi2_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int) -> dict[str, Any]:
+    opts = dict(spec.get("options") or {})
+    user = {k: v for k, v in _from_options(opts, list(opts.get("user_keys") or [])).items() if k in MAGI2_DEFAULTS}
+    user.pop("frames", None)
+    defaults = {**MAGI2_DEFAULTS, **user}
+    return {"model": model_id, "kind": "video", "editable": True, "defaults": defaults, "mac_defaults": MAGI2_DEFAULTS,
+            "user_defaults": user, "sizes": MAGI2_SIZES, "limits": LIMITS_MAGI2, "audio": True, "fixed_frames": 125,
+            "estimate": _magi2_estimate(model_id, defaults, total)}
+
+
+def _magi2_estimate(model_id: str, body: dict[str, Any], total: int) -> dict[str, Any]:
+    from shutter.adapters.magi2 import activation_bytes, seconds_per_step, tokens_for, LAYER_SLOT
+    v = {**MAGI2_DEFAULTS, **{k: x for k, x in _clean_values(body or {}).items() if k != "frames"}}
+    issues = []
+    for k in ("width", "height"):
+        x = v[k]
+        if x % 16 or not 128 <= x <= 1088:
+            fix = min(1088, max(128, int(x // 16) * 16))
+            issues.append({"field": k, "message": f"{k.capitalize()} must be a multiple of 16 between 128 and 1088; "
+                           f"it would be made {fix}.", "fix": fix})
+    tok = tokens_for(v["height"], v["width"])
+    peak = 2 * LAYER_SLOT + activation_bytes(tok)
+    sec = seconds_per_step(v["height"], v["width"]) * v["steps"]
+    lab = f"About {cat._seconds(sec)} on this Mac (estimate)" if sec else ""
+    return {"seconds": sec, "label": lab, "measured": False, "basis": "MAGI-2 forward measured on an M5 Max",
+            "peak_bytes": int(peak), "fit": {"level": "unknown", "reason": ""},
+            "warnings": ["Clips are always 10 seconds with sound."], "issues": issues}
+
+
 def request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:
     spec = _spec(cfg, model_id)
+    if spec.get("adapter") == "magi2":
+        return _magi2_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if _is_image(spec):
         return _image_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") != "wan":
@@ -275,6 +318,8 @@ def _issues(v: dict[str, Any], lim: dict[str, Any]) -> list[dict[str, Any]]:
 def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Optional[int] = None,
              _wcfg: Optional[dict[str, Any]] = None, _defaults: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     spec = _spec(cfg, model_id)
+    if spec.get("adapter") == "magi2":
+        return _magi2_estimate(model_id, body, cat.total_memory() if total_bytes is None else total_bytes)
     if _is_image(spec):
         return _image_estimate(cfg, model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _defaults)
@@ -314,7 +359,7 @@ def save_defaults(cfg: Config, model_id: str, body: dict[str, Any]) -> dict[str,
         raise OptionsError("nothing to save")
     cfg = Config.load(cfg.path)
     spec = dict(_spec(cfg, model_id))
-    if spec.get("adapter") != "wan" and not _is_image(spec):
+    if spec.get("adapter") not in ("wan", "magi2") and not _is_image(spec):
         raise OptionsError("this model has no editable defaults")
     if _is_image(spec):
         values = {k: v for k, v in values.items() if k in ("width", "height", "steps", "guidance")}
