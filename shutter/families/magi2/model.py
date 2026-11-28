@@ -58,32 +58,46 @@ def swiglu7_split(gate: mx.array, up: mx.array, out_dtype=BF16) -> mx.array:
 
 
 @mx.compile
-def _rms(x: mx.array, weight: mx.array, eps: mx.array) -> mx.array:
+def _rms_r(x: mx.array, eps: mx.array) -> mx.array:
     t = x.astype(F32)
-    t = t * mx.rsqrt(mx.mean(t * t, axis=-1, keepdims=True) + eps)
-    return t * (weight.astype(F32) + 1.0)
+    return mx.rsqrt(mx.mean(t * t, axis=-1, keepdims=True) + eps)
+
+
+@mx.compile
+def _rms_apply_f32(x: mx.array, r: mx.array, weight: mx.array) -> mx.array:
+    return x.astype(F32) * r * (weight.astype(F32) + 1.0)
+
+
+@mx.compile
+def _rms_apply_bf16(x: mx.array, r: mx.array, weight: mx.array) -> mx.array:
+    return (x.astype(F32) * r * (weight.astype(F32) + 1.0)).astype(BF16)
 
 
 _EPS = {}
 
-# fp32-output RMSNorms (the 12288-wide mHC norm, q/k norms, final norms) through mx.fast.rms_norm:
-# same fp32 math, only the summation order differs (~4e-8 rel per norm). ~11% faster per layer on
-# an M5. False = the exact original path (bit-identical to the version checked against Sand AI's
-# torch layer).
-FAST_FP32_NORM = True
+# fp32-output RMSNorms through mx.fast.rms_norm: same fp32 math, only the summation order differs
+# (~4e-8 rel per norm). Off by default: the exact two-kernel path below is as fast on an M5.
+FAST_FP32_NORM = False
 
 
 def rms_norm(x: mx.array, weight: mx.array, eps: float = 1e-6, out_dtype=None) -> mx.array:
-    """MAGI-2 RMSNorm: fp32 math, scale (weight + 1)."""
+    """MAGI-2 RMSNorm: fp32 math, scale (weight + 1).
+
+    Two compiled kernels (row factor, then scale) instead of one body: a single compiled body
+    materialises the fp32 copy of x around the reduction; split, each part fuses. Same ops in the
+    same order, bit-identical, 1.4-1.6x faster."""
     od = x.dtype if out_dtype is None else out_dtype
     if od == F32 and FAST_FP32_NORM:
-        # fused kernel: fp32 accumulation like _rms, only the summation order differs (~1e-7 rel);
-        # 2x faster than _rms on the 12288-wide mHC norm
         return mx.fast.rms_norm(x, weight.astype(F32) + 1.0, eps)
     e = _EPS.get(eps)
     if e is None:
         e = _EPS[eps] = mx.array(eps, F32)
-    return _rms(x, weight, e).astype(od)
+    r = _rms_r(x, e)
+    if od == F32:
+        return _rms_apply_f32(x, r, weight)
+    if od == BF16:
+        return _rms_apply_bf16(x, r, weight)
+    return _rms_apply_f32(x, r, weight).astype(od)
 
 
 @dataclass
