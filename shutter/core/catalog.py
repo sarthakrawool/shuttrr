@@ -367,7 +367,15 @@ def _estimates_any(model_id: str, total_bytes: int, h: int, w: int, f: int, tile
         return _wan_estimates(e["shape"], e.get("variant", model_id), h, w, f, tiled=tiled)
     if e["adapter"] == "longcat-avatar":
         return _longcat_estimates(total_bytes)
+    if e["adapter"] == "magi2":
+        return _magi2_estimates(total_bytes, h, w)
     return {}
+
+
+def _magi2_estimates(total_bytes: int, h: int, w: int) -> dict[str, int]:
+    """MAGI-2 always streams its layers from the SSD (two layer slots), with the chunk this Mac's memory picks."""
+    from shutter.adapters.magi2 import chunk_for, peak_bytes
+    return {"stream_tight": peak_bytes(h, w, chunk_for(total_bytes))}
 
 
 def _longcat_estimates(total_bytes: int) -> dict[str, int]:
@@ -540,6 +548,34 @@ CATALOG["minimax-h3-image-8bit"] = {
     "sample": {"prompt": "A friendly cartoon robot holding a big white sign that reads HELLO, clean 3D animation "
                          "style, soft studio lighting", "width": 512, "height": 640, "seed": 42},
 }
+# MAGI-2 preview (Sand AI; text to a 10 s video with sound; shutter/adapters/magi2.py, shutter/families/magi2). No
+# Shuttrr build is published yet: `local_only` lists it as "Coming soon" (never downloadable, remote_ready False) and a
+# build made on this Mac by shutter/families/magi2/convert.py is used through config models
+# {"magi2-preview": {"adapter": "magi2", "dir": ...}}. Apache-2.0 (Sand AI): no click-through needed.
+MAGI2_LICENCE = {
+    "name": "Apache License 2.0",
+    "url": "https://huggingface.co/sand-ai/MAGI-2-preview",
+    "click_through": False,
+    "points": [
+        "MAGI-2 preview is made by Sand AI and released under the Apache License 2.0.",
+        "Free for personal and commercial use; keep the licence and Sand AI's notices with copies of the model.",
+        "Shuttrr's build repacks Sand AI's weights for Apple silicon; it is not made or endorsed by Sand AI.",
+    ],
+}
+CATALOG["magi2-preview"] = {
+    "name": "MAGI-2 preview (Beta)",
+    "summary": "10 second videos with sound from a text prompt: picture and audio made together. By Sand AI.",
+    "beta": True,
+    "kind": "video", "adapter": "magi2", "family": "magi2", "variant": "magi2-preview",
+    "repo": "", "source": "sand-ai/MAGI-2-preview", "folder": "MAGI-2-preview-Shuttrr",
+    # transformer 67 GB (NVFP4 experts) + text encoder 52 GB + Wan2.2 VAE + Stable Audio decoder
+    "size_gb": 121.0, "size_approximate": True, "min_memory_gb": 16,
+    "local_only": True, "licence": MAGI2_LICENCE,
+    "needs": ["mlx>=0.31", "tokenizers>=0.20", "soundfile"],
+    "check_files": ["shuttrr.json", "transformer", "text_encoder", "vae", "audio_vae"],
+    "default_size": (448, 256), "default_steps": 40, "frames": 125, "fps": 12.5, "audio": True,
+}
+LOCAL_ONLY_NOTE = "Coming soon: no download yet. A build made on this Mac can be added in config.json."
 AUDIO_FRAMES_PER_S = 44100 / 2048
 
 
@@ -551,7 +587,7 @@ def licence_accepted(cfg: Config, model_id: str) -> bool:
     """Whether the person accepted this model's licence (always True for models without one). Kept in config.json
     as accepted_licences {model id: {"licence", "at"}}."""
     lic = CATALOG.get(model_id, {}).get("licence")
-    if not lic:
+    if not lic or lic.get("click_through") is False:
         return True
     rec = (getattr(cfg, "accepted_licences", None) or {}).get(model_id) or {}
     return rec.get("licence") == lic["name"]
@@ -579,6 +615,8 @@ def remote_ready(model_id: str, files_of: Optional[Callable[[str], list[dict[str
     For entries with `check_remote` (a build whose upload may still be running). Cached: a complete repo stays ready;
     an incomplete one is asked again after REMOTE_CHECK_S. Offline: the last answer (False when there is none)."""
     e = CATALOG[model_id]
+    if e.get("local_only"):
+        return False
     if not e.get("check_remote"):
         return True
     now = time.time() if now is None else now
@@ -613,6 +651,9 @@ def default_request_any(model_id: str, total_bytes: int) -> tuple[int, int, int]
         from shutter.adapters import longcat as L
         h, w = (480, 832) if 0 < total_bytes < L.SMALL_MAC_BYTES else (704, 1312)
         return h, w, 93
+    if e["adapter"] == "magi2":
+        h, w = e.get("default_size") or (448, 256)
+        return int(h), int(w), int(e.get("frames", 125))
     return default_request(model_id, total_bytes)
 
 
@@ -832,6 +873,10 @@ def makes_line(model_id: str, total_bytes: int) -> str:
         return f"Makes {w}x{h} images on this Mac"
     if e["adapter"] == "longcat-avatar":
         return f"Makes {'480p' if h < 700 else '720p'} talking videos on this Mac"
+    if e["adapter"] == "magi2":
+        from shutter.adapters.magi2 import seconds_per_step
+        sec = seconds_per_step(h, w) * int(e.get("default_steps", 40))
+        return f"Makes 10 s {w}x{h} clips with sound, about {_minutes(sec)} each on this Mac (estimate)"
     if e["adapter"] == "wan" and e.get("shape"):
         fps = _wan_fps(e)
         t = expected_time(model_id, total_bytes)
@@ -1110,7 +1155,8 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
                         installed)
         update = update_for(folder, e) if installed else None
         rows.append({
-            "id": mid, "name": e["name"], "summary": e["summary"], "kind": e["kind"], "source": e["repo"],
+            "id": mid, "name": e["name"], "summary": e["summary"], "kind": e["kind"],
+            "source": e.get("source") or e["repo"], "audio": bool(e.get("audio")),
             "fit": fit, "disk": disk, "makes": makes_line(mid, total), "memory": memory_line(mid, total),
             "recommended": fit["level"] == "recommended",
             "sample": e.get("sample"),
@@ -1126,7 +1172,8 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
             "licence_accepted": licence_accepted(cfg, mid),
             "available": installed or remote_ready(mid),
             "availability_note": "" if installed or remote_ready(mid) else
-                                 "Coming soon: the model files are still uploading. Check back later.",
+                                 (LOCAL_ONLY_NOTE if e.get("local_only") else
+                                  "Coming soon: the model files are still uploading. Check back later."),
             "beta": bool(e.get("beta")),
             # installed, but files a newer Shuttrr needs are missing (e.g. H3-Image's picture reader): Download fetches
             # only those
@@ -1254,6 +1301,8 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
         raise DownloadError(f"unknown model '{model_id}'. Available: {', '.join(CATALOG)}")
     cfg = cfg or Config.load()
     e = CATALOG[model_id]
+    if e.get("local_only"):
+        raise DownloadError(f"{e['name']} has no download yet. {LOCAL_ONLY_NOTE}")
     dest = Path(os.path.expanduser(folder)) if folder else models_home(cfg) / e["folder"]
     prior = read_state(cfg, model_id)
     if prior and prior.get("state") in RUNNING and int(prior.get("pid", 0)) != os.getpid():

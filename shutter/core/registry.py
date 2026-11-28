@@ -175,6 +175,8 @@ class Registry:
             try:
                 cls = self.adapter_class(family)
                 row["kind"] = getattr(cls, "kind", "")
+                # a video model whose clips carry a sound track (MAGI-2): the app says "Video + sound"
+                row["audio"] = bool(getattr(cls, "has_audio", False))
                 needs_dir = getattr(cls, "needs_model_dir", True)
                 row["installed"] = os.path.isdir(spec["dir"]) or not needs_dir
                 # the folder was deleted (or its drive is unplugged): the engine hides the row and refuses requests

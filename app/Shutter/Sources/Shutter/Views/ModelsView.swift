@@ -235,7 +235,10 @@ private struct AvailableRow: View {
             .padding(.vertical, Theme.Space.s2)
             .modelColumn(nil)
             Text(model.family).foregroundStyle(Theme.Palette.ink).lineLimit(1).modelColumn(ModelColumns.family)
-            Text(model.kind.isEmpty ? "–" : model.kind.capitalized).foregroundStyle(Theme.Palette.ink)
+            Text(model.kind.isEmpty ? "–" : (model.audio ? "\(model.kind.capitalized) + sound" : model.kind.capitalized))
+                .foregroundStyle(Theme.Palette.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .modelColumn(ModelColumns.kind)
             HStack(spacing: Theme.Space.s2) {
                 primary
