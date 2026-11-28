@@ -25,6 +25,7 @@ BUILTIN_FAMILIES: dict[str, str] = {
     "wan": "shutter.adapters.wan:WanAdapter",
     "z-image": "shutter.adapters.zimage:ZImageAdapter",
     "h3-image": "shutter.adapters.h3image:H3ImageAdapter",
+    "magi2": "shutter.adapters.magi2:Magi2Adapter",
     "dummy": "shutter.adapters.dummy:DummyAdapter",
     "dummy-image": "shutter.adapters.dummy:DummyImageAdapter",
 }

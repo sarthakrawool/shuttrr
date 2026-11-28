@@ -61,6 +61,7 @@ _NP_DTYPES: Dict[str, np.dtype] = {
     "I16": np.dtype("<i2"),
     "I8": np.dtype("i1"),
     "U8": np.dtype("u1"),
+    "F8_E4M3": np.dtype("u1"),  # raw FP8 codes (NVFP4 block scales)
     "U16": np.dtype("<u2"),
     "U32": np.dtype("<u4"),
     "U64": np.dtype("<u8"),
