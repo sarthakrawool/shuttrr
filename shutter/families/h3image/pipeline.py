@@ -159,6 +159,9 @@ class H3ImagePipeline:
     """One Shuttrr H3-Image build folder (transformer/, text_encoder/, vae/, tokenizer/, h3image.json). `pool`
     (shutter.core.pool.ModelPool or None) keeps the DiT warm between requests on the resident / split steps."""
 
+    #: how a reference picture is named ahead of its vision block (MiniMax H3 video uses "<Picture 1>: ")
+    PICTURE_LABEL = "Picture {i}: "
+
     def __init__(self, model_dir: Path, model_id: str = "h3-image", *, pool=None,
                  report: Optional[Callable[[float, str], None]] = None,
                  check_cancelled: Optional[Callable[[], None]] = None, meter: Optional[Meter] = None):
@@ -223,7 +226,7 @@ class H3ImagePipeline:
             tags = []
             blocks = []
             for i, (f, (_, gh, gw)) in enumerate(zip(feats, grids)):
-                label = tok.ids(f"Picture {i + 1}: ")[:MAX_TOKENS]
+                label = tok.ids(self.PICTURE_LABEL.format(i=i + 1))[:MAX_TOKENS]
                 all_ids += label
                 tags += [1] * len(label)
                 k = (gh // merge) * (gw // merge)
