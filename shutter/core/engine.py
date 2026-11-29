@@ -315,6 +315,37 @@ def persist_settings(path: str, mode: str, efficiency: float) -> None:
     os.replace(tmp, path)
 
 
+LEASE_MIN_S, LEASE_MAX_S = 5.0, 3600.0
+FINISHED_STATES = (JobState.DONE, JobState.FAILED, JobState.CANCELLED)
+
+
+def lease_seconds(value: Any) -> float:
+    """params.lease_s checked: a number of seconds between 5 and 3600."""
+    if isinstance(value, bool):
+        raise ValueError("lease_s must be a number of seconds")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("lease_s must be a number of seconds") from None
+    if not LEASE_MIN_S <= v <= LEASE_MAX_S:
+        raise ValueError(f"lease_s must be between {LEASE_MIN_S:g} and {LEASE_MAX_S:g} seconds")
+    return v
+
+
+def lease_of(job: Optional[Job]) -> float:
+    if job is None:
+        return 0.0
+    try:
+        return float((job.request.params or {}).get("lease_s") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def lease_message(lease: float) -> str:
+    return (f"cancelled: the app that sent this request stopped checking on it for {lease:g} s "
+            "(its lease ran out), so Shuttrr stopped it")
+
+
 class Engine:
     def __init__(
         self,
@@ -400,6 +431,13 @@ class Engine:
         self.telemetry = Telemetry(self.config, engine_version=version())
         self.telemetry.app_version_fn = version   # the app updates its engine to its own version
         self._steprate = StepRate(clock=clock)
+        # client leases (params.lease_s): a request whose client stops renewing (GET /v1/jobs/<id> or
+        # POST /v1/jobs/<id>/heartbeat) within lease_s seconds is cancelled, so a killed client never leaves a
+        # render running. job id -> deadline on self.clock; rebuilt from the stored params after a restart.
+        self._leases: dict[str, float] = {}
+        self._lease_expired: dict[str, float] = {}
+        self._lease_thread: Optional[threading.Thread] = None
+        self.lease_check_s = 1.0
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -409,6 +447,9 @@ class Engine:
         self._stopping.clear()
         self._thread = threading.Thread(target=self._worker, name="shutter-gpu-worker", daemon=True)
         self._thread.start()
+        if not (self._lease_thread and self._lease_thread.is_alive()):
+            self._lease_thread = threading.Thread(target=self._lease_reaper, name="shutter-lease-reaper", daemon=True)
+            self._lease_thread.start()
         try:
             self.telemetry.engine_started()
             self.telemetry.start()
@@ -500,9 +541,17 @@ class Engine:
                 params["efficiency"] = clamp_efficiency(params["efficiency"])
             except ValueError as e:
                 raise SubmitError(str(e))
+        if params.get("lease_s") is not None:
+            try:
+                params["lease_s"] = lease_seconds(params["lease_s"])
+            except ValueError as e:
+                raise SubmitError(str(e))
         request.params = params
         job = Job(request=request, client=client or None)
         self.store.add(job)
+        if params.get("lease_s"):
+            with self._lock:
+                self._leases[job.id] = self.clock() + params["lease_s"]
         self.clients.submitted(job.client)
         extra = {"client": job.client} if job.client else {}
         self._publish("job.queued", job, priority=request.priority, model=request.model, **extra)
@@ -575,6 +624,63 @@ class Engine:
             return None
         return None
 
+    def renew_lease(self, job_id: str) -> bool:
+        """Push a leased request's deadline out by its lease_s again. False when the job has no live lease."""
+        with self._lock:
+            if job_id not in self._leases:
+                return False
+            job = self._running if (self._running is not None and self._running.id == job_id) else self.store.get(job_id)
+            lease = lease_of(job)
+            if job is None or not lease or job.state in FINISHED_STATES:
+                self._leases.pop(job_id, None)
+                return False
+            self._leases[job_id] = self.clock() + lease
+            return True
+
+    def leases(self) -> dict[str, float]:
+        """Seconds left on each live lease (for /v1/system and tests)."""
+        now = self.clock()
+        with self._lock:
+            return {k: round(v - now, 2) for k, v in self._leases.items()}
+
+    def _adopt_stored_leases(self) -> None:
+        """After a restart: unfinished leased requests in the job store get a fresh full lease."""
+        try:
+            pending = self.store.list(states=[JobState.QUEUED, JobState.WAITING_MEMORY, JobState.RUNNING], limit=500)
+        except Exception:
+            return
+        with self._lock:
+            for job in pending:
+                lease = lease_of(job)
+                if lease and job.id not in self._leases and job.id not in self._lease_expired:
+                    self._leases[job.id] = self.clock() + lease
+
+    def _lease_reaper(self) -> None:
+        self._adopt_stored_leases()
+        while not self._stopping.is_set():
+            try:
+                self.check_leases()
+            except Exception:
+                self.worker_errors.append(traceback.format_exc())
+            self._stopping.wait(self.lease_check_s)
+
+    def check_leases(self) -> list[str]:
+        """Cancel every request whose lease ran out; returns their ids."""
+        now = self.clock()
+        with self._lock:
+            due = [k for k, v in self._leases.items() if v <= now]
+            for k in due:
+                self._leases.pop(k, None)
+        cancelled = []
+        for job_id in due:
+            job = self.get(job_id)
+            if job is None or job.state in FINISHED_STATES:
+                continue
+            self._lease_expired[job_id] = lease_of(job) or 0.0
+            self.cancel(job_id)
+            cancelled.append(job_id)
+        return cancelled
+
     def cancel(self, job_id: str) -> Optional[Job]:
         """Cancel a job. Queued/waiting: cancelled at once. Running: the adapter stops at
         its next check_cancelled(). Returns the job (None when unknown)."""
@@ -592,7 +698,10 @@ class Engine:
             if job.state in (JobState.QUEUED, JobState.WAITING_MEMORY):
                 job.state = JobState.CANCELLED
                 job.finished_at = time.time()
-                job.message = "cancelled before it started"
+                job.message = (lease_message(self._lease_expired.pop(job.id)) if job.id in self._lease_expired
+                               else "cancelled before it started")
+                with self._lock:
+                    self._leases.pop(job.id, None)
                 self.store.update(job)
                 self._wait_reasons.pop(job.id, None)
                 self._publish("job.cancelled", job)
@@ -898,6 +1007,7 @@ class Engine:
                 "dir_holders": dir_holders,
             },
             "throughput": self.throughput(),
+            "leases": self.leases(),
         }
 
     # ------------------------------------------------------------------ native API additions
@@ -1074,6 +1184,10 @@ class Engine:
         job.finished_at = time.time()
         job.message = message
         job.eta_s = None
+        with self._lock:
+            self._leases.pop(job.id, None)
+        if state == JobState.CANCELLED and job.id in self._lease_expired:
+            job.message = lease_message(self._lease_expired.pop(job.id))
         if state == JobState.DONE:
             job.progress = 1.0
         self.store.update(job)

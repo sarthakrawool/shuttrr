@@ -75,7 +75,9 @@ class Codec:
         mx.eval(latent)
         steps = int(latent.shape[-1])
         parts = []
+        from shutter.families.drama3 import interrupt
         for start in range(0, steps, window):
+            interrupt.poll()
             first = max(0, start - context)
             audio = self.model.decoder(latent[:, :, first:min(steps, start + window)]).reshape(-1)
             audio = audio[(start - first) * (int(audio.shape[0]) // (min(steps, start + window) - first)):]

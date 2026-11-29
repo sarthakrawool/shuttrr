@@ -16,6 +16,7 @@ from shutter.families.drama3.model import Drama3
 from shutter.families.drama3.prompt import SPEAKER_TAG, WHITE_SPACE, Reference, build_rows
 from shutter.families.drama3.sampling import EMPTY_SLOT, RAS_WINDOW, Sampling, draw, draw_main
 from shutter.families.drama3.verify import trim_take
+from shutter.families.drama3 import interrupt  # cancel points in the decode (0.3.8)
 
 if TYPE_CHECKING:
     from shutter.families.drama3.verify import Policy, Transcriber
@@ -160,6 +161,7 @@ class Drama3Generator:
         started = time.perf_counter()
         hidden = []
         for s in range(0, n, PREFILL_CHUNK):
+            interrupt.poll()
             chunk = frames[:, s:s + PREFILL_CHUNK]
             h = model.backbone_hidden(chunk, bcache)
             hidden.append(h)
@@ -231,6 +233,7 @@ class Drama3Generator:
         first_frame_s = 0.0
         decode_started = time.perf_counter()
         while True:
+            interrupt.poll()  # Cancel stops within a frame (~1/60 s), not at the end of the chunk
             frame = finish(row)
             pending = None
             if len(out) + 1 < max_frames:

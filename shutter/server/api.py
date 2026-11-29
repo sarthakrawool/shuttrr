@@ -264,10 +264,20 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         return JSONResponse({"jobs": [_job_json(j) for j in jobs]})
 
     async def get_job(request: Request) -> Response:
-        job = await asyncio.to_thread(engine.get, request.path_params["job_id"])
+        jid = request.path_params["job_id"]
+        engine.renew_lease(jid)   # a client that polls its request keeps its lease alive
+        job = await asyncio.to_thread(engine.get, jid)
         if job is None:
             return _err(404, f"no job {request.path_params['job_id']}")
         return JSONResponse(_job_json(job))
+
+    async def heartbeat(request: Request) -> Response:
+        jid = request.path_params["job_id"]
+        renewed = engine.renew_lease(jid)
+        job = await asyncio.to_thread(engine.get, jid)
+        if job is None:
+            return _err(404, f"no job {jid}")
+        return JSONResponse({**_job_json(job), "lease_renewed": renewed})
 
     async def cancel_job(request: Request) -> Response:
         job = await asyncio.to_thread(engine.cancel, request.path_params["job_id"])
@@ -623,6 +633,7 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         Route("/v1/jobs", submit, methods=["POST"]),
         Route("/v1/jobs/{job_id}", get_job, methods=["GET"]),
         Route("/v1/jobs/{job_id}", cancel_job, methods=["DELETE"]),
+        Route("/v1/jobs/{job_id}/heartbeat", heartbeat, methods=["POST"]),
         Route("/v1/jobs/{job_id}/output", job_output, methods=["GET"]),
         Route("/v1/files", upload, methods=["POST"]),
         Route("/v1/memory", memory, methods=["GET"]),

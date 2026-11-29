@@ -94,6 +94,21 @@ Conventions:
 - `GET /v1/jobs?state=done,failed&limit=200` returns `{"jobs": [...]}`.
 - `DELETE /v1/jobs/{id}` cancels the job and returns it, or 404.
 
+### Client leases (`params.lease_s`, `POST /v1/jobs/{id}/heartbeat`)
+
+A client that must not leave a render running after it dies (a script killed with SIGKILL, a crashed app)
+submits with `params.lease_s` (5..3600 seconds) and keeps the lease alive:
+
+- `GET /v1/jobs/{id}` renews the lease (a polling client needs nothing else).
+- `POST /v1/jobs/{id}/heartbeat` renews it too and returns the job plus `"lease_renewed": true|false`.
+- When no renewal arrives within `lease_s`, the request is cancelled (queued: at once; running: at the
+  adapter's next cancel point). Its `message` then reads "cancelled: the app that sent this request
+  stopped checking on it for N s (its lease ran out), so Shuttrr stopped it".
+- After an engine restart, unfinished leased requests get one fresh full lease.
+- `GET /v1/system` lists `"leases": {job_id: seconds_left}`.
+- Requests without `lease_s` behave as before. Python server only (0.3.8 branch `imagination-studio-bridge`);
+  the Rust daemon ignores `lease_s` for now.
+
 ### `GET /v1/jobs/{id}/output`: download the result
 
 - `200`: the file bytes, with `Content-Type` from the extension (`video/mp4`, `image/png`, ...) and

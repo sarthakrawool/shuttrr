@@ -390,6 +390,40 @@ class Drama3Adapter(Adapter):
         clock = time.perf_counter
         started = clock()
 
+        from shutter.families.drama3 import interrupt
+        prev_check = interrupt.get_check()
+        interrupt.set_check(ctx.check_cancelled)  # cancel points in the load, the decode and the codec (0.3.8)
+        try:
+            return self._run_takes(job, ctx, req, p, text, seeds, pick, rid, build, stream_gb, est, tf, clock, started)
+        except BaseException:
+            # a cancelled or failed take frees what it made at once (a cancelled load never reaches the pool)
+            try:
+                import gc
+
+                import mlx.core as mx
+                key = self.pool_key(build, stream_gb)
+                pooled = False
+                try:
+                    pooled = key in ctx.models
+                except Exception:
+                    pass
+                if stream_gb and not pooled:
+                    # a load stopped part way: drop its expert cache (up to the cache size of RAM) now
+                    from shutter.families.drama3 import expert_cache
+                    expert_cache.CACHE = None
+                    if hasattr(expert_cache.attach, "_files"):
+                        expert_cache.attach._files = None
+                gc.collect()
+                mx.clear_cache()
+            except Exception:
+                pass
+            raise
+        finally:
+            interrupt.set_check(prev_check)
+
+    def _run_takes(self, job, ctx, req, p, text, seeds, pick, rid, build, stream_gb, est, tf, clock, started):
+        import numpy as np
+
         ctx.report(0.0, "loading the voice model" + (f" (stepped down to {M.rung(rid)['label']})"
                                                      if pick["stepped_down_from"] else "")
                    + (" (reads part of it from the SSD: about 3x slower)" if stream_gb else ""))

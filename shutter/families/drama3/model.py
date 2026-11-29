@@ -305,7 +305,9 @@ class Drama3(nn.Module):
                         mode=quant.get("mode", "affine"), class_predicate=predicate)
         index = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
         weights: dict = {}
+        from shutter.families.drama3 import interrupt
         for file_name in sorted(set(index.values())):
+            interrupt.poll()
             weights.update(mx.load(str(model_dir / file_name)))
         expected = {name for name, _ in tree_flatten(model.parameters())}
         missing, unknown = expected - set(weights), set(weights) - expected
@@ -343,6 +345,7 @@ class Drama3(nn.Module):
                 from shutter.families.drama3 import expert_cache
                 streamed = expert_cache.enabled() and not bits_spec
                 for i, layer in enumerate(model.backbone.model.layers):
+                    interrupt.poll()  # the load is the long part when the experts stream: stop between layers
                     if streamed:
                         expert_cache.attach(layer, i, model_dir)
                     mx.eval(layer.parameters())
