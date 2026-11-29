@@ -248,7 +248,7 @@ class ISRPipeline:
     def __init__(self, model_dir: Path, model_id: str = "kandinsky-imagesr", *, pool=None,
                  report: Optional[Callable[[float, str], None]] = None,
                  check_cancelled: Optional[Callable[[], None]] = None, meter: Optional[Meter] = None,
-                 bits: Optional[int] = None, dtype: str = "bfloat16"):
+                 bits: Optional[int] = None, dtype: str = "bfloat16", encoder_dtype: Optional[str] = None):
         self.f = W.Folder(Path(model_dir))
         #: compute dtype: bfloat16 (default, as the reference pipeline) or float32 (parity tests; TF32 matmuls on GPU)
         self.dtype = dtype
@@ -256,7 +256,8 @@ class ISRPipeline:
         #: off a float32 encode (13 % of the latent's scale), float32 (TF32 matmuls) 0.010; its convs run in row
         #: strips, so float32 costs ~0.15 s per tile and no extra peak worth noting
         import os
-        self.encoder_dtype = os.environ.get("SHUTTER_KISR_ENCODER", "float32") if dtype != "float32" else "float32"
+        self.encoder_dtype = ("float32" if dtype == "float32" else
+                              encoder_dtype or os.environ.get("SHUTTER_KISR_ENCODER", "float32"))
         self.model_id = model_id
         self.pool = pool
         self.report = report or (lambda p, s: None)

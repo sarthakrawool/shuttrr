@@ -15,6 +15,8 @@ tile, so `prompt`, `steps`, `guidance` and `negative_prompt` are not used. Param
   overlap          share two neighbouring tiles blend over, 0 up to 1 (default 0.25)
   tile_batch       tiles per model call, 1..8 (default 1). Bigger batches can be faster on big GPUs and use more
                    memory; a different batch size can change the last bits of the picture (matmul tiling)
+  encoder_precision  exact (default: the VAE encoder in float32, closest to a float32 run) or fast (bf16, ~0.5 s
+                   less per tile, the reference pipeline's own bf16 noise level)
   bits             8 = quantize the transformer's linears to 8 bits as they load (about half the memory, a slightly
                    different picture; labelled lossy). Default: as stored (bf16 in the official bundle)
   mode, efficiency, rung    memory steps (docs/MODES.md)
@@ -163,7 +165,11 @@ class KandinskyISRAdapter(Adapter):
         bits = p.get("bits", self._opt("bits", None))
         if bits not in (None, 16, 8, "16", "8"):
             raise ValueError(f"bits must be 8 or 16, got {bits!r}")
+        ep = str(p.get("encoder_precision", self._opt("encoder_precision", "exact"))).lower()
+        if ep not in ("exact", "fast"):
+            raise ValueError("encoder_precision must be exact or fast")
         s = Settings(upscale_factor=factor, timestep=t, overlap=ov, tile_batch=tb)
+        s.encoder_dtype = "float32" if ep == "exact" else "bfloat16"   # type: ignore[attr-defined]
         s.bits = int(bits) if bits is not None else None            # type: ignore[attr-defined]
         return s
 
@@ -332,7 +338,8 @@ class KandinskyISRAdapter(Adapter):
         meter = Meter()
         keep = _truthy(self._opt("keep_warm", True))
         pipe = ISRPipeline(self.model_dir, self.model_id, pool=ctx.models if keep else None, report=ctx.report,
-                           check_cancelled=ctx.check_cancelled, meter=meter, bits=getattr(s, "bits", None))
+                           check_cancelled=ctx.check_cancelled, meter=meter, bits=getattr(s, "bits", None),
+                           encoder_dtype=getattr(s, "encoder_dtype", None))
         try:
             out = pipe.upscale(img, s, rid)
         finally:
