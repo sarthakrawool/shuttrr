@@ -176,9 +176,32 @@ class LoadUnsupported(SubmitError):
     """POST /v1/models/<id>/load for a model whose adapter cannot load ahead of a request."""
 
 
+#: programs a model runs as a subprocess (subprocess sets FileNotFoundError.filename to the command)
+TOOLS = ("ffmpeg", "ffprobe")
+
+
+def _missing_tool(e: BaseException) -> str:
+    """The program's name when `e` says a program could not be started (not a model file)."""
+    if not isinstance(e, FileNotFoundError):
+        return ""
+    fn = str(getattr(e, "filename", "") or "")
+    base = fn.rsplit("/", 1)[-1]
+    if base in TOOLS:
+        return base
+    if fn and "/" not in fn and "." not in fn:     # a bare command name, e.g. "sox"
+        return fn
+    return ""
+
+
 def plain_error(e: BaseException, name: str = "", loading: bool = False) -> str:
     """A sentence for people for an exception from a model (the app never shows Python's text). The exception
     itself goes to the engine log and the job's result (`error_detail`), which Copy Diagnostics collects."""
+    tool = _missing_tool(e)
+    if tool:
+        how = (" Install it with Homebrew (brew install ffmpeg), then try again; an engine started from a shell or "
+               "launchd also needs /opt/homebrew/bin on its PATH." if tool in ("ffmpeg", "ffprobe") else
+               " Install it, or make sure it is on the engine's PATH, then try again.")
+        return f"{tool} not found: Shuttrr needs it to read or write audio and video.{how}"
     if isinstance(e, (FileNotFoundError, NotADirectoryError)):
         return (f"Some of {name or 'this model'}'s files are missing. Download it again from Setup, or check the "
                 f"folder in config.json.")

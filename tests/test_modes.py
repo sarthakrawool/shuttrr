@@ -108,11 +108,11 @@ def test_rung_estimates_order_and_reasoning():
     assert gb["resident"] == pytest.approx(33.8 + 1.7, abs=0.2)
     assert gb["resident"] - gb["split"] == pytest.approx(2.0, abs=0.01)
     assert gb["resident"] - gb["staged"] == pytest.approx(2.7, abs=0.01)
-    assert gb["resident"] > gb["split"] > gb["staged"] > gb["stream_wide"] > gb["stream_tight"]
-    # streamed: the VAE decode alone (13.8 GB) is the floor
-    assert gb["stream_tight"] >= L.VAE_DECODE_ALONE_GB
-    assert gb["stream_wide"] - gb["stream_tight"] == pytest.approx(6 * (L.DIT_GB - L.NONBLOCK_GB + L.LORA_GB) / 48,
-                                                                    abs=0.05)
+    assert gb["resident"] > gb["split"] > gb["staged"] > gb["stream_wide"] >= gb["stream_tight"]
+    # streamed at 480p: decode-bound, calibrated on a measured stream_wide run (process peak 14.6 GB, MLX 13.16 GB)
+    assert gb["stream_wide"] == pytest.approx(L.STREAM_DECODE_GB + L.PROCESS_OVER_MLX_GB, abs=0.05)
+    assert gb["stream_wide"] == pytest.approx(14.6, abs=0.5)
+    assert gb["stream_tight"] >= L.STREAM_PREP_GB + L.PROCESS_OVER_MLX_GB
     full = L.resolve_render(req(), None)
     assert L.estimate_rung(full, "staged").peak / GB == pytest.approx(36.3 + 1.7 - 2.7, abs=0.2)
     # measured values win for a plain plan
