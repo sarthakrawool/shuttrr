@@ -37,6 +37,8 @@ struct NewJobSheet: View {
     // Upscalers (Kandinsky ImageSR 2.0): how many times bigger, and the strength ladder (-1 = the model's own)
     @State private var upscaleFactor = 2
     @State private var creativity = -1
+    /// Optional Upscale step after a picture or clip (params.upscale; the engine queues the upscaler afterwards).
+    @State private var afterUpscale = "off"
     @State private var submitting = false
     @State private var error: String?
 
@@ -383,6 +385,7 @@ struct NewJobSheet: View {
                         RequestValueFields(draft: $draft, options: options, estimate: estimate)
                     }
                     loraFields
+                    if offersUpscale { upscaleAfter }
                     if showsMemoryStep { memoryStep }
                     if editable, let options {
                         HStack {
@@ -396,6 +399,27 @@ struct NewJobSheet: View {
                 }
                 .transition(.opacity)
             }
+        }
+    }
+
+    /// An installed upscaler for what this model makes (task image-upscale / video-upscale).
+    private var offersUpscale: Bool {
+        guard !isUpscale, !isVoice, let m = store.models.first(where: { $0.id == model }) else { return false }
+        let want = m.kind == "image" ? "image-upscale" : (m.kind == "video" ? "video-upscale" : "")
+        return !want.isEmpty && store.models.contains { $0.task == want }
+    }
+
+    private static let upscaleChoices = [KitOption(value: "off", label: "Off"),
+                                         KitOption(value: "2x", label: "2x"),
+                                         KitOption(value: "4x", label: "4x")]
+
+    private var upscaleAfter: some View {
+        LabeledField("Upscale after") {
+            KitSegmented(options: Self.upscaleChoices, selection: $afterUpscale)
+            Text(afterUpscale == "off" ? "The result as the model makes it."
+                 : "A second request upscales the result \(afterUpscale) with Kandinsky SR once it is done.")
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.Palette.ink2)
         }
     }
 
@@ -572,6 +596,7 @@ struct NewJobSheet: View {
             if let shift = v.shift { params["shift"] = .number(shift) }
             params["vae_tile"] = .bool(draft.vaeTile)
         }
+        if offersUpscale && afterUpscale != "off" { params["upscale"] = .string(afterUpscale) }
         if showsMemoryStep, let settings = store.settings {
             req.mode = mode
             if mode == "low_memory", settings.ladder.indices.contains(rungIndex) {
