@@ -123,12 +123,14 @@ class KandinskyVSRAdapter(Adapter):
         tl = 1 + (F - 1) // 4
         tile_px = 512 * 768
         tokens = tl * tile_px // 256
-        # transformer: weights + activations of one block over one tile (x, q, k, v, ff hidden x2)
-        denoise = SIZES["transformer"] + s["tiles_batch"] * tokens * 1792 * 2 * 10
+        # stage peaks measured on the M5 Max (MLX peak, REPORT.md): 25 frames encode 3.6 / upscale 4.8 / denoise 4.3 /
+        # decode 8.2 GB; 121 frames 4.2 / 8.9 / 6.3 / 8.3 GB (one 768x512 tile at a time, decode chunk 1)
+        area = (c["height"] * c["width"]) / tile_px
+        denoise = SIZES["transformer"] + 0.1 * GB * tl * s["tiles_batch"]
         up = SIZES["upscaler4"] if s["scale"] == 4 else SIZES["upscaler2"]
-        upscale = up + 0.25 * GB * tl / 31
-        decode = SIZES["vae_decoder"] + (3.6 * GB * s["decode_chunk"] ** 0.6) * (F / 121) ** 0.1
-        encode = SIZES["vae_encoder"] + 2.5 * GB * (c["height"] * c["width"]) / tile_px
+        upscale = up + (2.0 + 0.18 * tl) * GB * (1.6 if s["scale"] == 4 else 1.0)
+        decode = SIZES["vae_decoder"] + 5.3 * GB * s["decode_chunk"] ** 0.6
+        encode = SIZES["vae_encoder"] + (3.0 + 0.03 * tl) * GB * max(1.0, area)
         worst = max(denoise, upscale, decode, encode)
         peak = int(BASE + worst)
         return MemoryEstimate(peak=peak, steady=0, disk_scratch=int(F * c["height"] * c["width"] * s["scale"] ** 2 * 12),
