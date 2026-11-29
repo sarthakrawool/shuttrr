@@ -429,3 +429,16 @@ H3IMAGE_Q8: dict[str, Any] = {"revision": '2640fe93b3453f70490e5827b4fdbfd28f3f4
     {'path': 'vision/model-00001.safetensors', 'size': 1190570888, 'sha256': 'c5b45d1bc5763431116b3ce5b22c2c6b6ad2aae9570afee75770949a6987dcff'},
     {'path': 'vision/model.safetensors.index.json', 'size': 23012, 'sha256': None},
 ]}
+
+# Kandinsky ImageSR 2.0 (kandinskylab, MIT; FLUX.1-schnell VAE Apache-2.0), the official Diffusers bundle read as is.
+# The repo's assets/ folder (logos, promo video) is not part of the model and is not downloaded.
+KANDINSKY_ISR: dict[str, Any] = {"revision": '7b97cf49816622f60b1b5282dab0e1d24b553171', "files": [
+    {'path': '.gitattributes', 'size': 1824, 'sha256': None},
+    {'path': 'README.md', 'size': 3428, 'sha256': None},
+    {'path': 'SOURCE.json', 'size': 599, 'sha256': None},
+    {'path': 'model_index.json', 'size': 477, 'sha256': None},
+    {'path': 'transformer/config.json', 'size': 737, 'sha256': None},
+    {'path': 'transformer/diffusion_pytorch_model.safetensors', 'size': 7929931224, 'sha256': 'ec04f8d456b197bb0281d0ea7bb263f096d4ba3899233fa5c2ff8aceea8796af'},
+    {'path': 'vae/config.json', 'size': 824, 'sha256': None},
+    {'path': 'vae/diffusion_pytorch_model.safetensors', 'size': 167666902, 'sha256': 'f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3'},
+]}

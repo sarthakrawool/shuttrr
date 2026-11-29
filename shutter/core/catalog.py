@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import DRAMA3_Q8, H3IMAGE_Q8, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
+from shutter.core.pinned_files import DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -584,7 +584,8 @@ AUDIO_FRAMES_PER_S = 44100 / 2048
 
 # Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
 # (shutter/adapters/kandinsky_isr.py, kandinsky_vsr.py; MIT). The official Diffusers bundles are downloaded as they
-# are and read directly (no conversion). Private: hidden from Download a Model unless installed (not published yet).
+# are and read directly (no conversion), pinned and checked file by file. ImageSR is listed in Download a Model;
+# VSR stays hidden unless installed (slow decode, only measured on a 64 GB M5 Max).
 # Numbers come from the Mac Studio M5 Max runs in shutter-ref/sync/kandinsky-sr/REPORT.md once measured.
 KANDINSKY_SR_CHECKED: list[dict[str, Any]] = []
 CATALOG["kandinsky-imagesr-2.0"] = {
@@ -593,13 +594,13 @@ CATALOG["kandinsky-imagesr-2.0"] = {
     "kind": "image", "adapter": "kandinsky-isr", "family": "kandinsky-isr", "variant": "kandinsky-imagesr-2.0",
     "task": "image-upscale",
     "repo": "kandinskylab/Kandinsky-ImageSR-2.0", "folder": "Kandinsky-ImageSR-2.0",
-    "size_gb": 8.1, "min_memory_gb": 8, "min_total_gb": 8,
+    "revision": KANDINSKY_ISR["revision"], "files": KANDINSKY_ISR["files"], "download_skip": ["assets"],
+    "size_gb": round(sum(f["size"] for f in KANDINSKY_ISR["files"]) / GB, 1), "min_memory_gb": 8, "min_total_gb": 8,
     "needs": ["huggingface_hub>=0.34", "Pillow"],
     "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors",
                     "vae/diffusion_pytorch_model.safetensors"],
     "checked_on": KANDINSKY_SR_CHECKED,
     "image_default_size": (2048, 2048), "image_default_steps": 1,
-    "hidden": True,
 }
 KANDINSKY_VSR_CHECKED: list[dict[str, Any]] = []
 CATALOG["kandinsky-vsr-2.0"] = {
@@ -1632,8 +1633,10 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
         elif fetch is not None:
             fetch(e["repo"], dest)
         else:
-            if skip_dirs:
-                _hf_download(e["repo"], dest, e.get("revision"), skip_dirs)
+            # `download_skip`: folders of the repo that are not part of the model (e.g. promo assets)
+            skip_all = list(skip_dirs or []) + [d for d in e.get("download_skip") or [] if d not in (skip_dirs or [])]
+            if skip_all:
+                _hf_download(e["repo"], dest, e.get("revision"), skip_all)
             else:
                 _hf_download(e["repo"], dest, e.get("revision"))
         if need_smooth:
