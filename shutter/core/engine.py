@@ -384,6 +384,7 @@ class Engine:
         self._load_errors: dict[str, str] = {}
         self._load_error_details: dict[str, str] = {}
         self._midrun_refusals: dict[str, int] = {}
+        self._pending_follow: dict[str, list[dict[str, Any]]] = {}   # upscale steps to queue after a job finishes
         self._last_idle_check = clock()
         self._settings_lock = threading.Lock()
         mode = normalize_mode(self.config.default_mode) or DEFAULT_MODE
@@ -1064,6 +1065,21 @@ class Engine:
         if changed:
             self._publish("job.waiting_memory", cur, reason=reason)
 
+    def _chain_upscale(self, job: Job, adapter: Any) -> None:
+        """Queue the optional Upscale step (params.upscale; shutter.core.upscale_chain) after a finished request.
+        Called with self._lock held: only works out the follow-up requests; they are submitted after the lock."""
+        try:
+            from shutter.core import upscale_chain
+            reqs = upscale_chain.follow_up(job, adapter, self.registry)
+        except ValueError as e:
+            job.result["upscale_error"] = str(e)
+            return
+        except Exception as e:      # pragma: no cover - never fail a finished request over its follow-up
+            job.result["upscale_error"] = f"the upscale step could not be queued ({type(e).__name__})"
+            return
+        if reqs:
+            self._pending_follow[job.id] = reqs
+
     def _finish(self, job: Job, state: JobState, message: str = "", kind: str = "") -> None:
         if is_load(job.request) and state == JobState.FAILED:
             self._load_errors[job.request.model] = message or "the model could not be loaded"
@@ -1538,7 +1554,20 @@ class Engine:
                     self._publish("job.requeued", job)
             else:
                 self._midrun_refusals.pop(job.id, None)
+                if state_ == JobState.DONE and not loading:
+                    self._chain_upscale(job, adapter)
                 self._finish(job, state_, message)
+        for follow in self._pending_follow.pop(job.id, []):
+            try:
+                child = self.submit(follow, client=job.client)
+                with self._lock:
+                    job.result.setdefault("upscale_jobs", []).append(child.id)
+                    job.result.setdefault("upscale_job", child.id)
+                    self.store.update(job)
+            except Exception as e:     # the first request is done either way; say why there is no upscale
+                with self._lock:
+                    job.result["upscale_error"] = str(e)
+                    self.store.update(job)
         if state_ == JobState.DONE and not self.config.keep_work_dirs:
             wd = str(work_dir.resolve()) + os.sep
             paths = [req.output] + [v for v in result.values() if isinstance(v, str)]
