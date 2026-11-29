@@ -349,12 +349,14 @@ def _wan_estimates(shape: dict[str, Any], variant: str, h: int, w: int, f: int,
 
 def _image_estimates(model_id: str, h: int, w: int) -> dict[str, int]:
     """Engine memory estimate (bytes) per memory step for an image model, before it is downloaded."""
-    if CATALOG[model_id].get("adapter") == "kandinsky-sr":
-        from shutter.adapters.kandinsky_sr import KandinskySRAdapter
+    if CATALOG[model_id].get("adapter") == "kandinsky-isr":
+        from shutter.adapters.kandinsky_isr import KandinskyISRAdapter
+        from shutter.core import modes as M
         from shutter.types import JobRequest
-        # no memory steps: one honest peak, reported as the whole-model step (its only one)
-        est = KandinskySRAdapter(model_id, Path("/nonexistent"), {}).estimate(JobRequest(model=model_id))
-        return {"resident": int(est.peak)}
+        f = 2 if h >= 1024 and w >= 1024 else 1
+        req = JobRequest(model=model_id, params={"input_size": f"{h // f}x{w // f}", "upscale_factor": f})
+        ests = KandinskyISRAdapter(model_id, Path("/nonexistent"), {}).rung_estimates(req)
+        return {r: int(ests[r].peak) for r in M.RUNG_IDS}
     from shutter.adapters.h3image import H3ImageAdapter
     from shutter.adapters.zimage import ZImageAdapter
     from shutter.types import JobRequest
@@ -373,6 +375,12 @@ def _estimates_any(model_id: str, total_bytes: int, h: int, w: int, f: int, tile
         return _wan_estimates(e["shape"], e.get("variant", model_id), h, w, f, tiled=tiled)
     if e["adapter"] == "longcat-avatar":
         return _longcat_estimates(total_bytes)
+    if e["adapter"] == "kandinsky-vsr":
+        from shutter.adapters.kandinsky_vsr import KandinskyVSRAdapter
+        from shutter.types import JobRequest
+        est = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {}).estimate(
+            JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f}))
+        return {"staged": int(est.peak)}
     return {}
 
 
@@ -541,39 +549,38 @@ CATALOG["minimax-h3-image-8bit"] = {
 }
 AUDIO_FRAMES_PER_S = 44100 / 2048
 
-# Kandinsky ImageSR 2.0 (photo upscaling; shutter/adapters/kandinsky_sr.py, pipeline vendored from
-# kandinskylab/kandinsky-image-sr into shutter/families/kandinsky_sr, MIT licence). The official repo is downloaded
-# as is, no conversion. It runs on PyTorch/MPS, not MLX: torch, diffusers and accelerate deliberately stay out of
-# `needs` (bootstrap.sh pip-installs and imports every entry on every Mac, which would ship ~2 GB of ML stack to
-# everyone) — a request without them fails with the command that installs them. Measured on the 16 GB M5 with the
-# engine running, fp16 on mps: 9.70 GiB process peak (the Metal budget there is about 10.7 GiB: close other apps).
-# bf16 measured 3.5x slower on mps (292 s per 1024 px tile against 84 s), so the adapter defaults to fp16.
-# The one measured run x2'd a 2000x1337 photo to 2674x4000; its size is the entry's default so the fit says
-# "measured" everywhere. x4 costs the same peak per tile (docs/KANDINSKY-SR.md).
-_KANDINSKY_M5 = {"date": "2026-11-28", "mac": "MacBook Pro M5 (Mac17,2)", "memory_gb": 16, "chip": "Apple M5",
-                 "gpu_cores": 10, "frames": 1, "steps": 1}
-KANDINSKY_SR_CHECKED = [
-    dict(_KANDINSKY_M5, size="2674x4000", peaks_gb={"resident": 9.70}, seconds={"resident": 1080},
-         note="x2 of a 2000x1337 photo in float16 on mps: 18 min (84 s per 1024 px tile; the model load adds 54 s). "
-              "On a 16 GB Mac the Metal budget is about 10.7 GiB, so close other apps. The t is the model's own "
-              "calibrated x2 value; x4 takes the same peak per tile"),
-]
+# Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
+# (shutter/adapters/kandinsky_isr.py, kandinsky_vsr.py; MIT). The official Diffusers bundles are downloaded as they
+# are and read directly (no conversion). Private: hidden from Download a Model unless installed (not published yet).
+# Numbers come from the Mac Studio M5 Max runs in shutter-ref/sync/kandinsky-sr/REPORT.md once measured.
+KANDINSKY_SR_CHECKED: list[dict[str, Any]] = []
 CATALOG["kandinsky-imagesr-2.0"] = {
     "name": "Kandinsky ImageSR 2.0",
-    "summary": "Makes a photo bigger and sharper: twice or four times its size in one pass. Give it a picture.",
-    "kind": "image", "adapter": "kandinsky-sr", "family": "kandinsky-sr", "variant": "kandinsky-imagesr-2.0",
+    "summary": "Makes a photo bigger and sharper: the same size, twice or four times, in one pass. Give it a picture.",
+    "kind": "image", "adapter": "kandinsky-isr", "family": "kandinsky-isr", "variant": "kandinsky-imagesr-2.0",
+    "task": "image-upscale",
     "repo": "kandinskylab/Kandinsky-ImageSR-2.0", "folder": "Kandinsky-ImageSR-2.0",
-    "size_gb": 10.5, "min_memory_gb": 16, "min_total_gb": 16,
+    "size_gb": 8.1, "min_memory_gb": 8, "min_total_gb": 8,
     "needs": ["huggingface_hub>=0.34", "Pillow"],
-    "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors.index.json",
+    "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors",
                     "vae/diffusion_pytorch_model.safetensors"],
     "checked_on": KANDINSKY_SR_CHECKED,
-    # the output size of the measured x2 run (the fit classifier and the time line quote measured numbers at
-    # this size); steps 1: the model is a single flow step, which is why the row carries no sample
-    "image_default_size": (2674, 4000), "image_default_steps": 1,
-    # no memory steps: the whole model is in memory for the job and freed when it ends, so the image-kind
-    # preset note about the SSD-streaming step would be wrong here
-    "no_rungs": True,
+    "image_default_size": (2048, 2048), "image_default_steps": 1,
+    "hidden": True,
+}
+KANDINSKY_VSR_CHECKED: list[dict[str, Any]] = []
+CATALOG["kandinsky-vsr-2.0"] = {
+    "name": "Kandinsky VSR 2.0",
+    "summary": "Makes a clip bigger and sharper: SD to Full HD or 2K, twice or four times its size. Give it a clip.",
+    "kind": "video", "adapter": "kandinsky-vsr", "family": "kandinsky-vsr", "variant": "kandinsky-6.0-vsr-2.0",
+    "task": "video-upscale",
+    "repo": "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers", "folder": "Kandinsky-6.0-VSR-2.0",
+    "size_gb": 17.5, "min_memory_gb": 16, "min_total_gb": 16,
+    "needs": ["huggingface_hub>=0.34"],
+    "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors",
+                    "vae/diffusion_pytorch_model.safetensors", "latent_upscaler/diffusion_pytorch_model.safetensors"],
+    "checked_on": KANDINSKY_VSR_CHECKED,
+    "no_rungs": True, "hidden": True,
 }
 
 
@@ -647,6 +654,8 @@ def default_request_any(model_id: str, total_bytes: int) -> tuple[int, int, int]
         from shutter.adapters import longcat as L
         h, w = (480, 832) if 0 < total_bytes < L.SMALL_MAC_BYTES else (704, 1312)
         return h, w, 93
+    if e["adapter"] == "kandinsky-vsr":
+        return 1024, 1536, 121          # the output of a 512x768, 5 s clip at 2x
     return default_request(model_id, total_bytes)
 
 
