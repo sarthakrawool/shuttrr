@@ -356,6 +356,8 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
     var id: String = ""
     var family: String = ""
     var kind: String = ""
+    /// "image-upscale" for upscalers (Kandinsky ImageSR 2.0); "" for every other model.
+    var task: String = ""
     var dir: String = ""
     var installed: Bool = false
     /// not_loaded, loading, waiting_for_memory, loaded, in_use (a request runs on it now; 0.3.1)
@@ -385,7 +387,7 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, family, kind, dir, installed, state, waiting, name
+        case id, family, kind, task, dir, installed, state, waiting, name
         case loadedBytes = "loaded_bytes"
         case loadRequest = "load_request"
         case loadError = "load_error"
@@ -400,6 +402,7 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
         id = c.value(.id, "")
         family = c.value(.family, "")
         kind = c.value(.kind, "")
+        task = c.value(.task, "")
         dir = c.value(.dir, "")
         installed = c.value(.installed, false)
         state = c.value(.state, "")
@@ -956,11 +959,13 @@ struct NewJobRequest: Encodable, Sendable {
     var guidance: Double? = nil
     /// "fast" or "low_memory" for this request only; nil = the engine's setting.
     var mode: String? = nil
+    /// Named input files beyond image / audio (e.g. "video" for a clip upscaler); nil sends nothing.
+    var inputs: [String: String]? = nil
 
     enum CodingKeys: String, CodingKey {
         // `framing` is not sent: the engine no longer has it.
         case model, prompt, negativePrompt = "negative_prompt", image, audio, output, durationS = "duration_s", seed,
-             priority, params
+             priority, params, inputs
         case width, height, frames, steps, guidance, mode
     }
 }

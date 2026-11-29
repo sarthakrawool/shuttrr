@@ -71,6 +71,7 @@ def stage_needs(h: int, w: int, cfg: bool = False) -> P.StageNeeds:
 class ZImageAdapter(Adapter):
     family = "z-image"
     kind = "image"
+    task = "t2i"
     extension = "png"
 
     def __init__(self, model_id: str, model_dir: Path, options: Optional[dict[str, Any]] = None):
@@ -105,7 +106,7 @@ class ZImageAdapter(Adapter):
 
     def describe(self) -> dict[str, Any]:
         d = super().describe()
-        d.update(label="Z-Image Turbo", variant="z-image-turbo", task="t2i")
+        d.update(label="Z-Image Turbo", variant="z-image-turbo", task=self.task)
         return d
 
     # ---- request -> settings

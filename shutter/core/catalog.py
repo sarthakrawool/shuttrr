@@ -287,7 +287,7 @@ def preset_for(model_id: str, total_bytes: int) -> dict[str, Any]:
             "This Mac has under 24 GB of memory, so Shuttrr uses Lowest memory and the half-size final decode.",
             "The half-size decode is not bit-identical to the full one (a 46.6 dB match).",
         ]
-    elif entry.get("kind") == "image" and 0 < total_bytes < SMALL_MAC_BYTES:
+    elif entry.get("kind") == "image" and not entry.get("no_rungs") and 0 < total_bytes < SMALL_MAC_BYTES:
         out["notes"] = [f"This Mac has under {SMALL_MAC_BYTES // GB} GB of memory, so in Fast mode pictures use the "
                         "lowest memory step (the model is read from the SSD as it runs; the same picture, a little "
                         "slower), which leaves room for your other apps."]
@@ -350,6 +350,14 @@ def _wan_estimates(shape: dict[str, Any], variant: str, h: int, w: int, f: int,
 
 def _image_estimates(model_id: str, h: int, w: int) -> dict[str, int]:
     """Engine memory estimate (bytes) per memory step for an image model, before it is downloaded."""
+    if CATALOG[model_id].get("adapter") == "kandinsky-isr":
+        from shutter.adapters.kandinsky_isr import KandinskyISRAdapter
+        from shutter.core import modes as M
+        from shutter.types import JobRequest
+        f = 2 if h >= 1024 and w >= 1024 else 1
+        req = JobRequest(model=model_id, params={"input_size": f"{h // f}x{w // f}", "upscale_factor": f})
+        ests = KandinskyISRAdapter(model_id, Path("/nonexistent"), {}).rung_estimates(req)
+        return {r: int(ests[r].peak) for r in M.RUNG_IDS}
     from shutter.adapters.h3image import H3ImageAdapter
     from shutter.adapters.zimage import ZImageAdapter
     from shutter.types import JobRequest
@@ -368,6 +376,12 @@ def _estimates_any(model_id: str, total_bytes: int, h: int, w: int, f: int, tile
         return _wan_estimates(e["shape"], e.get("variant", model_id), h, w, f, tiled=tiled)
     if e["adapter"] == "longcat-avatar":
         return _longcat_estimates(total_bytes)
+    if e["adapter"] == "kandinsky-vsr":
+        from shutter.adapters.kandinsky_vsr import KandinskyVSRAdapter
+        from shutter.types import JobRequest
+        est = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {}).estimate(
+            JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f}))
+        return {"staged": int(est.peak)}
     return {}
 
 
@@ -568,6 +582,40 @@ CATALOG["minimax-h3-image-8bit"] = {
 }
 AUDIO_FRAMES_PER_S = 44100 / 2048
 
+# Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
+# (shutter/adapters/kandinsky_isr.py, kandinsky_vsr.py; MIT). The official Diffusers bundles are downloaded as they
+# are and read directly (no conversion). Private: hidden from Download a Model unless installed (not published yet).
+# Numbers come from the Mac Studio M5 Max runs in shutter-ref/sync/kandinsky-sr/REPORT.md once measured.
+KANDINSKY_SR_CHECKED: list[dict[str, Any]] = []
+CATALOG["kandinsky-imagesr-2.0"] = {
+    "name": "Kandinsky ImageSR 2.0",
+    "summary": "Makes a photo bigger and sharper: the same size, twice or four times, in one pass. Give it a picture.",
+    "kind": "image", "adapter": "kandinsky-isr", "family": "kandinsky-isr", "variant": "kandinsky-imagesr-2.0",
+    "task": "image-upscale",
+    "repo": "kandinskylab/Kandinsky-ImageSR-2.0", "folder": "Kandinsky-ImageSR-2.0",
+    "size_gb": 8.1, "min_memory_gb": 8, "min_total_gb": 8,
+    "needs": ["huggingface_hub>=0.34", "Pillow"],
+    "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors",
+                    "vae/diffusion_pytorch_model.safetensors"],
+    "checked_on": KANDINSKY_SR_CHECKED,
+    "image_default_size": (2048, 2048), "image_default_steps": 1,
+    "hidden": True,
+}
+KANDINSKY_VSR_CHECKED: list[dict[str, Any]] = []
+CATALOG["kandinsky-vsr-2.0"] = {
+    "name": "Kandinsky VSR 2.0",
+    "summary": "Makes a clip bigger and sharper: SD to Full HD or 2K, twice or four times its size. Give it a clip.",
+    "kind": "video", "adapter": "kandinsky-vsr", "family": "kandinsky-vsr", "variant": "kandinsky-6.0-vsr-2.0",
+    "task": "video-upscale",
+    "repo": "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers", "folder": "Kandinsky-6.0-VSR-2.0",
+    "size_gb": 17.5, "min_memory_gb": 16, "min_total_gb": 16,
+    "needs": ["huggingface_hub>=0.34"],
+    "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors",
+                    "vae/diffusion_pytorch_model.safetensors", "latent_upscaler/diffusion_pytorch_model.safetensors"],
+    "checked_on": KANDINSKY_VSR_CHECKED,
+    "no_rungs": True, "hidden": True,
+}
+
 
 def is_audio(model_id: str) -> bool:
     return CATALOG.get(model_id, {}).get("kind") == "audio"
@@ -639,6 +687,8 @@ def default_request_any(model_id: str, total_bytes: int) -> tuple[int, int, int]
         from shutter.adapters import longcat as L
         h, w = (480, 832) if 0 < total_bytes < L.SMALL_MAC_BYTES else (704, 1312)
         return h, w, 93
+    if e["adapter"] == "kandinsky-vsr":
+        return 1024, 1536, 121          # the output of a 512x768, 5 s clip at 2x
     return default_request(model_id, total_bytes)
 
 

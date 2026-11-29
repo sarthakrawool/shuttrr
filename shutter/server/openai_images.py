@@ -97,9 +97,12 @@ def _common(engine: Any, body: dict[str, Any]) -> dict[str, Any]:
     models = {m["id"]: m for m in engine.registry.list()}
     model = body.get("model")
     if model in (None, ""):
-        imgs = _image_models(engine)
+        # the default must be able to answer what the Images API asks: a prompt in, a picture out. An
+        # upscaler (task "image-upscale") only enlarges a picture you hand it, so it never gets picked here.
+        imgs = [m for m in _image_models(engine) if models[m].get("task") != "image-upscale"]
         if not imgs:
-            raise ShimError(400, "no image model is configured (GET /v1/models lists kind \"image\")", "model")
+            raise ShimError(400, "no text-to-image model is configured (GET /v1/models lists kind \"image\")",
+                            "model")
         model = imgs[0]
     if not isinstance(model, str) or model not in models:
         raise ShimError(404, f"unknown model {model!r}; image models: {', '.join(_image_models(engine)) or 'none'}",
@@ -107,6 +110,10 @@ def _common(engine: Any, body: dict[str, Any]) -> dict[str, Any]:
     kind = models[model].get("kind") or "unknown"
     if kind != "image":
         raise ShimError(400, f"model {model!r} is a {kind} model; the Images API serves image models only", "model")
+    if models[model].get("task") == "image-upscale":
+        raise ShimError(400, f"model {model!r} only enlarges a picture you give it; the Images API writes "
+                             "pictures from a prompt — run the upscaler with POST /v1/jobs with inputs.image",
+                        "model")
     params = body.get("params") or {}
     if isinstance(params, str):
         try:

@@ -26,6 +26,9 @@ BUILTIN_FAMILIES: dict[str, str] = {
     "z-image": "shutter.adapters.zimage:ZImageAdapter",
     "h3-image": "shutter.adapters.h3image:H3ImageAdapter",
     "fasth3": "shutter.adapters.fasth3:FastH3Adapter",
+    "kandinsky-sr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",   # the 0.3.x PyTorch adapter's id, now MLX
+    "kandinsky-isr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",
+    "kandinsky-vsr": "shutter.adapters.kandinsky_vsr:KandinskyVSRAdapter",
     "dummy": "shutter.adapters.dummy:DummyAdapter",
     "dummy-image": "shutter.adapters.dummy:DummyImageAdapter",
 }
@@ -169,12 +172,13 @@ class Registry:
             spec = self.spec(mid)
             family = spec["adapter"]
             row: dict[str, Any] = {
-                "id": mid, "family": family, "kind": "", "dir": spec["dir"],
+                "id": mid, "family": family, "kind": "", "task": "", "dir": spec["dir"],
                 "installed": False, "error": None, "options": spec.get("options") or {},
             }
             try:
                 cls = self.adapter_class(family)
                 row["kind"] = getattr(cls, "kind", "")
+                row["task"] = getattr(cls, "task", "")
                 needs_dir = getattr(cls, "needs_model_dir", True)
                 row["installed"] = os.path.isdir(spec["dir"]) or not needs_dir
                 # the folder was deleted (or its drive is unplugged): the engine hides the row and refuses requests

@@ -133,6 +133,7 @@ def stage_needs(h: int, w: int, text_tokens: int = 256, refs: tuple = ()) -> P.S
 class H3ImageAdapter(ZImageAdapter):
     family = "h3-image"
     kind = "image"
+    task = "t2i"
     extension = "png"
 
     # ---- build
@@ -165,7 +166,7 @@ class H3ImageAdapter(ZImageAdapter):
 
     def describe(self) -> dict[str, Any]:
         d = super().describe()
-        d.update(label="MiniMax-H3-Image", variant="minimax-h3-image", task="t2i", references=MAX_REFERENCES,
+        d.update(label="MiniMax-H3-Image", variant="minimax-h3-image", task=self.task, references=MAX_REFERENCES,
                  licence="MiniMax-H3-Image Community License Agreement")
         return d
 

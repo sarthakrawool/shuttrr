@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 
 /// Sheet for POST /v1/jobs: model, prompt, image path, audio path, seed, priority, and an Advanced section
 /// (size, frames or duration, steps, guidance, shift, tiled decode, memory step) that starts from the model's
-/// defaults and can be changed freely. An engine without request options shows the plain sheet.
+/// defaults and can be changed freely. An upscaler (model task "image-upscale") shows the picture, factor and
+/// strength instead of a prompt. An engine without request options shows the plain sheet.
 struct NewJobSheet: View {
     @EnvironmentObject private var store: EngineStore
     @Environment(\.dismiss) private var dismiss
@@ -36,6 +37,13 @@ struct NewJobSheet: View {
     /// Reference pictures for models that read them (MiniMax-H3-Image), referred to as <Picture 1>, <Picture 2>, …
     @State private var refPaths: [String] = ["", "", ""]
     @State private var cleanTexture = true
+    // Upscalers (Kandinsky ImageSR 2.0): how many times bigger, and the strength ladder (-1 = the model's own)
+    @State private var upscaleFactor = 2
+    @State private var videoPath = ""
+    @State private var videoFactor = "2"
+    @State private var creativity = -1
+    /// Optional Upscale step after a picture or clip (params.upscale; the engine queues the upscaler afterwards).
+    @State private var afterUpscale = "off"
     @State private var submitting = false
     @State private var error: String?
 
@@ -65,10 +73,21 @@ struct NewJobSheet: View {
         (store.models.first { $0.id == model }?.kind ?? "") == "audio"
     }
 
+    /// The chosen model upscales one picture (task "image-upscale"): the sheet shows the picture, the factor
+    /// and the strength instead of a prompt.
+    private var isUpscale: Bool {
+        (store.models.first { $0.id == model }?.task ?? "") == "image-upscale"
+    }
+
+    /// The chosen model upscales a clip (task "video-upscale"): clip, factor and attention instead of a prompt.
+    private var isVideoUpscale: Bool {
+        (store.models.first { $0.id == model }?.task ?? "") == "video-upscale"
+    }
+
     /// The chosen model makes pictures (kind "image"): prompt, negative prompt, count and style instead of
-    /// image / audio paths and duration.
+    /// image / audio paths and duration. An upscaler is kind "image" too, but it has its own form above.
     private var isImage: Bool {
-        options?.isImage == true || (store.models.first { $0.id == model }?.kind ?? "") == "image"
+        !isUpscale && (options?.isImage == true || (store.models.first { $0.id == model }?.kind ?? "") == "image")
     }
 
     private var modelChoices: [ModelInfo] {
@@ -91,6 +110,10 @@ struct NewJobSheet: View {
 
                 if isVoice {
                     voiceFields
+                } else if isUpscale {
+                    upscaleFields
+                } else if isVideoUpscale {
+                    videoUpscaleFields
                 } else if isImage {
                     imageFields
                 } else {
@@ -340,6 +363,75 @@ struct NewJobSheet: View {
         }
     }
 
+    // MARK: Upscale (Kandinsky ImageSR 2.0)
+
+    /// The strength ladder in plain words at the ends; the middle rungs are just the number.
+    private static func strengthLabel(_ level: Int) -> String {
+        switch level {
+        case 0: return "0 — keeps the picture most faithful"
+        case 8: return "8 — invents the most detail"
+        default: return "\(level)"
+        }
+    }
+
+    private var upscaleFields: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            Text("Takes one picture and returns it bigger and sharper. No prompt.")
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.Palette.muted)
+            LabeledField("Picture") {
+                PathField(path: $imagePath, placeholder: "~/Pictures/IMG_0143.jpg", types: [.image],
+                          title: "picture")
+            }
+            HStack(alignment: .top, spacing: Theme.Space.s4) {
+                LabeledField("Factor") {
+                    Picker("Factor", selection: $upscaleFactor) {
+                        Text("x2").tag(2)
+                        Text("x4").tag(4)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
+                    .help("The picture comes back that many times its size")
+                }
+                LabeledField("Strength") {
+                    Picker("Strength", selection: $creativity) {
+                        Text("Default").tag(-1)
+                        ForEach(0...8, id: \.self) { level in
+                            Text(Self.strengthLabel(level)).tag(level)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
+                    .help("How much the model may invent. Default is the strength this factor is calibrated to.")
+                }
+            }
+        }
+    }
+
+    private var videoUpscaleFields: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            Text("Takes one clip and returns it bigger and sharper (its sound is kept). No prompt.")
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.Palette.muted)
+            LabeledField("Clip") {
+                PathField(path: $videoPath, placeholder: "~/Movies/clip.mp4", types: [.movie], title: "clip")
+            }
+            LabeledField("Factor") {
+                Picker("Factor", selection: $videoFactor) {
+                    Text("x2").tag("2")
+                    Text("x2.25").tag("2.25")
+                    Text("x4").tag("4")
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
+                .help("The clip comes back that many times its size (x2.25 takes 480p to 1080p)")
+            }
+        }
+    }
+
     // MARK: Advanced
 
     private var advanced: some View {
@@ -371,6 +463,7 @@ struct NewJobSheet: View {
                         RequestValueFields(draft: $draft, options: options, estimate: estimate)
                     }
                     loraFields
+                    if offersUpscale { upscaleAfter }
                     if showsMemoryStep { memoryStep }
                     if editable, let options {
                         HStack {
@@ -384,6 +477,27 @@ struct NewJobSheet: View {
                 }
                 .transition(.opacity)
             }
+        }
+    }
+
+    /// An installed upscaler for what this model makes (task image-upscale / video-upscale).
+    private var offersUpscale: Bool {
+        guard !isUpscale, !isVideoUpscale, !isVoice, let m = store.models.first(where: { $0.id == model }) else { return false }
+        let want = m.kind == "image" ? "image-upscale" : (m.kind == "video" ? "video-upscale" : "")
+        return !want.isEmpty && store.models.contains { $0.task == want }
+    }
+
+    private static let upscaleChoices = [KitOption(value: "off", label: "Off"),
+                                         KitOption(value: "2x", label: "2x"),
+                                         KitOption(value: "4x", label: "4x")]
+
+    private var upscaleAfter: some View {
+        LabeledField("Upscale after") {
+            KitSegmented(options: Self.upscaleChoices, selection: $afterUpscale)
+            Text(afterUpscale == "off" ? "The result as the model makes it."
+                 : "A second request upscales the result \(afterUpscale) with Kandinsky SR once it is done.")
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.Palette.ink2)
         }
     }
 
@@ -508,6 +622,14 @@ struct NewJobSheet: View {
                 return
             }
         }
+        if isVideoUpscale && videoPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            error = "Choose the clip to upscale."
+            return
+        }
+        if isUpscale && imagePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            error = "Choose the picture to upscale."
+            return
+        }
         var req = NewJobRequest(
             model: model,
             prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -528,9 +650,19 @@ struct NewJobSheet: View {
             if takes > 1 { params["takes"] = .number(Double(takes)) }
             params["max_chars"] = .number(splitText ? 120 : 300)
         }
-        if isImage {
+        if isVideoUpscale {
             req.image = nil
             req.audio = nil
+            req.durationS = nil
+            req.inputs = ["video": (videoPath as NSString).expandingTildeInPath]
+            params["upscale_factor"] = .number(Double(videoFactor) ?? 2)
+        } else if isUpscale {
+            req.audio = nil
+            req.durationS = nil
+            params["upscale_factor"] = .number(Double(upscaleFactor))
+            if creativity >= 0 { params["creativity"] = .number(Double(creativity)) }
+        } else if isImage {
+            req.image = nil
             req.durationS = nil
             let neg = negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
             if !neg.isEmpty { req.negativePrompt = neg }
@@ -560,6 +692,7 @@ struct NewJobSheet: View {
             if let shift = v.shift { params["shift"] = .number(shift) }
             params["vae_tile"] = .bool(draft.vaeTile)
         }
+        if offersUpscale && afterUpscale != "off" { params["upscale"] = .string(afterUpscale) }
         if showsMemoryStep, let settings = store.settings {
             req.mode = mode
             if mode == "low_memory", settings.ladder.indices.contains(rungIndex) {

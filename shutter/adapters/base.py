@@ -61,6 +61,9 @@ class Adapter(abc.ABC):
     family: str = ""
     #: "video" | "image"
     kind: str = "video"
+    #: what the model does with a request: "t2i", "image-upscale", a wan model_type …; "" when the adapter
+    #: does not say. registry.list() reports it; the OpenAI Images shim only serves text-to-image models.
+    task: str = ""
 
     def __init__(self, model_id: str, model_dir: Path, options: Optional[dict[str, Any]] = None):
         self.model_id = model_id
