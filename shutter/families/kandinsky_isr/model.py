@@ -61,6 +61,29 @@ def rope_tables(t: int, h: int, w: int, axes_dims=(32, 48, 48), scale=(1.0, 1.0,
     return mx.cos(args), mx.sin(args)
 
 
+@mx.compile
+def _modln(x: mx.array, shift: mx.array, scale: mx.array) -> mx.array:
+    return (_layer_norm32(x) * (scale + 1.0) + shift).astype(x.dtype)
+
+
+@mx.compile
+def _gate_add(x: mx.array, gate: mx.array, h: mx.array) -> mx.array:
+    return (x.astype(mx.float32) + gate * h.astype(mx.float32)).astype(x.dtype)
+
+
+@mx.compile
+def _bias_add(x: mx.array, bias: mx.array) -> mx.array:
+    return (x.astype(mx.float32) + bias).astype(x.dtype)
+
+
+@mx.compile
+def _norm_rope(y: mx.array, w: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    """[B, L, H, D] projections -> RMSNorm (fp32) -> heads-first -> RoPE -> bf16, as one fused graph."""
+    dt = y.dtype
+    y = mx.fast.rms_norm(y.astype(mx.float32), w.astype(mx.float32), RMS_EPS).astype(dt)
+    return apply_rope(mx.transpose(y, (0, 2, 1, 3)), cos, sin).astype(dt)
+
+
 def apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
     """x [B, H, L, D] -> rotated in float32, cast to bf16 (the reference casts the rotated q/k to bfloat16)."""
     B, H, L, D = x.shape
@@ -91,13 +114,8 @@ class Attention(nn.Module):
         H, D = self.num_heads, self.head_dim
         dt = x.dtype
 
-        def heads(p, norm):
-            y = p(x).reshape(B, L, H, D)
-            y = mx.fast.rms_norm(y.astype(mx.float32), norm.weight.astype(mx.float32), RMS_EPS).astype(dt)
-            return mx.transpose(y, (0, 2, 1, 3))
-
-        q = apply_rope(heads(self.to_query, self.query_norm), cos, sin).astype(dt)
-        k = apply_rope(heads(self.to_key, self.key_norm), cos, sin).astype(dt)
+        q = _norm_rope(self.to_query(x).reshape(B, L, H, D), self.query_norm.weight, cos, sin)
+        k = _norm_rope(self.to_key(x).reshape(B, L, H, D), self.key_norm.weight, cos, sin)
         v = mx.transpose(self.to_value(x).reshape(B, L, H, D), (0, 2, 1, 3))
         o = mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0 / math.sqrt(D))
         return self.out_layer(mx.transpose(o, (0, 2, 1, 3)).reshape(B, L, C))
@@ -127,13 +145,11 @@ class Block(nn.Module):
         dt = x.dtype
         mod = self.visual_modulation_table[t_index].astype(mx.float32)        # [6*dim]
         shift, scale, gate, ff_shift, ff_scale, ff_gate = mx.split(mod, 6, axis=-1)
-        h = (_layer_norm32(x) * (scale + 1.0) + shift).astype(dt)
-        h = self.self_attention(h, cos, sin)
-        x = (x.astype(mx.float32) + gate * h.astype(mx.float32)).astype(dt)
-        x = (x.astype(mx.float32) + self.xattn_bias_table[t_index]).astype(dt)
-        h = (_layer_norm32(x) * (ff_scale + 1.0) + ff_shift).astype(dt)
-        h = self.feed_forward(h)
-        return (x.astype(mx.float32) + ff_gate * h.astype(mx.float32)).astype(dt)
+        h = self.self_attention(_modln(x, shift, scale), cos, sin)
+        x = _gate_add(x, gate, h)
+        x = _bias_add(x, self.xattn_bias_table[t_index])
+        h = self.feed_forward(_modln(x, ff_shift, ff_scale))
+        return _gate_add(x, ff_gate, h)
 
 
 class Modulation(nn.Module):
