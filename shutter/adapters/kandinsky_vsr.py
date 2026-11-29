@@ -8,8 +8,9 @@ Configure a model with the official Diffusers bundle as downloaded
 Request: `inputs.video` (a clip on this Mac or an upload id). Params:
 
   upscale_factor   2, 2.25 or 4 (default 2). 2.25 = a 1.125x bilinear pre-upscale, then the x2 model
-  attention        nabla (default: the sparse attention the model was trained and released with, computed exactly
-                   over the blocks it keeps) or dense (every token pair; a slightly different clip)
+  attention        dense (default: every token pair, as diffusers runs it on CPU/MPS; 17 s per tile forward on an
+                   M5 Max) or nabla (the sparse attention of the released CUDA kernel, computed exactly; ~3.7x slower
+                   on Apple GPUs until a block-sparse kernel exists)
   overlap          minimum tile overlap, 0 up to 1 (default 0.2)
   tiles_batch      tiles per model call, 1..4 (default 1)
   encode_chunk / decode_chunk   latent frames per K-VAE chunk (defaults 4 / 1); the clip is the same for any value
@@ -99,7 +100,7 @@ class KandinskyVSRAdapter(Adapter):
     def settings_for(self, request: JobRequest) -> dict[str, Any]:
         p = request.params or {}
         scale = parse_scale(p.get("upscale_factor", self._opt("default_factor", 2)))
-        att = str(p.get("attention", self._opt("attention", "nabla"))).lower()
+        att = str(p.get("attention", self._opt("attention", "dense"))).lower()
         if att not in ("nabla", "dense"):
             raise ValueError("attention must be nabla or dense")
         ov = float(p.get("overlap", 0.2))
