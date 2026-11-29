@@ -111,7 +111,7 @@ class KandinskyVSRAdapter(Adapter):
         ec, dc = int(p.get("encode_chunk", 4)), int(p.get("decode_chunk", self._opt("decode_chunk", 1)))
         if not (1 <= ec <= 16 and 1 <= dc <= 16):
             raise ValueError("encode_chunk and decode_chunk must be from 1 to 16 latent frames")
-        return {"scale": scale, "attention": "nabla_gather" if att == "nabla" else "dense", "overlap": ov,
+        return {"scale": scale, "attention": "nabla_union" if att == "nabla" else "dense", "overlap": ov,
                 "tiles_batch": tb, "encode_chunk": ec, "decode_chunk": dc,
                 "seed": int(p.get("seed", request.seed or 0))}
 

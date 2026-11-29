@@ -18,7 +18,7 @@ def test_settings_rules(tmp_path):
     a = KandinskyVSRAdapter("v", tmp_path, {})
     s = a.settings_for(JobRequest(model="v", params={"upscale_factor": 4, "attention": "dense"}))
     assert s["scale"] == 4 and s["attention"] == "dense"
-    assert a.settings_for(JobRequest(model="v"))["attention"] == "nabla_gather"
+    assert a.settings_for(JobRequest(model="v"))["attention"] == "nabla_union"
     for bad in ({"attention": "flash"}, {"tiles_batch": 9}, {"overlap": 1.5}, {"decode_chunk": 0}):
         with pytest.raises(ValueError):
             a.settings_for(JobRequest(model="v", params=bad))
