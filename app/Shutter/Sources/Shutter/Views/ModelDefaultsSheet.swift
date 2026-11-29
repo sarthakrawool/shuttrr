@@ -3,6 +3,7 @@ import SwiftUI
 /// A model's own defaults: the values every new request for it starts from. Saved by the engine
 /// (PUT /v1/models/<id>/defaults), so they survive updates; "Reset to this Mac's defaults" removes them (DELETE).
 struct ModelDefaultsSheet: View {
+    @EnvironmentObject private var store: EngineStore
     let model: ModelInfo
     let onDone: () -> Void
 
@@ -14,6 +15,9 @@ struct ModelDefaultsSheet: View {
     @State private var estimate: RequestEstimate?
     @State private var busy = false
     @State private var error: String?
+    @State private var vaePick = ""
+    @State private var vaeBusy = false
+    @State private var vaeNote: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -80,6 +84,10 @@ struct ModelDefaultsSheet: View {
         case .failed(let message):
             note(message, color: Theme.Palette.danger)
         case .ready:
+            if let options, let vae = options.vae {
+                vaeSection(vae)
+                Hairline()
+            }
             if let options, options.editable {
                 RequestValueFields(draft: $draft, options: options, estimate: estimate)
                 Hairline()
@@ -102,6 +110,77 @@ struct ModelDefaultsSheet: View {
         }
     }
 
+    /// Picture decoder (MiniMax-H3-Image): Smooth VAE (recommended) or the original. Applied at once (it is not one
+    /// of the request values); a decoder that is not on this Mac is downloaded then, and both stay once fetched.
+    @ViewBuilder
+    private func vaeSection(_ vae: VAEOptions) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s2) {
+            HStack(spacing: Theme.Space.s3) {
+                Text("Picture decoder (VAE)").font(Theme.Fonts.metaMedium).foregroundStyle(Theme.Palette.ink2)
+                Spacer(minLength: Theme.Space.s3)
+                if vaeBusy { ProgressView().controlSize(.small) }
+                Picker("Picture decoder (VAE)", selection: $vaePick) {
+                    ForEach(vae.choices) { c in Text(c.label).tag(c.id) }
+                }
+                .pickerStyle(.radioGroup)
+                .horizontalRadioGroupLayout()
+                .labelsHidden()
+                .fixedSize()
+                .disabled(vaeBusy || !store.connection.isConnected)
+                .onChange(of: vaePick) { _, new in
+                    if !new.isEmpty, new != options?.vae?.selected { applyVAE(new) }
+                }
+            }
+            if let c = vae.choice(vaePick.isEmpty ? vae.selected : vaePick) {
+                Text(c.detail)
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !c.credit.isEmpty {
+                    Text(c.credit)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                if let vaeNote {
+                    Text(vaeNote).font(Theme.Fonts.meta).foregroundStyle(Theme.Palette.violet)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !c.installed {
+                    Text("Not on this Mac yet: \(Fmt.gb(c.downloadBytes)) to download.")
+                        .font(Theme.Fonts.meta).foregroundStyle(Theme.Palette.violet)
+                }
+            }
+            ForEach(vae.choices.filter { $0.id != (vaePick.isEmpty ? vae.selected : vaePick) && !$0.installed }) { c in
+                Text("Switching to \(c.label.lowercased()) downloads it (\(Fmt.gb(c.downloadBytes))). Both stay on this Mac.")
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func applyVAE(_ id: String) {
+        vaeBusy = true
+        vaeNote = nil
+        error = nil
+        Task { @MainActor in
+            defer { vaeBusy = false }
+            do {
+                let o = try await store.setVAE(model.id, id)
+                if let v = o.vae { options?.vae = v }
+                if let c = o.vae?.choice(id) {
+                    vaeNote = o.downloadStarted
+                        ? "Downloading the \(c.name) (\(Fmt.gb(c.downloadBytes))). Until it is here, pictures use the decoder already on this Mac. Progress shows in the Models list."
+                        : (c.installed ? "New pictures use the \(c.name)." : nil)
+                }
+            } catch {
+                self.error = error.localizedDescription
+                vaePick = options?.vae?.selected ?? ""
+            }
+        }
+    }
+
     private func note(_ text: String, color: Color = Theme.Palette.ink2) -> some View {
         Text(text)
             .font(Theme.Fonts.row)
@@ -112,6 +191,7 @@ struct ModelDefaultsSheet: View {
 
     private func adopt(_ o: RequestOptions) {
         options = o
+        vaePick = o.vae?.selected ?? ""
         draft = RequestDraft(o.defaults, image: o.isImage)
         estimate = o.estimate
         phase = .ready

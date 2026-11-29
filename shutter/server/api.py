@@ -425,6 +425,16 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
     async def get_catalog(request: Request) -> Response:
         return JSONResponse(await asyncio.to_thread(_catalog))
 
+    def _installed_update(mid: str) -> bool:
+        from shutter.core import catalog as cat
+        from shutter.core.config import Config
+        spec = (Config.load(engine.config.path).models or {}).get(mid) or {}
+        if not spec.get("dir"):
+            return False
+        folder = Path(os.path.expanduser(spec["dir"]))
+        e = cat.CATALOG[mid]
+        return cat.is_complete(folder, e) and cat.update_for(folder, e, spec.get("options")) is not None
+
     async def start_download(request: Request) -> Response:
         import subprocess
         import sys
@@ -439,6 +449,8 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         if fit["level"] == "no_fit" and request.query_params.get("force") not in ("1", "true"):
             return _err(409, f"{cat.CATALOG[mid]['name']} does not fit this Mac. {fit['reason']}")
         local = await asyncio.to_thread(cat.find_on_disk, engine.config, mid)
+        if local is not None and await asyncio.to_thread(_installed_update, mid):
+            local = None       # installed, but missing a part this Shuttrr offers (e.g. the Smooth VAE): fetch it
         if local is None and not await asyncio.to_thread(cat.remote_ready, mid):
             return _err(409, f"{cat.CATALOG[mid]['name']} is not ready to download yet: its files are still uploading.")
         # a model under its own licence (Fish Audio Drama 3) downloads only after the person accepts it
@@ -456,18 +468,28 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
             except cat.DownloadError as e:
                 return _err(409, str(e))
             return JSONResponse(await asyncio.to_thread(_catalog), status_code=202)
-        st = cat.read_state(engine.config, mid)
-        if not (st and st.get("state") in cat.RUNNING):      # downloading, or converting a Wan download
-            env = dict(os.environ, SHUTTER_HOME=str(engine.config.home))
-            log = open(os.path.join(engine.config.home, "download.log"), "ab")
-            subprocess.Popen([sys.executable, "-m", "shutter.cli", "download", mid, "--quiet"], env=env,
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-            for _ in range(20):                          # let it write its first progress line
-                await asyncio.sleep(0.1)
-                st = cat.read_state(engine.config, mid)
-                if st and st.get("pid") and st.get("state") in cat.RUNNING + ("failed", "done"):
-                    break
+        await _spawn_download(mid)
         return JSONResponse(await asyncio.to_thread(_catalog), status_code=202)
+
+    async def _spawn_download(mid: str) -> bool:
+        """Start `shutter download <mid>` in its own process unless one is running. True when one was started."""
+        import subprocess
+        import sys
+
+        from shutter.core import catalog as cat
+        st = cat.read_state(engine.config, mid)
+        if st and st.get("state") in cat.RUNNING:      # downloading, or converting a Wan download
+            return False
+        env = dict(os.environ, SHUTTER_HOME=str(engine.config.home))
+        log = open(os.path.join(engine.config.home, "download.log"), "ab")
+        subprocess.Popen([sys.executable, "-m", "shutter.cli", "download", mid, "--quiet"], env=env,
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        for _ in range(20):                          # let it write its first progress line
+            await asyncio.sleep(0.1)
+            st = cat.read_state(engine.config, mid)
+            if st and st.get("pid") and st.get("state") in cat.RUNNING + ("failed", "done"):
+                break
+        return True
 
     async def stop_download(request: Request) -> Response:
         from shutter.core import catalog as cat
@@ -538,6 +560,30 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         code, val = await asyncio.to_thread(_ro_call, ro.request_options, mid)
         return JSONResponse(val) if code == 200 else _err(code, val)
 
+    async def put_vae(request: Request) -> Response:
+        """MiniMax-H3-Image's picture decoder: {"vae": "smooth" | "original"}. Saved at once; a decoder that is not
+        on disk yet is downloaded (only that part). Returns the request options plus "download_started"."""
+        from shutter.core import request_options as ro
+        mid = request.path_params["model_id"]
+        try:
+            data = await _json_body(request)
+        except ValueError:
+            return _err(400, "body must be JSON")
+        if not isinstance(data, dict):
+            return _err(400, "body must be a JSON object")
+        code, val = await asyncio.to_thread(_ro_call, ro.set_vae, mid, data.get("vae"))
+        if code != 200:
+            return _err(code, val)
+        await asyncio.to_thread(_apply_options, mid)
+        started = False
+        sel = next((c for c in val.get("choices") or [] if c["id"] == val.get("selected")), None)
+        if sel is not None and not sel["installed"] and mid in getattr(engine.config, "models", {}):
+            started = await _spawn_download(mid)
+        code, opts = await asyncio.to_thread(_ro_call, ro.request_options, mid)
+        if code != 200:
+            return _err(code, opts)
+        return JSONResponse({**opts, "download_started": started})
+
     async def delete_defaults(request: Request) -> Response:
         from shutter.core import request_options as ro
         mid = request.path_params["model_id"]
@@ -564,6 +610,7 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         Route("/v1/models/{model_id}/estimate", post_estimate, methods=["POST"]),
         Route("/v1/models/{model_id}/defaults", put_defaults, methods=["PUT"]),
         Route("/v1/models/{model_id}/defaults", delete_defaults, methods=["DELETE"]),
+        Route("/v1/models/{model_id}/vae", put_vae, methods=["PUT"]),
         Route("/v1/catalog", get_catalog, methods=["GET"]),
         Route("/v1/catalog/{model_id}/download", start_download, methods=["POST"]),
         Route("/v1/catalog/{model_id}/download", stop_download, methods=["DELETE"]),

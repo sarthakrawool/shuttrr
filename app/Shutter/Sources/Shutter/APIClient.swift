@@ -176,6 +176,13 @@ struct APIClient: Sendable {
         return try await send("PUT", "/v1/models/\(escape(model))/defaults", body: body)
     }
 
+    /// PUT /v1/models/<id>/vae {"vae": id}: MiniMax-H3-Image's picture decoder. The engine saves it and starts a
+    /// download of that decoder when it is not on this Mac yet (`downloadStarted`).
+    func setVAE(model: String, vae: String) async throws -> RequestOptions {
+        let body = try JSONEncoder().encode(["vae": vae])
+        return try await send("PUT", "/v1/models/\(escape(model))/vae", body: body)
+    }
+
     /// DELETE /v1/models/<id>/defaults: back to this Mac's starting values.
     func resetDefaults(model: String) async throws -> RequestOptions {
         try await send("DELETE", "/v1/models/\(escape(model))/defaults")

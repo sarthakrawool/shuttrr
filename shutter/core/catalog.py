@@ -17,10 +17,11 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
 from shutter.core.pinned_files import DRAMA3_Q8, H3IMAGE_Q8, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
+from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
 
@@ -508,7 +509,28 @@ H3IMAGE_LICENCE = {
         "you publish them.",
         "MiniMax-H3-Image is licensed under the MiniMax-H3-Image Community License Agreement, Copyright © 2026 "
         "MiniMax. All Rights Reserved.",
+        "The default picture decoder, the Smooth VAE, is a fine-tune of MiniMax-H3-Image's VAE decoder by Ostris "
+        "(huggingface.co/ostris/ostris_h3_image_vae), under the same licence. Shuttrr fetches it from Ostris's "
+        "page. You can switch back to MiniMax's original decoder in the model's Defaults.",
     ],
+}
+# MiniMax-H3-Image's picture decoder (VAE): Ostris's decoder fine-tune (shutter/families/h3image/smoothvae.py) is the
+# default for new installs; MiniMax's own decoder (vae/ in Shuttrr's repo) can be picked instead in the model's
+# Defaults (option "vae"), and is fetched then if it is not there. Both stay on disk once fetched.
+H3IMAGE_VAE = {
+    "default": "smooth",
+    "option": "vae",
+    "choices": {
+        "smooth": {"label": "Smooth (recommended)", "name": "Smooth VAE", "folder": SV.FOLDER,
+                   "detail": "Ostris's fine-tune of the decoder: calmer fine detail, cleaner small text and faces.",
+                   "credit": "Decoder fine-tune by Ostris (huggingface.co/ostris/ostris_h3_image_vae), "
+                             "MiniMax-H3-Image licence.",
+                   "download_bytes": SV.DOWNLOAD_BYTES},
+        "original": {"label": "Original", "name": "original VAE", "folder": "vae",
+                     "detail": "The decoder MiniMax released with the model.",
+                     "credit": "",
+                     "download_bytes": sum(f["size"] for f in H3IMAGE_Q8["files"] if f["path"].startswith("vae/"))},
+    },
 }
 _H3IMAGE_M5 = {"date": "2026-11-27", "mac": "MacBook Pro M5 (Mac17,2)", "memory_gb": 16, "mlx": "0.32.5",
                "chip": "Apple M5", "gpu_cores": 10, "frames": 1, "steps": 6, "identical": True, "with_app": True}
@@ -529,10 +551,14 @@ CATALOG["minimax-h3-image-8bit"] = {
     "kind": "image", "adapter": "h3-image", "family": "h3-image", "variant": "minimax-h3-image",
     "repo": "SarthakRawool/MiniMax-H3-Image-MLX-8bit-LowMem", "folder": "MiniMax-H3-Image-MLX-8bit-LowMem",
     "revision": H3IMAGE_Q8["revision"], "files": H3IMAGE_Q8["files"],
-    "size_gb": round(sum(f["size"] for f in H3IMAGE_Q8["files"]) / GB, 1), "min_memory_gb": 16,
+    # a new install fetches the Smooth VAE instead of vae/ (same size)
+    "size_gb": round((sum(f["size"] for f in H3IMAGE_Q8["files"] if not f["path"].startswith("vae/"))
+                      + SV.DOWNLOAD_BYTES) / GB, 1), "min_memory_gb": 16,
     "licence": H3IMAGE_LICENCE,
     "needs": ["mlx>=0.31", "tokenizers>=0.20", "huggingface_hub>=0.34"],
-    "check_files": ["h3image.json", "transformer", "text_encoder", "vae", "tokenizer/tokenizer.json"],
+    # either picture decoder counts (vae/ = MiniMax's, vae_smooth/ = Ostris's fine-tune, the default since 0.3.8)
+    "check_files": ["h3image.json", "transformer", "text_encoder", ("vae", "vae_smooth"), "tokenizer/tokenizer.json"],
+    "vae_choices": H3IMAGE_VAE,
     # added in 0.3.5 (HF revision 2640fe93): an install from 0.3.3 / 0.3.4 lacks them and is offered just these
     "update_parts": {"folders": ["vision", "vae_encoder"], "label": "picture reader for reference pictures"},
     "checked_on": H3IMAGE_CHECKED,
@@ -1025,19 +1051,32 @@ def already_downloaded(folder: Path, entry: dict[str, Any], files: Optional[list
     return legacy_revision(folder, entry) is not None
 
 
-def update_for(folder: Path, entry: dict[str, Any]) -> Optional[dict[str, Any]]:
+def update_for(folder: Path, entry: dict[str, Any], options: Optional[dict[str, Any]] = None
+               ) -> Optional[dict[str, Any]]:
     """For an installed model whose pinned file list has files the folder lacks: {"bytes", "label"}; else None.
-    Only folders `entry["update_parts"]` names count (other differences are left to the full check)."""
+    Only folders `entry["update_parts"]` names count (other differences are left to the full check), plus the picture
+    decoder the model's options pick (an install from before 0.3.8 is offered the Smooth VAE; until it is fetched,
+    requests keep using the original)."""
     parts = entry.get("update_parts")
     files = entry.get("files")
-    if not parts or not files:
+    nbytes, labels, count = 0, [], 0
+    if parts and files:
+        missing = [f for f in files
+                   if str(f["path"]).split("/")[0] in parts["folders"] and not (folder / f["path"]).is_file()]
+        if missing:
+            nbytes += int(sum(int(f.get("size") or 0) for f in missing))
+            labels.append(parts["label"])
+            count += len(missing)
+    choice = vae_choice(entry, options)
+    if choice and not vae_installed(folder, entry, choice):
+        c = entry["vae_choices"]["choices"][choice]
+        nbytes += int(c["download_bytes"])
+        labels.append(c["name"])
+        count += 1
+    if not count:
         return None
-    missing = [f for f in files
-               if str(f["path"]).split("/")[0] in parts["folders"] and not (folder / f["path"]).is_file()]
-    if not missing:
-        return None
-    return {"bytes": int(sum(int(f.get("size") or 0) for f in missing)), "label": parts["label"],
-            "files": len(missing)}
+    return {"bytes": nbytes, "label": " and the ".join(labels), "files": count,
+            **({"vae": choice} if choice and labels[-1] == entry["vae_choices"]["choices"][choice]["name"] else {})}
 
 
 def legacy_revision(folder: Path, entry: dict[str, Any]) -> Optional[str]:
@@ -1064,6 +1103,61 @@ def is_complete(folder: Path, entry: dict[str, Any]) -> bool:
     return folder.is_dir() and all(there(f) for f in entry["check_files"])
 
 
+# ---- picture decoder choice (MiniMax-H3-Image: Smooth VAE or the original; entry["vae_choices"])
+def vae_choice(entry: dict[str, Any], options: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """The VAE the model's options pick ("smooth" / "original"), else the entry's default; None for other models."""
+    vc = entry.get("vae_choices")
+    if not vc:
+        return None
+    want = str((options or {}).get(vc["option"]) or "").strip().lower()
+    return want if want in vc["choices"] else vc["default"]
+
+
+def vae_installed(folder: Path, entry: dict[str, Any], choice: str) -> bool:
+    """That VAE's folder is complete: the Smooth VAE once converted (written whole, then renamed); the original
+    when every pinned vae/ file has its size."""
+    c = entry["vae_choices"]["choices"][choice]
+    if c["folder"] == SV.FOLDER:
+        return SV.is_complete(folder)
+    files = [f for f in entry.get("files") or [] if str(f["path"]).split("/")[0] == c["folder"]]
+    return _sizes_match(folder, files) if files else (folder / c["folder"] / "model.safetensors.index.json").is_file()
+
+
+def vae_rows(folder: Optional[Path], entry: dict[str, Any], options: Optional[dict[str, Any]] = None
+             ) -> Optional[dict[str, Any]]:
+    """What the app shows for the decoder setting: the choice in force, and each choice with whether it is here."""
+    vc = entry.get("vae_choices")
+    if not vc:
+        return None
+    sel = vae_choice(entry, options)
+    return {"selected": sel, "default": vc["default"], "option": vc["option"],
+            "choices": [{"id": k, "label": c["label"], "name": c["name"], "detail": c["detail"], "credit": c["credit"],
+                         "download_bytes": int(c["download_bytes"]),
+                         "installed": bool(folder is not None and vae_installed(Path(folder), entry, k))}
+                        for k, c in vc["choices"].items()]}
+
+
+def files_for_vae(entry: dict[str, Any], files: Optional[list[dict[str, Any]]], choice: Optional[str]
+                  ) -> Optional[list[dict[str, Any]]]:
+    """The pinned files a download with this VAE choice fetches: the other choices' folders are left out."""
+    if not files or not choice or not entry.get("vae_choices"):
+        return files
+    skip = {c["folder"] for k, c in entry["vae_choices"]["choices"].items() if k != choice}
+    return [f for f in files if str(f.get("path") or "").split("/")[0] not in skip]
+
+
+def files_present(folder: Path, entry: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
+    """The pinned files a copy in `folder` is checked against: with a VAE choice, the files of whichever decoder it
+    has (the Smooth VAE alone is a complete copy)."""
+    files = entry.get("files")
+    if not files or not entry.get("vae_choices"):
+        return files
+    for k in entry["vae_choices"]["choices"]:
+        if vae_installed(folder, entry, k):
+            return files_for_vae(entry, files, k)
+    return files
+
+
 # ---- model files already on this Mac (a complete copy registered nowhere, or kept by another Shuttrr home)
 def complete_copy(folder: Path, entry: dict[str, Any]) -> bool:
     """`folder` holds a full copy of the model: main files there, no half-downloaded file left, and (when the entry
@@ -1072,7 +1166,7 @@ def complete_copy(folder: Path, entry: dict[str, Any]) -> bool:
         return False
     if any(folder.glob(".cache/huggingface/download/**/*.incomplete")):
         return False
-    files = entry.get("files")
+    files = files_present(folder, entry)
     if files:
         # the model's own files must all match; text docs (README, NOTICE, LICENSE) may be from another revision
         weights = [f for f in files if not _is_doc(str(f.get("path") or ""))]
@@ -1212,7 +1306,7 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
         fit = fit_for(mid, total, cfg.headroom_for(total) if total else 0)
         disk = disk_for(e, free, (st or {}).get("done_bytes", 0) if (st or {}).get("state") != "converting" else 0,
                         installed or local is not None)
-        update = update_for(folder, e) if installed else None
+        update = update_for(folder, e, spec.get("options")) if installed else None
         rows.append({
             "id": mid, "name": e["name"], "summary": e["summary"], "kind": e["kind"], "source": e["repo"],
             "fit": fit, "disk": disk, "makes": makes_line(mid, total), "memory": memory_line(mid, total),
@@ -1238,6 +1332,8 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
             # installed, but files a newer Shuttrr needs are missing (e.g. H3-Image's picture reader): Download fetches
             # only those
             "update": update,
+            # MiniMax-H3-Image's picture decoder: the choice in force and which choices are on disk
+            "vae": vae_rows(folder if installed else None, e, spec.get("options")),
         })
     # Recommended, then Fits but barely, then Doesn't fit (stable within each group)
     order = {"recommended": 0, "barely": 1, "unknown": 1, "no_fit": 2}
@@ -1282,10 +1378,13 @@ def register_build(cfg: Config, model_id: str, folder: Path, adapter: str = "wan
     return spec
 
 
-def _hf_download(repo: str, folder: Path, revision: Optional[str] = None) -> None:
+def _hf_download(repo: str, folder: Path, revision: Optional[str] = None, skip: Iterable[str] = (),
+                 only: Optional[list[str]] = None) -> None:
     from huggingface_hub import snapshot_download
-    # sample clips on the model page are not part of the model
-    snapshot_download(repo_id=repo, local_dir=str(folder), revision=revision or None, ignore_patterns=["samples/*"])
+    # sample clips on the model page are not part of the model; `skip`: folders this download leaves out (the
+    # picture decoder that was not chosen); `only`: just these files (the rest of the model is already here)
+    snapshot_download(repo_id=repo, local_dir=str(folder), revision=revision or None,
+                      ignore_patterns=["samples/*"] + [f"{d}/*" for d in skip], allow_patterns=only or None)
 
 
 def _hf_total(repo: str) -> int:
@@ -1353,10 +1452,15 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
              on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
              fetch: Optional[Callable[[str, Path], None]] = None,
              total_of: Optional[Callable[[str], int]] = None, poll_s: float = 1.0,
-             files_of: Optional[Callable[[str], list[dict[str, Any]]]] = None) -> dict[str, Any]:
+             files_of: Optional[Callable[[str], list[dict[str, Any]]]] = None,
+             smooth_fetch: Optional[Callable[..., Any]] = None) -> dict[str, Any]:
     """Fetch `model_id` into the models folder, check it against Hugging Face's file list, then register it.
-    Blocks until it is done. `fetch`, `total_of` and `files_of` exist for tests (with `total_of` alone no file
-    list is fetched). Raises DownloadError with a plain sentence when it cannot start or fails."""
+    Blocks until it is done. `fetch`, `total_of`, `files_of` and `smooth_fetch` exist for tests (with `total_of`
+    alone no file list is fetched). Raises DownloadError with a plain sentence when it cannot start or fails.
+
+    MiniMax-H3-Image: only the picture decoder the model's options pick is fetched (the Smooth VAE by default, read
+    from Ostris's page and converted; or vae/ from Shuttrr's repo). Run on an installed model, it fetches just the
+    chosen decoder when that is the only thing missing."""
     if model_id not in CATALOG:
         raise DownloadError(f"unknown model '{model_id}'. Available: {', '.join(CATALOG)}")
     cfg = cfg or Config.load()
@@ -1369,6 +1473,11 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
         return _download_and_convert(model_id, cfg, e, dest, on_progress=on_progress, fetch=fetch,
                                      total_of=total_of, poll_s=poll_s)
     dest.mkdir(parents=True, exist_ok=True)
+    # the saved choice, read fresh (the engine may have just saved it)
+    choice = vae_choice(e, ((Config.load(cfg.path).models or {}).get(model_id) or {}).get("options")
+                        if e.get("vae_choices") else None)
+    skip_dirs = [c["folder"] for k, c in e["vae_choices"]["choices"].items() if k != choice] if choice else []
+    need_smooth = choice == "smooth" and not SV.is_complete(dest)
     files: Optional[list[dict[str, Any]]] = None
     if files_of is not None:
         try:
@@ -1382,17 +1491,40 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
             files = list(_hf_files(e["repo"]))
         except Exception:
             files = None   # offline or Hugging Face unreachable: sizes are checked against nothing, said below
+    files = files_for_vae(e, files, choice)
     try:
         if total_of is not None:
             total = int(total_of(e["repo"]))
         else:
             total = sum(int(f.get("size") or 0) for f in files or [])
+            total += SV.DOWNLOAD_BYTES if need_smooth else 0
         total = total or int(e["size_gb"] * GB)
     except Exception:
         total = int(e["size_gb"] * GB)
-    have = folder_bytes(dest)
+    # only the Smooth VAE is missing (an install from before 0.3.8, or switching back to it): progress counts its
+    # own bytes, and Shuttrr's repo is not asked for anything
+    # (text docs such as README / NOTICE may be from another revision, as for a complete copy)
+    weights = [f for f in files or [] if not _is_doc(str(f.get("path") or ""))]
+    smooth_only = need_smooth and bool(weights) and is_complete(dest, e) and _sizes_match(dest, weights)
+    if smooth_only:
+        total = SV.DOWNLOAD_BYTES
+    # only the original decoder is missing (switching to it on an install that has the Smooth VAE): fetch just vae/
+    # from Shuttrr's repo and check just those files (the rest was checked when it came)
+    vae_only: list[dict[str, Any]] = []
+    if choice == "original" and files and is_complete(dest, e):
+        vdir = e["vae_choices"]["choices"]["original"]["folder"]
+        missing = [f for f in files if not _is_doc(str(f.get("path") or "")) and not _sizes_match(dest, [f])]
+        if missing and all(str(f["path"]).split("/")[0] == vdir for f in missing):
+            vae_only = missing
+            total = sum(int(f.get("size") or 0) for f in missing)
+    have = 0 if smooth_only else folder_bytes(dest)
     base = dict(pid=os.getpid(), dir=str(dest), total_bytes=total, started=time.time())
-    if already_downloaded(dest, e, files):
+    if choice:
+        base["vae"] = choice
+    # with a decoder choice, a copy whose weights all match is there (docs may be from another revision): switching
+    # between two decoders already on disk fetches and re-checks nothing
+    weights_there = bool(choice) and bool(weights) and is_complete(dest, e) and _sizes_match(dest, weights)
+    if (already_downloaded(dest, e, files) or weights_there) and not need_smooth:
         # Every file is there with Hugging Face's size: nothing to fetch. Register it (if it was not) and stop.
         preset = register(cfg, model_id, dest)
         old = None if files and _sizes_match(dest, files) else legacy_revision(dest, e)
@@ -1417,9 +1549,12 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
 
     stop = threading.Event()
     cancelled = threading.Event()
+    smooth_done = [0]
 
     def tick() -> dict[str, Any]:
-        s = dict(state="downloading", done_bytes=min(total, folder_bytes(dest)), **base)
+        got = (smooth_done[0] if smooth_only else
+               folder_bytes(dest / e["vae_choices"]["choices"]["original"]["folder"]) if vae_only else folder_bytes(dest))
+        s = dict(state="downloading", done_bytes=min(total, got), **base)
         _write_state(cfg, model_id, **s)
         if on_progress:
             on_progress(s)
@@ -1440,10 +1575,21 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
     t = threading.Thread(target=watch, daemon=True)
     t.start()
     try:
-        if fetch is not None:
+        if smooth_only:
+            pass
+        elif vae_only and fetch is None:
+            _hf_download(e["repo"], dest, e.get("revision"), only=[str(f["path"]) for f in vae_only])
+        elif fetch is not None:
             fetch(e["repo"], dest)
         else:
-            _hf_download(e["repo"], dest, e.get("revision"))
+            if skip_dirs:
+                _hf_download(e["repo"], dest, e.get("revision"), skip_dirs)
+            else:
+                _hf_download(e["repo"], dest, e.get("revision"))
+        if need_smooth:
+            def smooth_progress(done_b: int, _total: int) -> None:
+                smooth_done[0] = done_b
+            (smooth_fetch or SV.fetch)(dest, on_progress=smooth_progress)
     except KeyboardInterrupt:
         stop.set()
         _write_state(cfg, model_id, state="cancelled", done_bytes=folder_bytes(dest), **base)
@@ -1471,7 +1617,8 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
                      verified_bytes=checked[0], **base)
 
     _write_state(cfg, model_id, state="downloading", phase="verifying", done_bytes=total, verified_bytes=0, **base)
-    bad, how = verify_files(dest, files, on_bytes=hashed)
+    # the rest of the model was checked when it was downloaded; the Smooth VAE checked its own pinned checksums
+    bad, how = ([], "smooth") if smooth_only else verify_files(dest, vae_only or files, on_bytes=hashed)
     if bad:
         for rel in bad:
             try:
@@ -1487,7 +1634,10 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
     verified = {"sha256": "every file's size and checksum match Hugging Face's list",
                 "sizes": "every file's size matches Hugging Face's list (no checksums were published)",
                 "files": "Hugging Face could not be reached to check the files, so only the model's main "
-                         "files were checked to be there"}[how]
+                         "files were checked to be there",
+                "smooth": "the Smooth VAE's downloaded parts match their pinned checksums"}[how]
+    if need_smooth and how != "smooth":
+        verified += "; the Smooth VAE's downloaded parts match their pinned checksums"
     done = dict(state="done", done_bytes=total, notes=preset["notes"], verified=how, verified_detail=verified,
                 **base)
     _write_state(cfg, model_id, **done)
@@ -1683,6 +1833,8 @@ def _run_with_progress(cfg: Config, model_id: str, base: dict[str, Any], state: 
 
 
 def _plain_error(ex: BaseException) -> str:
+    if isinstance(ex, SV.SmoothVAEError):
+        return str(ex)
     text = f"{type(ex).__name__}: {ex}".strip()
     low = text.lower()
     if isinstance(ex, ImportError):

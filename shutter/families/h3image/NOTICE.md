@@ -31,3 +31,12 @@ rectified-flow case; ComfyUI node and resolution-selector code not used.
 The weights this code runs are not part of Shuttrr. MiniMax-H3-Image is licensed under the MiniMax-H3-Image Community
 License Agreement, Copyright © 2026 MiniMax. All Rights Reserved. Converted builds made by `convert.py` carry a
 NOTICE file saying so and that the files were modified.
+
+## Smooth VAE (Ostris, MiniMax-H3-Image Community License Agreement)
+
+`smoothvae.py` fetches the decoder of **ostris_h3_image_vae** by Ostris (https://huggingface.co/ostris/ostris_h3_image_vae,
+revision 98d01c45, file `ostris_h3_image_vae_fp16.safetensors`), a fine-tune of the MiniMax-H3-Image VAE decoder
+licensed under the MiniMax-H3-Image Community License Agreement. Shuttrr does not re-host it: it reads only the
+decoder's byte ranges from Hugging Face, checks them against pinned sha256s, and converts them to MLX's layout
+(`vae_smooth/`, with its own NOTICE). It is the default picture decoder; MiniMax's own decoder (`vae/`) can be chosen
+instead.

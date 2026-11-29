@@ -1158,10 +1158,14 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     var sizes: [SizePreset] = []
     var limits = RequestLimits()
     var estimate: RequestEstimate?
+    /// MiniMax-H3-Image: the picture decoder setting (Smooth VAE or the original); nil for other models.
+    var vae: VAEOptions?
+    /// Only in the answer to PUT /v1/models/<id>/vae: a download of the chosen decoder was started.
+    var downloadStarted: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case model, kind, styles, lora, references, editable, textureFix = "texture_fix", textureFixDefault = "texture_fix_default", defaults, macDefaults = "mac_defaults", userDefaults = "user_defaults"
-        case sizes, limits, estimate
+        case sizes, limits, estimate, vae, downloadStarted = "download_started"
     }
 
     var isImage: Bool { kind == "image" }
@@ -1182,6 +1186,51 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         sizes = c.value(.sizes, [])
         limits = c.value(.limits, RequestLimits())
         estimate = c.optional(.estimate)
+        vae = c.optional(.vae)
+        downloadStarted = c.value(.downloadStarted, false)
+    }
+}
+
+/// The picture decoder (VAE) choices of a model: which one is in force and which are on this Mac.
+struct VAEOptions: Decodable, Equatable, Sendable {
+    var selected: String = "smooth"
+    var defaultChoice: String = "smooth"
+    var choices: [VAEChoice] = []
+
+    enum CodingKeys: String, CodingKey { case selected, defaultChoice = "default", choices }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        selected = c.value(.selected, "smooth")
+        defaultChoice = c.value(.defaultChoice, "smooth")
+        choices = c.value(.choices, [])
+    }
+
+    func choice(_ id: String) -> VAEChoice? { choices.first { $0.id == id } }
+}
+
+struct VAEChoice: Decodable, Equatable, Sendable, Identifiable {
+    var id: String = ""
+    var label: String = ""
+    var name: String = ""
+    var detail: String = ""
+    var credit: String = ""
+    var downloadBytes: Int = 0
+    var installed: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, name, detail, credit, downloadBytes = "download_bytes", installed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, "")
+        label = c.value(.label, "")
+        name = c.value(.name, "")
+        detail = c.value(.detail, "")
+        credit = c.value(.credit, "")
+        downloadBytes = c.value(.downloadBytes, 0)
+        installed = c.value(.installed, false)
     }
 }
 

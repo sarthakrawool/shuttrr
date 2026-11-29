@@ -226,6 +226,46 @@ def test_adapter_default_estimates_without_a_folder():
     assert est["stream_tight"].peak < 4 * GB                 # two blocks + the shell
 
 
+def test_4096_is_allowed_and_its_estimate_covers_the_measured_peak():
+    from shutter.adapters.h3image import H3ImageAdapter
+    from shutter.types import JobRequest
+    a = H3ImageAdapter("minimax-h3-image", Path("/nonexistent"), {})
+    s = a.settings_for(JobRequest(model="minimax-h3-image", prompt="x", width=4096, height=4096))
+    assert (s.width, s.height) == (4096, 4096)
+    s = a.settings_for(JobRequest(model="minimax-h3-image", prompt="x", width=5000, height=4100))
+    assert (s.width, s.height) == (4096, 4096) and any("out of range" in n for n in s.notes)
+    est = a.rung_estimates(JobRequest(model="minimax-h3-image", prompt="x", width=4096, height=4096))
+    # measured 2026-11-29 on a 64 GB Mac Studio, resident: 28,589,331,904 bytes; never estimate below what ran
+    assert 28_589_331_904 <= est["resident"].peak < 32 * GB
+    assert est["stream_tight"].peak < 10 * GB                # small Macs keep a step they can run
+    # the tiled decode hardly grows with the size: it never becomes the step that sets the 4096 peak
+    from shutter.adapters.h3image import stage_needs
+    n4, n1 = stage_needs(4096, 4096), stage_needs(1024, 1024)
+    assert n4.decode < n4.denoise and n4.decode - n1.decode < 1 * GB
+
+
+def test_4096_request_options_and_honest_fit(tmp_path):
+    from shutter.core import request_options as R
+    from shutter.core.config import Config
+    cfg = Config.load(str(tmp_path / "config.json"))
+    cfg.models = {"minimax-h3-image-8bit": {"adapter": "h3-image", "dir": str(tmp_path / "h3"), "options": {}}}
+    o = R.request_options(cfg, "minimax-h3-image-8bit", total_bytes=64 * GB)
+    assert o["limits"]["max_side"] == 4096 and o["limits"]["size_multiple"] == 32
+    assert {"width": 4096, "height": 4096} in [{"width": x["width"], "height": x["height"]} for x in o["sizes"]]
+    assert all(x["width"] % 32 == 0 and x["height"] % 32 == 0 for x in o["sizes"])
+    e = R.estimate(cfg, "minimax-h3-image-8bit", {"width": 4096, "height": 4096}, total_bytes=64 * GB)
+    assert e["issues"] == [] and e["fit"]["level"] == "recommended"
+    e16 = R.estimate(cfg, "minimax-h3-image-8bit", {"width": 4096, "height": 4096}, total_bytes=16 * GB)
+    assert 7 * GB < e16["peak_bytes"] < 10 * GB and "estimate" in e16["fit"]["reason"]   # the lowest step
+    e8 = R.estimate(cfg, "minimax-h3-image-8bit", {"width": 4096, "height": 4096}, total_bytes=8 * GB)
+    assert e8["fit"]["level"] == "no_fit" and "Needs about" in e8["fit"]["reason"]
+    bad = R.estimate(cfg, "minimax-h3-image-8bit", {"width": 4128, "height": 4096}, total_bytes=64 * GB)
+    assert bad["issues"] and bad["issues"][0]["fix"] == 4096
+    # Z-Image keeps its own 2048 cap
+    cfg.models["z"] = {"adapter": "z-image", "dir": str(tmp_path / "z"), "options": {}}
+    assert R.request_options(cfg, "z", total_bytes=64 * GB)["limits"]["max_side"] == 2048
+
+
 def test_small_mac_fast_mode_uses_the_lowest_step(tiny):
     from shutter.adapters.h3image import H3ImageAdapter
     from shutter.types import JobRequest

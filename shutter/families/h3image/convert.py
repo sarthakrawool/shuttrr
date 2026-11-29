@@ -344,22 +344,26 @@ def _te_order(k: str):
     return (int(m.group(1)) if m else -1, k)
 
 
-def convert_vae(src: Path, out: Path, log=print) -> dict[str, Any]:
-    import mlx.core as mx
-    arrays = mx.load(str(src))
+def write_vae(named: Iterable[tuple[str, Any]], out: Path, log=print) -> dict[str, Any]:
+    """The decode half of an H3-Image VAE (ComfyUI tensor names; `decoder.*` + `post_quant_conv.*`, other names
+    skipped), in name order, into `out` as Shuttrr's vae/ layout. Used for the stock VAE and the Smooth VAE."""
     w = ShardWriter(out)
-    for k in sorted(arrays):
+    for k, a in named:
         if k.startswith("decoder."):
-            a = arrays[k]
             if k in ("decoder.register_tokens", "decoder.mask_token"):
                 a = a.reshape(1, -1, a.shape[-1])
             w.add(k, a)
         elif k.startswith("post_quant_conv."):
-            a = arrays[k]
             w.add(k, a.reshape(a.shape[0], -1) if a.ndim > 1 else a)
     total = w.close({"dtype": "float16"})
     log(f"  vae {total / 1e9:.2f} GB")
     return {"bytes": total}
+
+
+def convert_vae(src: Path, out: Path, log=print) -> dict[str, Any]:
+    import mlx.core as mx
+    arrays = mx.load(str(src))
+    return write_vae(((k, arrays[k]) for k in sorted(arrays)), out, log)
 
 
 def build(dit: Path, te: Path, vae: Path, tokenizer: Path, out: Path, dit_bits: int = 8, te_bits: int = 4,

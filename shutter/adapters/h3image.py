@@ -4,7 +4,7 @@ Configure a model with the folder `python -m shutter.families.h3image.convert` b
 
     "models": {"minimax-h3-image": {"adapter": "h3-image", "dir": "~/.shutter/models/MiniMax-H3-Image-Shuttrr"}}
 
-Request fields: prompt, width / height (multiples of 32, 256..2048, default 1024x1024), seed. The model always runs
+Request fields: prompt, width / height (multiples of 32, 256..4096 = 16 MP, default 1024x1024), seed. The model always runs
 its own six steps without guidance, so `steps`, `guidance` and `negative_prompt` are not used (a note says so).
 Reference pictures: inputs "image", "image_2", "image_3" or params "images" (paths on this Mac), referred to in the
 prompt as <Picture 1>, <Picture 2>, <Picture 3> (shutter/families/h3image/refs.py; needs the build's vision/ and
@@ -18,6 +18,9 @@ Params:
                 steering + re-noise steps from ComfyUI-H3-Image-EasyFix (shutter/families/h3image/easyfix.py);
                 fine settings texture_steer (0.7), texture_plan ("SSRRRS"), texture_noise (0.95),
                 texture_sampler ("euler_ancestral" / "euler"), texture_steer_steps ([0])
+  vae           picture decoder: "smooth" (Ostris's decoder fine-tune, vae_smooth/; the default) or "original"
+                (MiniMax's, vae/). Without it the model option "vae" decides; when that decoder is not downloaded the
+                other one is used and a note says so. Only the decode changes: same seed and prompt, same latents.
   mode, efficiency, rung    memory steps (docs/MODES.md)
 
 Memory steps (every one gives the same image, bit for bit; shutter/families/h3image/pipeline.py): resident / split
@@ -116,8 +119,10 @@ def stage_needs(h: int, w: int, text_tokens: int = 256, refs: tuple = ()) -> P.S
     # one block's activations (float32 residual stream); measured on the M5 at 1024 / 2048: ~0.4 MB per token, the FFN
     # runs in 4096-token chunks above 8192 tokens
     denoise = int(min(seq, 8192) * 420_000 + max(0, seq - 8192) * 260_000)
-    vae_tokens = (h // 16) * (w // 16)
-    decode = int(810_000_000 + vae_tokens * 1024 * 4 * 24)   # float32 copy of the decoder + its activations
+    # the decoder runs one 256 px tile at a time (model.py decode), so its working memory hardly grows with the size;
+    # what grows is the float32 canvas, its blend weights and the 8-bit copy. Measured: 4096x4096 decode ~2.2 GB over
+    # the resident DiT (64 GB Mac Studio, 2026-11-29)
+    decode = int(810_000_000 + 1.0 * GB + h * w * 3 * 4 * 3)
     encode = int(text_tokens * 25600 * 4 * 4)          # one layer's activations
     if refs:
         mp = max(vw * vh for vw, vh in vis) / 1048576
@@ -133,9 +138,12 @@ class H3ImageAdapter(ZImageAdapter):
     # ---- build
     def problems(self) -> list[str]:
         out = []
-        for sub in ("transformer", "text_encoder", "vae", "tokenizer"):
+        for sub in ("transformer", "text_encoder", "tokenizer"):
             if not (self.model_dir / sub).is_dir():
                 out.append(f"no {sub}/ folder")
+        from shutter.families.h3image.pipeline import installed_vaes
+        if not installed_vaes(self.model_dir):
+            out.append("no picture decoder (vae/ or vae_smooth/ folder)")
         if not (self.model_dir / "tokenizer" / "tokenizer.json").exists():
             out.append("no tokenizer/tokenizer.json")
         if not (self.model_dir / "h3image.json").exists():
@@ -188,9 +196,31 @@ class H3ImageAdapter(ZImageAdapter):
         if p.get("loras"):
             raise ValueError("LoRAs are not supported for MiniMax-H3-Image yet")
         s.images = reference_paths(request)
+        s.vae = self.vae_for(p, s.notes)
         from shutter.families.h3image import easyfix as EF
         s.texture = None if s.images else EF.from_params(p, self._opt)
         return align(s)
+
+    def vae_for(self, p: dict[str, Any], notes: list[str]) -> str:
+        """The picture decoder for this request: params "vae", else the model option "vae" (default "smooth"). An
+        explicit choice must be downloaded; the default falls back to the decoder that is here."""
+        from shutter.families.h3image.pipeline import VAE_FOLDERS, installed_vaes
+        have = installed_vaes(self.model_dir)
+        names = {"smooth": "Smooth VAE", "original": "original VAE"}
+        asked = str(p.get("vae") or "").strip().lower()
+        if asked:
+            if asked not in VAE_FOLDERS:
+                raise ValueError(f"unknown vae {asked!r} (smooth or original)")
+            if have and asked not in have:
+                raise ValueError(f"the {names[asked]} is not downloaded: switch to it in the model's Defaults to "
+                                 "download it")
+            return asked
+        want = str(self._opt("vae", "smooth") or "smooth").strip().lower()
+        want = want if want in VAE_FOLDERS else "smooth"
+        if have and want not in have:
+            notes.append(f"the {names[want]} is not downloaded yet: used the {names[have[0]]}")
+            return have[0]
+        return want
 
     # ---- memory
     def part_sizes(self) -> list[P.PartSize]:
@@ -304,6 +334,9 @@ class H3ImageAdapter(ZImageAdapter):
             result["references"] = len(s.images)
         result["machine"] = machine_info()
         result["texture_fix"] = s.texture.describe() if s.texture is not None else None
+        result["vae"] = pipe.vae_used or s.vae
+        if pipe.latent_hashes:
+            result["latents_sha256"] = pipe.latent_hashes
         if pipe.steer_stats:
             # measured mean projection before the shift vs the table's plain-run value: shows the table fits this build
             result["steer_check"] = [{"block": b, "measured": round(float(m), 1), "table_plain": round(cp, 1),

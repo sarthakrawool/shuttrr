@@ -45,7 +45,7 @@ Register it:
 
 ## Request
 
-`POST /v1/jobs` with `model`, `prompt`, `width` / `height` (multiples of 32, 256..2048, default 1024x1024), `seed`.
+`POST /v1/jobs` with `model`, `prompt`, `width` / `height` (multiples of 32, 256..4096 (16 MP), default 1024x1024), `seed`.
 Params: `count` (1..8), `style` (`"3d-animated"`), `mode` / `efficiency` / `rung`. `steps`, `guidance` and
 `negative_prompt` are not used (the model runs its own 6 steps, CFG 1); a note in the result says so. The seed gives
 the same starting noise as `sd-cli --rng cpu` (PyTorch's CPU generator).
@@ -61,6 +61,25 @@ use `texture_sampler` `"euler_ancestral"`). Still six forwards: same time and me
 are not changed. The result has `texture_fix` (settings used) and `steer_check` (the measured projection before each
 shift vs the table's value; blocks 25-26 match within 0.5 % on the 8-bit build).
 
+## Picture decoder: Smooth VAE (default) or the original
+
+New installs fetch **Ostris's decoder fine-tune** (huggingface.co/ostris/ostris_h3_image_vae, same MiniMax-H3-Image
+licence) instead of MiniMax's `vae/`: calmer fine detail, cleaner small text and faces. The encoder is unchanged, so
+latents and reference pictures are the same; only the decode differs. Shuttrr reads just the decoder's byte ranges
+(0.81 of the 1.17 GB file) from Ostris's page at a pinned revision, checks each against a pinned sha256 and converts it
+into `vae_smooth/` (`shutter/families/h3image/smoothvae.py`; `--from-file` converts a local copy). Nothing is
+re-hosted.
+
+* Setting: the model's Defaults sheet, "Picture decoder (VAE)", or `PUT /v1/models/<id>/vae {"vae": "smooth" |
+  "original"}`. Saved as the model option `vae`; it is not one of the request defaults, so "Reset to this Mac's
+  defaults" leaves it. A decoder that is not on disk is downloaded then (only that part: 0.81 GB either way); both
+  stay once fetched, switching between them fetches nothing.
+* Per request: param `vae`. Without it the option decides; if that decoder is not on disk the other one is used and
+  a note says so. Results carry `vae` and `latents_sha256` (same seed and prompt = same latents with either decoder).
+* Installs from before 0.3.8 have `vae/`: the Models list offers "New: the Smooth VAE (0.8 GB)" with a Download
+  button; until it is fetched, pictures keep using the original.
+* The 256 px tiled decode (64 px overlap) applies to both decoders (same `VAE.decode`).
+
 ## Memory steps (all give the same image, bit for bit)
 
 | Step | What is in memory while it denoises |
@@ -72,6 +91,16 @@ shift vs the table's value; blocks 25-26 match within 0.5 % on the 8-bit build).
 The prompt encoder always runs one layer at a time (~0.37 GB); the VAE decoder (0.8 GB float16) runs in float32.
 On Macs under 24 GB Fast mode uses stream_tight. Measured numbers: `shutter-ref/sync/h3-image/REPORT.md` in the
 workspace.
+
+### Big pictures (up to 4096x4096, 16 MP)
+
+The decoder works one 256 px tile at a time, so its memory barely grows with the size; the denoiser's activations do
+(~0.4 MB a token up to 8192 tokens, ~0.26 MB after; 4096x4096 = 16384 image tokens). Engine estimates at 4096x4096:
+resident ~27.5 GiB, stream_wide ~10.6 GiB, stream_tight ~8.2 GiB. Measured on a 64 GB Mac Studio (2026-11-29,
+resident): 28.59 GB (26.6 GiB) peak, 6 steps x ~25 s, 165-181 s a picture, no swap growth. A Mac that cannot give the
+lowest step's memory waits with "it needs X GB, but macOS can give only Y GB right now" instead of starting (and
+swapping); the request sheet's estimate says the same before it is sent. On a 16 GB Mac 4096 runs only at stream_tight
+with almost every other app closed.
 
 ## Not done yet
 
