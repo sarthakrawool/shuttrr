@@ -45,7 +45,7 @@ Register it:
 
 ## Request
 
-`POST /v1/jobs` with `model`, `prompt`, `width` / `height` (multiples of 32, 256..2048, default 1024x1024), `seed`.
+`POST /v1/jobs` with `model`, `prompt`, `width` / `height` (multiples of 32, 256..4096 (16 MP), default 1024x1024), `seed`.
 Params: `count` (1..8), `style` (`"3d-animated"`), `mode` / `efficiency` / `rung`. `steps`, `guidance` and
 `negative_prompt` are not used (the model runs its own 6 steps, CFG 1); a note in the result says so. The seed gives
 the same starting noise as `sd-cli --rng cpu` (PyTorch's CPU generator).
@@ -91,6 +91,16 @@ re-hosted.
 The prompt encoder always runs one layer at a time (~0.37 GB); the VAE decoder (0.8 GB float16) runs in float32.
 On Macs under 24 GB Fast mode uses stream_tight. Measured numbers: `shutter-ref/sync/h3-image/REPORT.md` in the
 workspace.
+
+### Big pictures (up to 4096x4096, 16 MP)
+
+The decoder works one 256 px tile at a time, so its memory barely grows with the size; the denoiser's activations do
+(~0.4 MB a token up to 8192 tokens, ~0.26 MB after; 4096x4096 = 16384 image tokens). Engine estimates at 4096x4096:
+resident ~27.5 GiB, stream_wide ~10.6 GiB, stream_tight ~8.2 GiB. Measured on a 64 GB Mac Studio (2026-11-29,
+resident): 28.59 GB (26.6 GiB) peak, 6 steps x ~25 s, 165-181 s a picture, no swap growth. A Mac that cannot give the
+lowest step's memory waits with "it needs X GB, but macOS can give only Y GB right now" instead of starting (and
+swapping); the request sheet's estimate says the same before it is sent. On a 16 GB Mac 4096 runs only at stream_tight
+with almost every other app closed.
 
 ## Not done yet
 

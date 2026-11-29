@@ -4,7 +4,7 @@ Configure a model with the folder `python -m shutter.families.h3image.convert` b
 
     "models": {"minimax-h3-image": {"adapter": "h3-image", "dir": "~/.shutter/models/MiniMax-H3-Image-Shuttrr"}}
 
-Request fields: prompt, width / height (multiples of 32, 256..2048, default 1024x1024), seed. The model always runs
+Request fields: prompt, width / height (multiples of 32, 256..4096 = 16 MP, default 1024x1024), seed. The model always runs
 its own six steps without guidance, so `steps`, `guidance` and `negative_prompt` are not used (a note says so).
 Reference pictures: inputs "image", "image_2", "image_3" or params "images" (paths on this Mac), referred to in the
 prompt as <Picture 1>, <Picture 2>, <Picture 3> (shutter/families/h3image/refs.py; needs the build's vision/ and
@@ -101,8 +101,10 @@ def stage_needs(h: int, w: int, text_tokens: int = 256, refs: tuple = ()) -> P.S
     # one block's activations (float32 residual stream); measured on the M5 at 1024 / 2048: ~0.4 MB per token, the FFN
     # runs in 4096-token chunks above 8192 tokens
     denoise = int(min(seq, 8192) * 420_000 + max(0, seq - 8192) * 260_000)
-    vae_tokens = (h // 16) * (w // 16)
-    decode = int(810_000_000 + vae_tokens * 1024 * 4 * 24)   # float32 copy of the decoder + its activations
+    # the decoder runs one 256 px tile at a time (model.py decode), so its working memory hardly grows with the size;
+    # what grows is the float32 canvas, its blend weights and the 8-bit copy. Measured: 4096x4096 decode ~2.2 GB over
+    # the resident DiT (64 GB Mac Studio, 2026-11-29)
+    decode = int(810_000_000 + 1.0 * GB + h * w * 3 * 4 * 3)
     encode = int(text_tokens * 25600 * 4 * 4)          # one layer's activations
     if refs:
         mp = max(vw * vh for vw, vh in vis) / 1048576

@@ -32,6 +32,14 @@ LIMITS_IMAGE = {"min_side": 256, "max_side": 2048, "steps_min": 1, "steps_max": 
 IMAGE_SIZES = [(1024, 1024, "1024x1024 (square)"), (768, 768, "768x768 (square, faster)"),
                (896, 1152, "896x1152 (portrait)"), (1152, 896, "1152x896 (landscape)"),
                (720, 1280, "720x1280 (tall, 9:16)"), (1280, 720, "1280x720 (wide, 16:9)")]
+#: H3-Image draws up to 4096 a side (16 MP): its limits and the extra big sizes it offers
+LIMITS_H3IMAGE = dict(LIMITS_IMAGE, max_side=4096, size_multiple=32)
+H3IMAGE_SIZES = [(512, 640, "512x640 (portrait, fastest)")] + IMAGE_SIZES[:4] + [
+    (2048, 2048, "2048x2048 (4 MP)"), (4096, 4096, "4096x4096 (16 MP, needs lots of memory)")]
+
+
+def image_limits(adapter: Optional[str]) -> dict[str, Any]:
+    return LIMITS_H3IMAGE if adapter == "h3-image" else LIMITS_IMAGE
 #: style presets for image models: words added around the prompt (named for the look, never a studio)
 IMAGE_STYLES = {
     "3d-animated": {"label": "3D animated",
@@ -83,8 +91,9 @@ def _image_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int)
     defaults = {**mac, **user}
     return {"model": model_id, "kind": "image", "editable": True, "defaults": defaults, "mac_defaults": mac,
             "user_defaults": user,
-            "sizes": [{"width": w, "height": h, "label": lab} for w, h, lab in IMAGE_SIZES],
-            "limits": LIMITS_IMAGE,
+            "sizes": [{"width": w, "height": h, "label": lab}
+                      for w, h, lab in (H3IMAGE_SIZES if spec.get("adapter") == "h3-image" else IMAGE_SIZES)],
+            "limits": image_limits(spec.get("adapter")),
             "styles": [{"id": k, "label": v["label"]} for k, v in IMAGE_STYLES.items()],
             "lora": spec.get("adapter") == "z-image",
             # reference pictures the model reads (<Picture 1>, ...): 0 = text to image only
@@ -99,8 +108,8 @@ def _image_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int)
             "estimate": estimate(cfg, model_id, defaults, total_bytes=total, _defaults=defaults)}
 
 
-def _image_issues(v: dict[str, Any]) -> list[dict[str, Any]]:
-    lim, out = LIMITS_IMAGE, []
+def _image_issues(v: dict[str, Any], lim: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    lim, out = lim or LIMITS_IMAGE, []
     m = lim["size_multiple"]
     for k in ("width", "height"):
         x = v[k]
@@ -118,11 +127,12 @@ def _image_issues(v: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _image_estimate(cfg: Config, model_id: str, body: dict[str, Any], total: int,
                     defaults: Optional[dict[str, Any]]) -> dict[str, Any]:
-    defaults = defaults or _image_options(cfg, model_id, _spec(cfg, model_id), total)["defaults"]
+    spec = _spec(cfg, model_id)
+    defaults = defaults or _image_options(cfg, model_id, spec, total)["defaults"]
     v = {**defaults, **{k: x for k, x in _clean_values(body or {}).items() if k in ("width", "height", "steps",
                                                                                      "guidance")}}
     count = int((body or {}).get("count") or 1)
-    issues = _image_issues(v)
+    issues = _image_issues(v, image_limits(spec.get("adapter")))
     h, w, steps = v["height"], v["width"], v["steps"]
     t = cat.expected_time(model_id, total, h=h, w=w, f=1, steps=steps) if model_id in cat.CATALOG \
         else {"seconds": None, "label": "", "measured": False, "basis": ""}

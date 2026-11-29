@@ -44,7 +44,7 @@ RUNGS: dict[str, dict[str, Any]] = {
 }
 
 SIZE_MULTIPLE = 32
-MIN_SIDE, MAX_SIDE = 256, 2048
+MIN_SIDE, MAX_SIDE = 256, 4096
 MAX_TOKENS = 1024
 _BLOCK = re.compile(r"^blocks\.(\d+)\.")
 
@@ -67,7 +67,7 @@ class Settings:
 
 
 def align(s: Settings) -> Settings:
-    """Sizes to multiples of 32 (rounded up, as sd.cpp does), between 256 and 2048."""
+    """Sizes to multiples of 32 (rounded up, as sd.cpp does), between 256 and 4096 (16 MP)."""
     for k in ("width", "height"):
         v = int(getattr(s, k))
         a = min(MAX_SIDE, max(MIN_SIDE, -(-v // SIZE_MULTIPLE) * SIZE_MULTIPLE))
