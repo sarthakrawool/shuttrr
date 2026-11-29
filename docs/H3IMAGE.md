@@ -61,6 +61,25 @@ use `texture_sampler` `"euler_ancestral"`). Still six forwards: same time and me
 are not changed. The result has `texture_fix` (settings used) and `steer_check` (the measured projection before each
 shift vs the table's value; blocks 25-26 match within 0.5 % on the 8-bit build).
 
+## Picture decoder: Smooth VAE (default) or the original
+
+New installs fetch **Ostris's decoder fine-tune** (huggingface.co/ostris/ostris_h3_image_vae, same MiniMax-H3-Image
+licence) instead of MiniMax's `vae/`: calmer fine detail, cleaner small text and faces. The encoder is unchanged, so
+latents and reference pictures are the same; only the decode differs. Shuttrr reads just the decoder's byte ranges
+(0.81 of the 1.17 GB file) from Ostris's page at a pinned revision, checks each against a pinned sha256 and converts it
+into `vae_smooth/` (`shutter/families/h3image/smoothvae.py`; `--from-file` converts a local copy). Nothing is
+re-hosted.
+
+* Setting: the model's Defaults sheet, "Picture decoder (VAE)", or `PUT /v1/models/<id>/vae {"vae": "smooth" |
+  "original"}`. Saved as the model option `vae`; it is not one of the request defaults, so "Reset to this Mac's
+  defaults" leaves it. A decoder that is not on disk is downloaded then (only that part: 0.81 GB either way); both
+  stay once fetched, switching between them fetches nothing.
+* Per request: param `vae`. Without it the option decides; if that decoder is not on disk the other one is used and
+  a note says so. Results carry `vae` and `latents_sha256` (same seed and prompt = same latents with either decoder).
+* Installs from before 0.3.8 have `vae/`: the Models list offers "New: the Smooth VAE (0.8 GB)" with a Download
+  button; until it is fetched, pictures keep using the original.
+* The 256 px tiled decode (64 px overlap) applies to both decoders (same `VAE.decode`).
+
 ## Memory steps (all give the same image, bit for bit)
 
 | Step | What is in memory while it denoises |

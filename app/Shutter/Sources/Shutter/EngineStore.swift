@@ -579,6 +579,15 @@ final class EngineStore: ObservableObject {
     }
     func stopDownload(_ id: String) { catalogAction(id) { try await $0.stopDownload(id: id) } }
 
+    /// MiniMax-H3-Image's picture decoder: saved by the engine, which downloads it if it is not here yet; the
+    /// Models list then shows that download.
+    func setVAE(_ id: String, _ vae: String) async throws -> RequestOptions {
+        let o = try await APIClient.current().setVAE(model: id, vae: vae)
+        lastCatalogFetch = .distantPast
+        refreshNow()
+        return o
+    }
+
     private func catalogAction(_ id: String, _ call: @escaping (APIClient) async throws -> CatalogList) {
         guard !catalogPending.contains(id) else { return }
         catalogPending.insert(id)

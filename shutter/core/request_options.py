@@ -94,6 +94,8 @@ def _image_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int)
             # options say texture_fix false; text to image only
             "texture_fix": spec.get("adapter") == "h3-image",
             "texture_fix_default": spec.get("adapter") == "h3-image" and _truthy_opt(opts.get("texture_fix", True)),
+            # H3-Image: the picture decoder (Smooth VAE, recommended, or the original); PUT /v1/models/<id>/vae
+            "vae": _vae_rows(cfg, model_id, opts),
             "estimate": estimate(cfg, model_id, defaults, total_bytes=total, _defaults=defaults)}
 
 
@@ -305,6 +307,40 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
     return {"seconds": t["seconds"], "label": t["label"], "measured": t["measured"], "basis": t["basis"],
             "peak_bytes": int(peak or 0), "fit": fit or {"level": "unknown", "reason": ""},
             "warnings": warnings, "issues": issues}
+
+
+def _vae_rows(cfg: Config, model_id: str, opts: dict[str, Any]) -> Optional[dict[str, Any]]:
+    e = cat.CATALOG.get(model_id) or {}
+    if not e.get("vae_choices"):
+        return None
+    try:
+        folder: Optional[Path] = Path(cfg.model_dir(model_id))
+    except Exception:
+        folder = None
+    return cat.vae_rows(folder, e, opts)
+
+
+def set_vae(cfg: Config, model_id: str, choice: Any) -> dict[str, Any]:
+    """Save the picture decoder for a model ("smooth" / "original"). It is a setting of its own, not one of the
+    request defaults: "Reset to this Mac's defaults" leaves it. Returns the decoder rows (installed or not; the
+    caller starts a download for one that is not)."""
+    e = cat.CATALOG.get(model_id) or {}
+    vc = e.get("vae_choices")
+    if not vc:
+        raise OptionsError("this model has no picture decoder choice")
+    want = str(choice or "").strip().lower()
+    if want not in vc["choices"]:
+        raise OptionsError(f"vae must be one of: {', '.join(vc['choices'])}")
+    cfg = Config.load(cfg.path)
+    if model_id not in (cfg.models or {}):
+        raise OptionsError("download the model first; its picture decoder can be changed after that")
+    spec = dict(_spec(cfg, model_id))
+    opts = dict(spec.get("options") or {})
+    opts[vc["option"]] = want
+    spec["options"] = opts
+    cfg.models[model_id] = spec
+    cfg.save()
+    return _vae_rows(cfg, model_id, opts) or {}
 
 
 def save_defaults(cfg: Config, model_id: str, body: dict[str, Any]) -> dict[str, Any]:

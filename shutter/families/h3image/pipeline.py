@@ -59,6 +59,7 @@ class Settings:
     images: list[str] = field(default_factory=list)      # reference pictures (paths), referred to as <Picture i>
     notes: list[str] = field(default_factory=list)
     texture: Any = None              # easyfix.TextureFix for text to image; None = the plain six Euler steps
+    vae: str = "smooth"              # picture decoder: "smooth" (vae_smooth/, Ostris's fine-tune) or "original" (vae/)
 
     @property
     def seeds(self) -> list[int]:
@@ -155,6 +156,19 @@ def read_rows(comp: W.Component, name: str, ids: np.ndarray):
         return to_mlx_array(np.ascontiguousarray(rows), e.dtype)
 
 
+#: picture decoder choice -> its folder in the build
+VAE_FOLDERS = {"smooth": "vae_smooth", "original": "vae"}
+
+
+def vae_folder(model_dir: Path, choice: str) -> Path:
+    return Path(model_dir) / VAE_FOLDERS.get(choice, "vae")
+
+
+def installed_vaes(model_dir: Path) -> list[str]:
+    """Decoders present in the build, in preference order."""
+    return [k for k, d in VAE_FOLDERS.items() if (Path(model_dir) / d / "model.safetensors.index.json").is_file()]
+
+
 class H3ImagePipeline:
     """One Shuttrr H3-Image build folder (transformer/, text_encoder/, vae/, tokenizer/, h3image.json). `pool`
     (shutter.core.pool.ModelPool or None) keeps the DiT warm between requests on the resident / split steps."""
@@ -171,7 +185,9 @@ class H3ImagePipeline:
         self.meter = meter or Meter()
         self.te = W.Component(self.dir / "text_encoder")
         self.dit_c = W.Component(self.dir / "transformer")
-        self.vae_c = W.Component(self.dir / "vae")
+        have = installed_vaes(self.dir)
+        # sizes come from whichever decoder is here (both are the same size); generate() loads the one asked for
+        self.vae_c = W.Component(vae_folder(self.dir, have[0] if have else "original"))
         info = json.loads((self.dir / "h3image.json").read_text()) if (self.dir / "h3image.json").exists() else {}
         self.dit_cfg = {**DIT_CONFIG, **(info.get("dit_config") or {})}
         self.te_cfg = {**TE_CONFIG, **(info.get("te_config") or {})}
@@ -184,6 +200,8 @@ class H3ImagePipeline:
         self.stream_io = "direct"      # "direct": SSD reads straight into reusable MLX buffers; "copy": numpy + copy
         self.stream_window: Optional[int] = None   # blocks held while streaming (None: the memory step's own)
         self.steer_stats: list = []        # (block, measured projection, c_plain, c_target) from texture steering
+        self.vae_used: Optional[str] = None
+        self.latent_hashes: list[str] = []  # sha256 of each image's final latents (same seed + prompt = same latents)
 
     # ---- sizes (for estimates)
     def part_sizes(self) -> dict[str, int]:
@@ -414,12 +432,19 @@ class H3ImagePipeline:
         return Blocks()
 
     # ---- VAE
-    def _load_vae(self):
+    def _load_vae(self, choice: str = "smooth"):
         import mlx.core as mx
         from mlx.utils import tree_map
         from shutter.families.h3image.model import VAE
+        have = installed_vaes(self.dir)
+        if not have:
+            raise RuntimeError("this MiniMax-H3-Image download has no picture decoder (VAE): download the model again")
+        if choice not in have:          # used directly (the adapter picks one that is here and says so)
+            choice = have[0]
+        self.vae_used = choice
+        comp = W.Component(vae_folder(self.dir, choice))
         vae = VAE(layers=self.vae_layers, dim=self.vae_dim)
-        W.load_into(vae, self.vae_c.load(list(self.vae_c.weight_map), nocache=True))
+        W.load_into(vae, comp.load(list(comp.weight_map), nocache=True))
         vae.update(tree_map(lambda a: a.astype(mx.float32), vae.parameters()))   # float16 weights, float32 compute
         mx.eval(vae.parameters())
         return vae
@@ -509,10 +534,12 @@ class H3ImagePipeline:
         mx.clear_cache()
         self.meter.mark("decode")
         self.report(0.93, "decoding")
-        vae = self._load_vae()
+        vae = self._load_vae(s.vae)
         images = []
         for i, (seed, lat) in enumerate(zip(seeds, latents_out)):
             self.check()
+            import hashlib
+            self.latent_hashes.append(hashlib.sha256(np.array(lat.astype(mx.float32)).tobytes()).hexdigest())
             img = vae.decode(lat, check=self.check)
             img = (np.array(img) * 255).round().astype(np.uint8)
             images.append(img)

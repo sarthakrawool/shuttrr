@@ -18,6 +18,9 @@ Params:
                 steering + re-noise steps from ComfyUI-H3-Image-EasyFix (shutter/families/h3image/easyfix.py);
                 fine settings texture_steer (0.7), texture_plan ("SSRRRS"), texture_noise (0.95),
                 texture_sampler ("euler_ancestral" / "euler"), texture_steer_steps ([0])
+  vae           picture decoder: "smooth" (Ostris's decoder fine-tune, vae_smooth/; the default) or "original"
+                (MiniMax's, vae/). Without it the model option "vae" decides; when that decoder is not downloaded the
+                other one is used and a note says so. Only the decode changes: same seed and prompt, same latents.
   mode, efficiency, rung    memory steps (docs/MODES.md)
 
 Memory steps (every one gives the same image, bit for bit; shutter/families/h3image/pipeline.py): resident / split
@@ -115,9 +118,12 @@ class H3ImageAdapter(ZImageAdapter):
     # ---- build
     def problems(self) -> list[str]:
         out = []
-        for sub in ("transformer", "text_encoder", "vae", "tokenizer"):
+        for sub in ("transformer", "text_encoder", "tokenizer"):
             if not (self.model_dir / sub).is_dir():
                 out.append(f"no {sub}/ folder")
+        from shutter.families.h3image.pipeline import installed_vaes
+        if not installed_vaes(self.model_dir):
+            out.append("no picture decoder (vae/ or vae_smooth/ folder)")
         if not (self.model_dir / "tokenizer" / "tokenizer.json").exists():
             out.append("no tokenizer/tokenizer.json")
         if not (self.model_dir / "h3image.json").exists():
@@ -170,9 +176,31 @@ class H3ImageAdapter(ZImageAdapter):
         if p.get("loras"):
             raise ValueError("LoRAs are not supported for MiniMax-H3-Image yet")
         s.images = reference_paths(request)
+        s.vae = self.vae_for(p, s.notes)
         from shutter.families.h3image import easyfix as EF
         s.texture = None if s.images else EF.from_params(p, self._opt)
         return align(s)
+
+    def vae_for(self, p: dict[str, Any], notes: list[str]) -> str:
+        """The picture decoder for this request: params "vae", else the model option "vae" (default "smooth"). An
+        explicit choice must be downloaded; the default falls back to the decoder that is here."""
+        from shutter.families.h3image.pipeline import VAE_FOLDERS, installed_vaes
+        have = installed_vaes(self.model_dir)
+        names = {"smooth": "Smooth VAE", "original": "original VAE"}
+        asked = str(p.get("vae") or "").strip().lower()
+        if asked:
+            if asked not in VAE_FOLDERS:
+                raise ValueError(f"unknown vae {asked!r} (smooth or original)")
+            if have and asked not in have:
+                raise ValueError(f"the {names[asked]} is not downloaded: switch to it in the model's Defaults to "
+                                 "download it")
+            return asked
+        want = str(self._opt("vae", "smooth") or "smooth").strip().lower()
+        want = want if want in VAE_FOLDERS else "smooth"
+        if have and want not in have:
+            notes.append(f"the {names[want]} is not downloaded yet: used the {names[have[0]]}")
+            return have[0]
+        return want
 
     # ---- memory
     def part_sizes(self) -> list[P.PartSize]:
@@ -283,6 +311,9 @@ class H3ImageAdapter(ZImageAdapter):
         if s.images:
             result["references"] = len(s.images)
         result["texture_fix"] = s.texture.describe() if s.texture is not None else None
+        result["vae"] = pipe.vae_used or s.vae
+        if pipe.latent_hashes:
+            result["latents_sha256"] = pipe.latent_hashes
         if pipe.steer_stats:
             # measured mean projection before the shift vs the table's plain-run value: shows the table fits this build
             result["steer_check"] = [{"block": b, "measured": round(float(m), 1), "table_plain": round(cp, 1),

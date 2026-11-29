@@ -86,7 +86,7 @@ struct ModelsView: View {
                 .onDisappear { DownloadSheetState.shared.open = false }
         }
         .sheet(item: $defaultsModel) { model in
-            ModelDefaultsSheet(model: model) { defaultsModel = nil }
+            ModelDefaultsSheet(model: model) { defaultsModel = nil }.environmentObject(store)
         }
         .task {
             // Testing: SHUTTER_TEST_SHEET=download opens the Download a Model sheet.
