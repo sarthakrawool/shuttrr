@@ -215,6 +215,24 @@ def test_model_without_a_load_step_shows_a_hint_and_refuses_load_plainly(tmp_pat
     assert d["can_load"] is True and d["load_hint"] == ""
 
 
+def test_plain_error_names_a_missing_program_not_missing_model_files():
+    import subprocess
+    from shutter.core.engine import plain_error
+    try:
+        subprocess.Popen(["ffmpeg-shuttrr-test-missing"])
+    except FileNotFoundError as e:
+        msg = plain_error(e, "LongCat Video Avatar 1.6")
+        assert "ffmpeg-shuttrr-test-missing not found" in msg and "files are missing" not in msg
+    e = FileNotFoundError(2, "No such file or directory")
+    e.filename = "ffmpeg"
+    msg = plain_error(e, "LongCat Video Avatar 1.6")
+    assert msg.startswith("ffmpeg not found") and "brew install ffmpeg" in msg
+    e.filename = "/opt/homebrew/bin/ffprobe"
+    assert plain_error(e, "Wan").startswith("ffprobe not found")
+    # a real model file is still a missing model file
+    assert "files are missing" in plain_error(FileNotFoundError(2, "x", "/m/dit/a.safetensors"), "Wan")
+
+
 def test_plain_error_never_shows_python_text():
     from shutter.core.engine import plain_error
     assert "missing" in plain_error(FileNotFoundError("/x/dit/a.safetensors"), "Wan", True)
