@@ -373,6 +373,8 @@ class MiniMaxH3ImageDiT(nn.Module):
                 x = b(x, temb, rows, rope)
                 if block_hook is not None:
                     x = block_hook(i, x, n_img)
+                # one block at a time, as the streamed steps do: the same numbers, a small graph per GPU submit
+                mx.eval(x)
         elif block_hook is not None:
             x = blocks(x, temb, rows, rope, hook=lambda i, y: block_hook(i, y, n_img))
         else:

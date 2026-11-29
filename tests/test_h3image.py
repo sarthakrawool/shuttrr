@@ -282,3 +282,31 @@ def test_catalog_entry_pinned_with_licence_gate():
     fit = C.classify_fit("minimax-h3-image-8bit", 16 * GB, baseline=3 * GB)
     assert fit["level"] == "recommended" and fit["measured"]
     assert C.default_request_any("minimax-h3-image-8bit", 16 * GB)[:2] == (640, 512)
+
+
+def test_vae_tiles_every_supported_size():
+    V = Mo.VAE
+    for side in range(256, 2048 + 1, 32):
+        n = side // 16
+        st, t = V.tile_starts(n)
+        covered = np.zeros(n, bool)
+        for a in st:
+            covered[a:a + t] = True
+        assert covered.all() and st[-1] + t == n, side
+
+
+def test_broken_output_is_refused_with_a_plain_message():
+    from shutter.core.engine import plain_error
+    from shutter.families.h3image.pipeline import BrokenOutput, check_finite
+    check_finite(np.zeros((2, 2), np.float32), "x")
+    bad = np.zeros((4, 4), np.float32)
+    bad[2:] = np.nan
+    with pytest.raises(BrokenOutput) as e:
+        check_finite(mx.array(bad), "the picture")
+    assert "50.0%" in str(e.value) and plain_error(e.value) == str(e.value)
+
+
+def test_adapter_result_names_the_machine(tiny, tmp_path):
+    from shutter.adapters.h3image import machine_info
+    m = machine_info()
+    assert "macos" in m and "mlx" in m
