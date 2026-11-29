@@ -39,7 +39,7 @@ FRACTAL_BLOCK_SIZE = 8
 BLOCK_TOKENS = FRACTAL_BLOCK_SIZE * FRACTAL_BLOCK_SIZE
 # torch.nn.RMSNorm(eps=None) on a float32 input uses torch.finfo(float32).eps
 F32_EPS = float(np.finfo(np.float32).eps)
-ATTENTION_MODES = ("nabla_gather", "nabla_mask", "dense")
+ATTENTION_MODES = ("nabla_union", "nabla_gather", "nabla_mask", "dense")
 
 
 # --------------------------------------------------------------------------------------------------------- config
@@ -266,6 +266,34 @@ def nabla_attention_gather(q, k, v, block_mask, scale, chunk_blocks: int = 4):
     return mx.concatenate(outs, axis=2)
 
 
+def nabla_attention_union(q, k, v, block_mask, scale, chunk_blocks: int = 8):
+    """Exact NABLA with large attention calls: for each chunk of `chunk_blocks` query blocks, every head attends to
+    the union (over the chunk's query blocks, per head) of its selected key blocks, with a token mask that removes the
+    pairs a query block did not select. Same keys per query as the reference's block mask, so the same result as
+    nabla_mask / nabla_gather; the calls are (chunk_blocks*64) x (union*64) instead of 64 x (count*64)."""
+    B, h, S, D = q.shape
+    nb = S // BLOCK_TOKENS
+    kb = k.reshape(B, h, nb, BLOCK_TOKENS, D)
+    vb = v.reshape(B, h, nb, BLOCK_TOKENS, D)
+    outs = []
+    for i0 in range(0, nb, chunk_blocks):
+        i1 = min(nb, i0 + chunk_blocks)
+        n = i1 - i0
+        m = block_mask[:, :, i0:i1, :]                                    # (B,h,n,nb)
+        u = mx.any(m, axis=2)                                              # (B,h,nb) union per head
+        cnt = min(nb, -(-int(u.sum(axis=-1).max().item()) // 16) * 16)
+        order = mx.argsort(mx.logical_not(u).astype(mx.int32), axis=-1)[..., :cnt].astype(mx.int32)  # (B,h,cnt)
+        ks = mx.take_along_axis(kb, order[..., None, None], axis=2).reshape(B, h, cnt * BLOCK_TOKENS, D)
+        vs = mx.take_along_axis(vb, order[..., None, None], axis=2).reshape(B, h, cnt * BLOCK_TOKENS, D)
+        sel = mx.take_along_axis(m, mx.broadcast_to(order[:, :, None, :], (B, h, n, cnt)), axis=-1)  # (B,h,n,cnt)
+        msk = mx.repeat(mx.repeat(sel, BLOCK_TOKENS, axis=-1), BLOCK_TOKENS, axis=-2)               # (B,h,n*64,cnt*64)
+        qs = q[:, :, i0 * BLOCK_TOKENS:i1 * BLOCK_TOKENS]
+        o = _sdpa(qs, ks, vs, scale, msk)
+        mx.eval(o)
+        outs.append(o)
+    return mx.concatenate(outs, axis=2)
+
+
 def scale_shift(normed: mx.array, x_dtype, scale: mx.array, shift: mx.array) -> mx.array:
     """apply_scale_shift: float32 affine on a float32-normalized tensor, cast to x's dtype. scale/shift: (B, D)."""
     if normed.ndim > 2 and scale.ndim == 2:
@@ -368,7 +396,8 @@ class Attention(nn.Module):
             if mode == "nabla_mask":
                 o = nabla_attention_masked(q, k, v, bm, scale)
             else:
-                o = nabla_attention_gather(q, k, v, bm, scale, attn_ctx.get("chunk_blocks", 4))
+                o = (nabla_attention_union(q, k, v, bm, scale, attn_ctx.get("union_blocks", 8)) if mode == "nabla_union"
+                     else nabla_attention_gather(q, k, v, bm, scale, attn_ctx.get("chunk_blocks", 4)))
         o = o.transpose(0, 2, 1, 3).reshape(B, S, C)
         return self.out_layer(o)
 

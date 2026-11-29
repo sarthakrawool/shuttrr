@@ -106,6 +106,9 @@ def test_nabla_gather_equals_masked():
     a = ktr.nabla_attention_masked(q, k, v, bm, 0.25)
     b = ktr.nabla_attention_gather(q, k, v, bm, 0.25, chunk_blocks=5)
     assert float(mx.abs(a - b).max()) < 1e-5
+    for n in (1, 4, 7):
+        c = ktr.nabla_attention_union(q, k, v, bm, 0.25, chunk_blocks=n)
+        assert float(mx.abs(a - c).max()) < 1e-5
 
 
 def test_small_transformer_runs_all_modes():
@@ -123,6 +126,7 @@ def test_small_transformer_runs_all_modes():
         outs[mode] = m(x, t)
         assert outs[mode].shape == (1, 2, 16, 16, 40)
     assert float(mx.abs(outs["nabla_gather"] - outs["nabla_mask"]).max()) < 1e-4
+    assert float(mx.abs(outs["nabla_union"] - outs["nabla_mask"]).max()) < 1e-4
 
 
 def test_upscaler_shapes():
