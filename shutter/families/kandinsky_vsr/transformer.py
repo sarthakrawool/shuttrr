@@ -249,7 +249,9 @@ def nabla_attention_gather(q, k, v, block_mask, scale, chunk_blocks: int = 4):
         i1 = min(nb, i0 + chunk_blocks)
         n = i1 - i0
         m = block_mask[:, :, i0:i1, :]
-        maxc = int(m.sum(axis=-1).max().item())
+        # rounded up to a multiple of 16 blocks (padding entries are masked out), so the gathered buffers come in a
+        # few sizes MLX's buffer cache can reuse instead of a new size per chunk
+        maxc = min(nb, -(-int(m.sum(axis=-1).max().item()) // 16) * 16)
         # selected block indices first (ascending on "not selected"); padding entries are masked out below
         order = mx.argsort(mx.logical_not(m).astype(mx.int32), axis=-1)[..., :maxc].astype(mx.int32)
         valid = mx.take_along_axis(m, order, axis=-1)                      # (B,h,n,maxc)
