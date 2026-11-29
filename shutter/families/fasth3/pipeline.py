@@ -1,0 +1,624 @@
+"""FastH3 text (or first / last frame) to video with sound, on a Mac with the 8-bit transformer resident or streamed.
+
+Stages and what is in memory during each (`RUNGS` is the memory step table):
+
+    encode   MiniMax H3's Qwen3-VL-32B text layers (50), one layer at a time (~0.4 GB at a time); the vision tower
+             (1.2 GB) for a first / last frame; the video VAE's encoder for the keyframe latents.
+    denoise  the transformer: resident / staged = the whole 8-bit stack (~36 GB); stream_wide / stream_tight = the
+             50-block stack read from the SSD as it runs, 8 or 2 blocks in memory (~0.73 GB each), the rest (~1.2 GB:
+             embedders, token refiner, time MLP, heads) stays. The packed sequence is small (13 K rows at 864x480,
+             124 frames), so activations are a few GB.
+    decode   the video VAE's ViT decoder (or the 2x detail decoder) over 256-pixel tiles, then the audio VAE.
+
+Sampling is the checkpoint's own (fastvideo_inference.json): 8 forwards on its DMD rungs, video shift 10, audio
+shift 3, no guidance, routed attention (80 % of the video tiles skipped per query tile). Every memory step runs the
+same ops on the same bytes in the same order, so it gives the same clip.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import re
+import shutil
+import subprocess
+import time
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from shutter.families.zimage import weights as W
+from shutter.families.zimage.pipeline import Meter
+
+GB = 1024**3
+FPS = 24
+FRAMES_PER_CHUNK, LATENTS_PER_CHUNK = 17, 5
+AUDIO_LATENTS_PER_SECOND = 40
+VAE_SPATIAL = 16
+SIZE_MULTIPLE = 32
+MIN_SIDE, MAX_SIDE = 256, 2048
+MAX_FRAMES = 15 * FPS + 5                       # 365 = 17 * 21 + 8 -> clipped to 17n+5 below
+KEYFRAME_ENCODE_SEED = 42
+PIXEL_MEAN = (0.485, 0.456, 0.406)
+PIXEL_STD = (0.229, 0.224, 0.225)
+AUDIO_PEAK = 0.89
+
+RUNGS: dict[str, dict[str, Any]] = {
+    "resident": {"window": 0, "keep_dit": True},
+    "split": {"window": 0, "keep_dit": True},
+    "staged": {"window": 0, "keep_dit": False},
+    "stream_wide": {"window": 8, "keep_dit": False},
+    "stream_tight": {"window": 2, "keep_dit": False},
+}
+#: blocks held while streaming the bf16 stack (1.37 GB each): window 8 pushed swap beside Inkling (22 GB) on 64 GB
+BF16_WINDOWS = {"stream_wide": 4, "stream_tight": 2}
+_BLOCK = re.compile(r"^transformer_blocks\.(\d+)\.")
+
+
+def latent_frames(frames: int) -> int:
+    if frames % FRAMES_PER_CHUNK != LATENTS_PER_CHUNK:
+        raise ValueError(f"frames must be 17n+5 (22, 39, 56, 73, 90, 107, 124, 141, ...), got {frames}")
+    return (frames - LATENTS_PER_CHUNK) // FRAMES_PER_CHUNK * LATENTS_PER_CHUNK + 2
+
+
+def audio_latents(frames: int) -> int:
+    return round(frames / FPS * AUDIO_LATENTS_PER_SECOND)
+
+
+def sequence_rows(width: int, height: int, frames: int, text: int = 300, keyframes: int = 0) -> int:
+    per = (height // 32) * (width // 32)
+    return text + keyframes * per + 2 * audio_latents(frames) + latent_frames(frames) * per
+
+
+@dataclass
+class Settings:
+    prompt: str
+    width: int = 864
+    height: int = 480
+    frames: int = 124
+    seed: int = 0
+    steps: int = 8
+    first_frame: Optional[str] = None
+    last_frame: Optional[str] = None
+    x2: bool = False
+    crop: Optional[tuple[int, int]] = None
+    loras: list = field(default_factory=list)            # [(path, strength)]
+    dense: bool = False
+    vsa_impl: str = "simd"
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def keyframes(self) -> list[str]:
+        return [k for k, p in (("first", self.first_frame), ("last", self.last_frame)) if p]
+
+
+def align(s: Settings) -> Settings:
+    for k in ("width", "height"):
+        v = int(getattr(s, k))
+        a = min(MAX_SIDE, max(MIN_SIDE, int(round(v / SIZE_MULTIPLE)) * SIZE_MULTIPLE))
+        if a != v:
+            s.notes.append(f"{k} {v} is not a multiple of {SIZE_MULTIPLE}: used {a}")
+        setattr(s, k, a)
+    return s
+
+
+class _TextSide:
+    """The H3-Image pipeline's prompt encoder (same Qwen3-VL-32B text layers, read one at a time), with MiniMax H3
+    video's picture label."""
+
+    PICTURE_LABEL = "<Picture {i}>: "
+
+    def __init__(self, folder: Path, check, report):
+        from shutter.families.h3image.model import TE_CONFIG
+        from shutter.families.h3image.pipeline import H3ImagePipeline
+        self.dir = Path(folder)
+        self.te = W.Component(self.dir / "text_encoder")
+        self.te_cfg = dict(TE_CONFIG)
+        self.te_layers = len({int(m.group(1)) for n in self.te.weight_map
+                              for m in [re.match(r"^layers\.(\d+)\.", n)] if m})
+        self.check, self.report = check, report
+        self._encode = H3ImagePipeline.encode.__get__(self)
+        self.vision = H3ImagePipeline.vision.__get__(self)
+
+    def encode(self, prompt: str, images: Optional[list] = None):
+        """((1, n, 5120) bfloat16 states, truncated, row tags: 1 text / 0 video)."""
+        if images:
+            return self._encode(prompt, images)
+        h, truncated = self._encode(prompt)
+        return h, truncated, [1] * int(h.shape[1])
+
+
+def prepare_keyframe(path: str, width: int, height: int, stretch: bool):
+    """minimax-h3-mlx `prepare_keyframe_image`: the first keyframe is stretched onto the canvas, a second one is
+    cover-cropped."""
+    from PIL import Image, ImageOps
+    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    if img.size == (width, height):
+        return img
+    if stretch:
+        return img.resize((width, height), Image.Resampling.LANCZOS)
+    scale = max(width / img.size[0], height / img.size[1])
+    size = (max(width, round(img.size[0] * scale)), max(height, round(img.size[1] * scale)))
+    left, top = max(0, (size[0] - width) // 2), max(0, (size[1] - height) // 2)
+    return img.resize(size, Image.Resampling.LANCZOS).crop((left, top, left + width, top + height))
+
+
+def load_video_vae(folder: Path):
+    """minimax-h3-mlx `load_video_vae` (Apache-2.0): the whole video VAE (its encoder is used for keyframes)."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten, tree_unflatten
+    from shutter.families.fasth3.video_vae import VideoVAE, VideoVAEConfig
+    wrapper = json.loads((folder / "config.json").read_text())
+    source = json.loads((folder / "source" / "config.json").read_text())
+    ch = source["ch"]
+    cfg = VideoVAEConfig(
+        in_channels=source["in_channels"], out_channels=source["out_ch"], latent_channels=source["z_channels"],
+        block_out_channels=tuple(ch * m for m in source["ch_mult"]), layers_per_block=source["num_res_blocks"],
+        spatial_downsample_factors=tuple(source["space_down"]),
+        temporal_downsample_factors=tuple(source["time_down"]),
+        decoder_num_layers=source["vit_decoder_kwargs"]["num_layers"],
+        decoder_num_attention_heads=source["vit_decoder_kwargs"]["heads"],
+        decoder_attention_head_dim=source["vit_decoder_kwargs"]["dim_head"],
+        decoder_rope_theta=source["vit_decoder_kwargs"]["rope_theta"],
+        decoder_rope_dim_ratio=source["vit_decoder_kwargs"]["rope_dim_ratio"],
+        clip_length=wrapper.get("vae_clip_length", 17), token_drop=wrapper.get("vae_token_drop", 3),
+        latents_mean=tuple(wrapper.get("latents_mean", ())), latents_std=tuple(wrapper.get("latents_std", ())))
+    model = VideoVAE(cfg)
+    expected = {k for k, _ in tree_flatten(model.parameters())}
+    weights = {}
+    for key, t in mx.load(str(folder / "source" / "model.safetensors")).items():
+        if key in ("decoder.mask_token", "latents_mean", "latents_std") or key not in expected:
+            continue
+        if not key.startswith("encoder.") and not key.startswith("quant_conv"):
+            continue                                         # only the encoder half is needed here
+        if t.ndim == 5:
+            with mx.stream(mx.cpu):
+                t = mx.contiguous(t.transpose(0, 2, 3, 4, 1))
+                mx.eval(t)
+        weights[key] = t
+    model.update(tree_unflatten(list(weights.items())), strict=False)
+    mx.eval(model.parameters())
+    return model
+
+
+def encode_keyframes(vae, images: list, height: int, width: int, patch=(1, 2, 2)):
+    """minimax-h3-mlx `encode_keyframe_rows` (Apache-2.0): spatial encoder only, the posterior sampled under its own
+    seed 42, the latent rounded through float16 before normalisation (the released model relies on it)."""
+    import mlx.core as mx
+    from shutter.families.fasth3.packing import patchify
+    cfg = vae.config
+    lmean = mx.array(np.array(cfg.latents_mean, np.float32)).reshape(1, -1, 1, 1, 1)
+    lstd = mx.array(np.array(cfg.latents_std, np.float32)).reshape(1, -1, 1, 1, 1)
+    pmean = np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1, 1)
+    pstd = np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1, 1)
+    mx.random.seed(KEYFRAME_ENCODE_SEED)
+    rows = []
+    for img in images:
+        px = np.asarray(img, dtype=np.float32).transpose(2, 0, 1)[None, :, None]
+        px = (px / 255.0 - pmean) / pstd
+        moments = vae._encode_clip(mx.array(px).transpose(0, 2, 3, 4, 1))
+        c = cfg.latent_channels
+        mean, logvar = moments[..., :c], mx.clip(moments[..., c:], -30.0, 20.0)
+        lat = mean + mx.exp(0.5 * logvar) * mx.random.normal(mean.shape)
+        lat = lat.transpose(0, 4, 1, 2, 3).astype(mx.float16).astype(mx.float32)
+        rows.append(patchify((lat - lmean) / lstd, patch))
+    out = mx.concatenate(rows)
+    mx.eval(out)
+    return out
+
+
+def load_audio_vae(folder: Path):
+    """minimax-h3-mlx `load_audio_vae` (Apache-2.0): weight norm folded at load."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten, tree_unflatten
+    from shutter.families.fasth3.audio_vae import AudioVAE, AudioVAEConfig
+    kw = json.loads((folder / "metadata.json").read_text())["metadata"]["kwargs"]
+    wrapper = json.loads((folder / "config.json").read_text())
+    cfg = AudioVAEConfig(encoder_dim=kw["encoder_dim"], encoder_rates=tuple(kw["encoder_rates"]),
+                         latent_dim=kw["latent_dim"], latent_channels=kw["vae_latent_channels"],
+                         decoder_dim=kw["decoder_dim"], decoder_rates=tuple(kw["decoder_rates"]),
+                         sampling_rate=kw["sample_rate"], latents_mean=tuple(wrapper.get("latents_mean", ())),
+                         latents_std=tuple(wrapper.get("latents_std", ())))
+    model = AudioVAE(cfg)
+    expected = {k for k, _ in tree_flatten(model.parameters())}
+    raw = dict(mx.load(str(folder / "model.safetensors")))
+    weights = {}
+    for key, t in raw.items():
+        if key.endswith(".filter") or key in ("latents_mean", "latents_std") or key.endswith(".weight_g"):
+            continue
+        if key.endswith(".weight_v"):
+            base = key[: -len("_v")]
+            g = raw[f"{base}_g"]
+            norm = mx.sqrt(mx.sum(mx.square(t.reshape(t.shape[0], -1)), axis=1)).reshape(-1, 1, 1)
+            t, key = g * t / norm, base
+        if key not in expected:
+            continue
+        if key.endswith(".weight") and t.ndim == 3:
+            t = t.transpose(1, 2, 0) if ".ups." in key else t.transpose(0, 2, 1)
+        elif key.endswith(".alpha") and t.ndim == 3:
+            t = t.transpose(0, 2, 1)
+        weights[key] = t
+    model.update(tree_unflatten(list(weights.items())), strict=False)
+    mx.eval(model.parameters())
+    return model
+
+
+def write_wav(path: Path, wave_lr: np.ndarray, rate: int) -> None:
+    pcm = (np.clip(wave_lr, -1.0, 1.0) * 32767.0).astype("<i2").T.copy()      # (samples, 2)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(pcm.shape[1])
+        w.setsampwidth(2)
+        w.setframerate(int(rate))
+        w.writeframes(pcm.tobytes())
+
+
+def ffmpeg_path() -> str:
+    """ffmpeg on PATH, else Shuttrr's own (<home>/bin), else Homebrew's."""
+    import os
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    home = Path(os.environ.get("SHUTTER_HOME") or Path.home() / ".shutter")
+    for c in (home / "bin" / "ffmpeg", Path("/opt/homebrew/bin/ffmpeg"), Path("/usr/local/bin/ffmpeg")):
+        if c.exists():
+            return str(c)
+    raise RuntimeError("ffmpeg is needed to write the clip and was not found")
+
+
+def write_mp4(path: Path, frames: np.ndarray, wav: Optional[Path], fps: int = FPS, crf: int = 16) -> None:
+    h, w = frames.shape[1:3]
+    cmd = [ffmpeg_path(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{w}x{h}", "-r", str(fps), "-i", "-"]
+    if wav:
+        cmd += ["-i", str(wav), "-map", "0:v", "-map", "1:a", "-shortest"]
+    cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "medium", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    if wav:
+        cmd += ["-c:a", "aac", "-b:a", "192k"]
+    cmd.append(str(path))
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    p.stdin.write(np.ascontiguousarray(frames).tobytes())
+    p.stdin.close()
+    if p.wait() != 0:
+        raise RuntimeError(f"ffmpeg failed writing {path}")
+
+
+def _clear_loras(dit) -> None:
+    from shutter.families.fasth3.lora import TARGETS, _get
+    for blk in getattr(dit, "transformer_blocks", []):
+        for t in TARGETS:
+            m = _get(blk, t)
+            if hasattr(m, "set_adapters"):
+                m.set_adapters([])
+
+
+class FastH3Pipeline:
+    def __init__(self, model_dir: Path, model_id: str = "fasth3", *, pool=None,
+                 report: Optional[Callable[[float, str], None]] = None,
+                 check_cancelled: Optional[Callable[[], None]] = None, meter: Optional[Meter] = None):
+        from shutter.families.fasth3.model import Config
+        self.dir = Path(model_dir)
+        self.model_id = model_id
+        self.pool = pool
+        self.report = report or (lambda p, s: None)
+        self.check = check_cancelled or (lambda: None)
+        self.meter = meter or Meter()
+        self.dit_c = W.Component(self.dir / "transformer")
+        # streaming reads the original bf16 stack when the build has it (`transformer-bf16/`): faster per step than
+        # the 8-bit one (no unpacking) and the released precision; the 8-bit stack is for fully loaded runs
+        bf = self.dir / "transformer-bf16"
+        self.stream_c = W.Component(bf) if (bf / "model.safetensors.index.json").exists() else self.dit_c
+        self.stream_precision = "bf16" if self.stream_c is not self.dit_c else "8-bit"
+        self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()))
+        self.contract = json.loads((self.dir / "fastvideo_inference.json").read_text())
+        self.n_blocks = len({int(m.group(1)) for n in self.dit_c.weight_map for m in [_BLOCK.match(n)] if m})
+        self.stream_stats: dict[str, Any] = {}
+        self.stream_window: Optional[int] = None
+        self.timings: dict[str, float] = {}
+
+    # ---- sizes
+    def shell_bytes(self, comp=None) -> int:
+        return W.part_bytes(comp or self.dit_c, lambda n: not _BLOCK.match(n))
+
+    def part_sizes(self) -> dict[str, int]:
+        te = W.Component(self.dir / "text_encoder")
+        return {"te_layer": W.part_bytes(te, lambda n: n.startswith("layers.0.")), "te_layers": 50,
+                "dit": W.part_bytes(self.dit_c, lambda n: True),
+                "dit_block": W.part_bytes(self.dit_c, lambda n: n.startswith("transformer_blocks.0.")),
+                "dit_blocks": self.n_blocks, "dit_shell": self.shell_bytes(),
+                "stream_block": W.part_bytes(self.stream_c, lambda n: n.startswith("transformer_blocks.0.")),
+                "stream_shell": self.shell_bytes(self.stream_c),
+                "vae": int(4.2 * GB), "x2": self.x2_path().stat().st_size if self.x2_path() else 0}
+
+    def x2_path(self) -> Optional[Path]:
+        d = self.dir / "x2"
+        files = sorted(d.glob("*.safetensors")) if d.is_dir() else []
+        return files[0] if files else None
+
+    # ---- transformer
+    def _key(self) -> str:
+        return f"fasth3/{self.model_id}/dit"
+
+    def _shell_key(self) -> str:
+        return f"fasth3/{self.model_id}/shell-{self.stream_precision}"
+
+    def _load_dit(self, build_blocks: bool, comp=None):
+        import mlx.core as mx
+        from shutter.families.fasth3.model import FastH3DiT
+        from mlx.utils import tree_unflatten
+        from shutter.families.fasth3.convert import FLOAT32
+        dit = FastH3DiT(self.cfg, build_blocks=False)
+        comp = comp or self.dit_c
+        shell = comp.load([n for n in comp.weight_map if not _BLOCK.match(n)], nocache=True)
+        W.load_into(dit, {k: (v.astype(mx.float32) if k.startswith(FLOAT32) else v) for k, v in shell.items()})
+        mx.eval(dit.parameters())
+        del shell
+        if build_blocks:
+            # one block at a time: the read buffer of a block is freed before the next is read, so loading the
+            # 35 GB stack never holds a second copy of it (reading it whole doubled the peak and pushed macOS to swap)
+            from shutter.families.fasth3.model import Block
+            blocks = []
+            for i in range(self.n_blocks):
+                self.check()
+                pre = f"transformer_blocks.{i}."
+                t = W.strip(self.dit_c.load(self.dit_c.names(pre), nocache=True), pre)
+                b = Block(self.cfg)
+                W.load_into(b, t)
+                mx.eval(b.parameters())
+                del t
+                blocks.append(b)
+                mx.clear_cache()
+            dit.transformer_blocks = blocks
+        return dit
+
+    def load_shell(self):
+        return self.pool.get(self._shell_key(), lambda: self._load_dit(False, self.stream_c),
+                             self.shell_bytes(self.stream_c), residency="streamed")
+
+    def dit(self, rung: str):
+        """(transformer, blocks runner or None, release())."""
+        r = RUNGS[rung]
+        if self.pool is not None and self._key() in self.pool:
+            return self.pool.get(self._key(), lambda: self._load_dit(True), self.dit_c.total_bytes()), None, \
+                (lambda: None)
+        shell_pooled = self.pool is not None and self._shell_key() in self.pool
+        window = (BF16_WINDOWS.get(rung) if self.stream_precision == "bf16" else None) or r["window"]
+        if window:
+            dit = self.load_shell() if self.pool is not None else self._load_dit(False, self.stream_c)
+            stack = self._streamed_blocks(int(self.stream_window or window))
+            return dit, stack, stack.close
+        if shell_pooled:
+            self.pool.release(self._shell_key())
+        size = self.dit_c.total_bytes()
+        if self.pool is not None and r["keep_dit"]:
+            return self.pool.get(self._key(), lambda: self._load_dit(True), size), None, (lambda: None)
+        return self._load_dit(True), None, (lambda: None)
+
+    def _streamed_blocks(self, window: int):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten, tree_unflatten
+        from shutter.core.stream import SlotStreamer, group_names_by_block
+        from shutter.families.fasth3.model import Block
+        index = self.stream_c.tensor_index()
+        groups, _ = group_names_by_block(index.names(), pattern=r"^(transformer_blocks)\.(\d+)\.")
+        streamer = SlotStreamer(index, groups, window=window, readahead=max(1, window - 1), cyclic=True,
+                                nocache=True)
+        index.set_nocache(True)
+        empty = mx.zeros((0,), dtype=mx.float32)
+        pipe = self
+        holder: dict[str, Any] = {}
+
+        def shell_for(local):
+            sh = holder.get("shell")
+            if sh is None:
+                sh = Block(pipe.cfg)
+                nn.quantize(sh, class_predicate=lambda path, m: W.stored_quant(local, path, m))
+                holder["shell"] = sh
+                if pipe.lora_hook is not None:
+                    pipe.lora_hook(sh, None)
+            return sh
+
+        class Blocks:
+            def __call__(self, x, temb, segs, rope, route):
+                for i in range(len(streamer)):
+                    pipe.check()
+                    with streamer.block(i) as tensors:
+                        local = {_BLOCK.sub("", n, count=1): a for n, a in tensors.items()}
+                        sh = shell_for(local)
+                        if pipe.lora_hook is not None:
+                            local = pipe.lora_hook(sh, i, local)
+                        sh.update(tree_unflatten(list(local.items())), strict=False)
+                        x = sh(x, temb, segs, rope, route)
+                        mx.eval(x)
+                        sh.update(tree_unflatten([(k, empty) for k, _ in tree_flatten(sh.parameters())
+                                                  if not (".lora_" in k or k.endswith((".A", ".B")))]),
+                                  strict=False)
+                        tensors = local = None
+                return x
+
+            def close(self):
+                pipe.stream_stats = streamer.stats()
+                streamer.close()
+                index.close()
+
+        return Blocks()
+
+    lora_hook = None          # set by the adapter: (shell, block index, local tensors) -> local tensors
+
+    # ---- the request
+    def generate(self, s: Settings, rung: str, out_path: Path) -> dict[str, Any]:
+        import mlx.core as mx
+        from shutter.families.fasth3 import packing as PK
+        from shutter.families.fasth3.model import Router, rotary_tables
+        from shutter.families.fasth3.schedule import Schedule
+        s = align(s)
+        lf = latent_frames(s.frames)
+        lh, lw = s.height // VAE_SPATIAL, s.width // VAE_SPATIAL
+        al = audio_latents(s.frames)
+        t0 = time.time()
+
+        # -- encode
+        self.meter.mark("encode")
+        kimgs = []
+        if s.first_frame:
+            kimgs.append(prepare_keyframe(s.first_frame, s.width, s.height, stretch=True))
+        if s.last_frame:
+            kimgs.append(prepare_keyframe(s.last_frame, s.width, s.height, stretch=not kimgs))
+        self.report(0.0, "reading the prompt")
+        if kimgs and not (self.dir / "vision").is_dir():
+            raise RuntimeError("this FastH3 build has no vision/ folder: a first or last frame needs the picture "
+                               "reader of the MiniMax-H3-Image build")
+        text_side = _TextSide(self.dir, self.check, self.report)
+        text, truncated, tags = text_side.encode(s.prompt, kimgs or None)
+        del text_side
+        if truncated:
+            s.notes.append("the prompt was longer than 1024 tokens: the end was cut off")
+        condition = None
+        if kimgs:
+            self.report(0.03, "reading the keyframes")
+            vae = load_video_vae(self.dir / "video_vae")
+            condition = encode_keyframes(vae, kimgs, s.height, s.width, self.cfg.patch_size)
+            del vae
+        gc.collect()
+        mx.clear_cache()
+        self.timings["encode_s"] = round(time.time() - t0, 1)
+        self.check()
+
+        # -- layout, noise, schedule (TensorFold's sampler order)
+        packed = PK.layout(tags, lf, lh, lw, al, self.cfg.patch_size, tuple(s.keyframes))
+        held = packed.condition_video_rows
+        mx.random.seed(int(s.seed))
+        if condition is not None:
+            noise = mx.random.normal(condition.shape).astype(mx.float32)
+            lvl = float(np.float32(PK.KEYFRAME_NOISE))
+            condition = lvl * condition.astype(mx.float32) + float(np.float32(1.0) - np.float32(PK.KEYFRAME_NOISE)) \
+                * noise
+        video = mx.random.normal((1, self.cfg.in_channels, lf, lh, lw))
+        audio = mx.random.normal((al * PK.AUDIO_CHANNELS, self.cfg.audio_in_channels)).astype(mx.float32)
+        video = PK.patchify(video.astype(mx.float32), self.cfg.patch_size)
+        if condition is not None:
+            video = mx.concatenate([condition, video])
+        nodes = tuple(n / 1000.0 for n in self.contract["dmd_denoising_steps"])
+        if s.steps and s.steps != len(nodes):
+            nodes = tuple(nodes[0] * (1 - i / s.steps) for i in range(s.steps))
+            s.notes.append(f"FastH3 resampled to {s.steps} forwards (trained for {len(self.contract['dmd_denoising_steps'])})")
+        vs = Schedule(float(self.contract.get("video_scheduler_shift", 10.0)), 0, nodes=nodes)
+        aus = Schedule(float(self.contract.get("audio_scheduler_shift", 3.0)), 0, nodes=nodes)
+        table, plan = PK.timestep_plan(packed, vs.timesteps, aus.timesteps)
+        plan_np = [np.asarray(p.tolist()) for p in plan]
+        rope = rotary_tables(self.cfg, packed.position_ids)
+        mx.eval(video, audio, *rope)
+        sparse = 0.0 if s.dense or self.contract.get("attention_backend") != "VIDEO_SPARSE_ATTN_H3" else \
+            float(self.contract.get("vsa_sparsity", 0.0))
+        router = Router(sparse, int(self.contract.get("vsa_tile_size", 64)), s.vsa_impl) if sparse > 0 else None
+        if router is not None:
+            router.prepare(packed, lf, lh, lw, self.cfg.patch_size)
+
+        # -- denoise
+        self.meter.mark("load")
+        self.report(0.06, "loading FastH3")
+        tl = time.time()
+        dit, blocks, release = self.dit(rung)
+        if blocks is None:
+            if self.lora_hook is not None:
+                self.lora_hook(dit, -1)
+            else:                             # a warm model may still carry the last request's LoRAs
+                _clear_loras(dit)
+        self.timings["load_s"] = round(time.time() - tl, 1)
+        steps = len(vs)
+        step_s = []
+        try:
+            text_rows = dit.refine_text(text)
+            temb = dit.temb(table)
+            mx.eval(text_rows, temb)
+            del text
+            for k in range(steps):
+                self.check()
+                self.meter.mark(f"denoise:{k}")
+                ts = time.time()
+                v_out, a_out = dit.forward(video, audio, text_rows, temb, plan_np[k], packed, rope, router, blocks)
+                stepped = vs.step(k, v_out[held:], video[held:])
+                video = mx.concatenate([video[:held], stepped]) if held else stepped
+                audio = aus.step(k, a_out, audio)
+                mx.eval(video, audio)
+                step_s.append(time.time() - ts)
+                self.report(0.08 + 0.8 * (k + 1) / steps, f"step {k + 1} of {steps}")
+        finally:
+            release()
+        del dit, blocks
+        gc.collect()
+        mx.clear_cache()
+        self.timings["step_s"] = [round(x, 2) for x in step_s]
+
+        # -- decode
+        self.meter.mark("decode")
+        self.report(0.9, "decoding the video")
+        td = time.time()
+        from shutter.families.fasth3.vae_video import load_video_decoder
+        x2 = self.x2_path() if s.x2 else None
+        if s.x2 and x2 is None:
+            raise RuntimeError("this FastH3 build has no 2x decoder (x2/ folder)")
+        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=4)
+        lat = PK.unpatchify(video[held:], lf, lh, lw, self.cfg.in_channels, self.cfg.patch_size)
+        self.check()
+        frames = dec.frames(lat)
+        del dec
+        gc.collect()
+        mx.clear_cache()
+        if s.crop:
+            cw, ch = s.crop
+            fh, fw = frames.shape[1:3]
+            if cw <= fw and ch <= fh:
+                top, left = (fh - ch) // 2, (fw - cw) // 2
+                frames = np.ascontiguousarray(frames[:, top:top + ch, left:left + cw])
+            else:
+                s.notes.append(f"crop {cw}x{ch} is larger than the {fw}x{fh} frames: not cropped")
+        self.report(0.96, "decoding the sound")
+        avae = load_audio_vae(self.dir / "audio_vae")
+        acfg = avae.config
+        au = PK.unpack_audio(audio, al)
+        amean = mx.array(np.array(acfg.latents_mean, np.float32)).reshape(1, -1, 1)
+        astd = mx.array(np.array(acfg.latents_std, np.float32)).reshape(1, -1, 1)
+        wave_lr = self._unclipped(avae, (au * astd + amean).astype(mx.float32))
+        rate = acfg.sampling_rate
+        del avae
+        gc.collect()
+        mx.clear_cache()
+        self.timings["decode_s"] = round(time.time() - td, 1)
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        wav = out_path.with_suffix(".wav")
+        write_wav(wav, wave_lr, rate)
+        write_mp4(out_path, frames, wav)
+        self.meter.close()
+        return {"output": str(out_path), "audio": str(wav), "frames": int(frames.shape[0]),
+                "width": int(frames.shape[2]), "height": int(frames.shape[1]), "rows": int(packed.rows),
+                "forwards": steps, "sparsity": sparse, "seconds_total": round(time.time() - t0, 1),
+                **self.timings}
+
+    def _unclipped(self, avae, latents):
+        """The audio decoder's waveform without its hard clip at +-1, scaled down whole when it overshoots
+        (TensorFold h3_generate `unclipped_audio`)."""
+        import mlx.core as mx
+        import shutter.families.fasth3.audio_vae as module
+
+        class _Pass:
+            def __getattr__(self, name):
+                return getattr(mx, name)
+
+            @staticmethod
+            def clip(x, *_):
+                return x
+
+        orig = module.mx
+        module.mx = _Pass()
+        try:
+            w = np.array(avae.decode(latents))[:, 0, :].astype(np.float32)
+        finally:
+            module.mx = orig
+        peak = float(np.abs(w).max())
+        gain = min(1.0, AUDIO_PEAK / peak) if peak > 0 else 1.0
+        return w * np.float32(gain)
