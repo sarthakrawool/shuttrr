@@ -923,11 +923,13 @@ struct NewJobRequest: Encodable, Sendable {
     var guidance: Double? = nil
     /// "fast" or "low_memory" for this request only; nil = the engine's setting.
     var mode: String? = nil
+    /// Named input files beyond image / audio (e.g. "video" for a clip upscaler); nil sends nothing.
+    var inputs: [String: String]? = nil
 
     enum CodingKeys: String, CodingKey {
         // `framing` is not sent: the engine no longer has it.
         case model, prompt, negativePrompt = "negative_prompt", image, audio, output, durationS = "duration_s", seed,
-             priority, params
+             priority, params, inputs
         case width, height, frames, steps, guidance, mode
     }
 }

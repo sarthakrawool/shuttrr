@@ -36,6 +36,8 @@ struct NewJobSheet: View {
     @State private var loraStrength = 1.0
     // Upscalers (Kandinsky ImageSR 2.0): how many times bigger, and the strength ladder (-1 = the model's own)
     @State private var upscaleFactor = 2
+    @State private var videoPath = ""
+    @State private var videoFactor = "2"
     @State private var creativity = -1
     /// Optional Upscale step after a picture or clip (params.upscale; the engine queues the upscaler afterwards).
     @State private var afterUpscale = "off"
@@ -74,6 +76,11 @@ struct NewJobSheet: View {
         (store.models.first { $0.id == model }?.task ?? "") == "image-upscale"
     }
 
+    /// The chosen model upscales a clip (task "video-upscale"): clip, factor and attention instead of a prompt.
+    private var isVideoUpscale: Bool {
+        (store.models.first { $0.id == model }?.task ?? "") == "video-upscale"
+    }
+
     /// The chosen model makes pictures (kind "image"): prompt, negative prompt, count and style instead of
     /// image / audio paths and duration. An upscaler is kind "image" too, but it has its own form above.
     private var isImage: Bool {
@@ -102,6 +109,8 @@ struct NewJobSheet: View {
                     voiceFields
                 } else if isUpscale {
                     upscaleFields
+                } else if isVideoUpscale {
+                    videoUpscaleFields
                 } else if isImage {
                     imageFields
                 } else {
@@ -354,6 +363,28 @@ struct NewJobSheet: View {
         }
     }
 
+    private var videoUpscaleFields: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            Text("Takes one clip and returns it bigger and sharper (its sound is kept). No prompt.")
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.Palette.muted)
+            LabeledField("Clip") {
+                PathField(path: $videoPath, placeholder: "~/Movies/clip.mp4", types: [.movie], title: "clip")
+            }
+            LabeledField("Factor") {
+                Picker("Factor", selection: $videoFactor) {
+                    Text("x2").tag("2")
+                    Text("x2.25").tag("2.25")
+                    Text("x4").tag("4")
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
+                .help("The clip comes back that many times its size (x2.25 takes 480p to 1080p)")
+            }
+        }
+    }
+
     // MARK: Advanced
 
     private var advanced: some View {
@@ -404,7 +435,7 @@ struct NewJobSheet: View {
 
     /// An installed upscaler for what this model makes (task image-upscale / video-upscale).
     private var offersUpscale: Bool {
-        guard !isUpscale, !isVoice, let m = store.models.first(where: { $0.id == model }) else { return false }
+        guard !isUpscale, !isVideoUpscale, !isVoice, let m = store.models.first(where: { $0.id == model }) else { return false }
         let want = m.kind == "image" ? "image-upscale" : (m.kind == "video" ? "video-upscale" : "")
         return !want.isEmpty && store.models.contains { $0.task == want }
     }
@@ -539,6 +570,10 @@ struct NewJobSheet: View {
                 return
             }
         }
+        if isVideoUpscale && videoPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            error = "Choose the clip to upscale."
+            return
+        }
         if isUpscale && imagePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             error = "Choose the picture to upscale."
             return
@@ -563,7 +598,13 @@ struct NewJobSheet: View {
             if takes > 1 { params["takes"] = .number(Double(takes)) }
             params["max_chars"] = .number(splitText ? 120 : 300)
         }
-        if isUpscale {
+        if isVideoUpscale {
+            req.image = nil
+            req.audio = nil
+            req.durationS = nil
+            req.inputs = ["video": (videoPath as NSString).expandingTildeInPath]
+            params["upscale_factor"] = .number(Double(videoFactor) ?? 2)
+        } else if isUpscale {
             req.audio = nil
             req.durationS = nil
             params["upscale_factor"] = .number(Double(upscaleFactor))
