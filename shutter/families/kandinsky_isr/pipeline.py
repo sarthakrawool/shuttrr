@@ -248,8 +248,15 @@ class ISRPipeline:
     def __init__(self, model_dir: Path, model_id: str = "kandinsky-imagesr", *, pool=None,
                  report: Optional[Callable[[float, str], None]] = None,
                  check_cancelled: Optional[Callable[[], None]] = None, meter: Optional[Meter] = None,
-                 bits: Optional[int] = None):
+                 bits: Optional[int] = None, dtype: str = "bfloat16"):
         self.f = W.Folder(Path(model_dir))
+        #: compute dtype: bfloat16 (default, as the reference pipeline) or float32 (parity tests; TF32 matmuls on GPU)
+        self.dtype = dtype
+        #: the VAE encoder's dtype: float32 by default. Measured on a 1024 tile (M5 Max): the bf16 encoder is 0.19
+        #: off a float32 encode (13 % of the latent's scale), float32 (TF32 matmuls) 0.010; its convs run in row
+        #: strips, so float32 costs ~0.15 s per tile and no extra peak worth noting
+        import os
+        self.encoder_dtype = os.environ.get("SHUTTER_KISR_ENCODER", "float32") if dtype != "float32" else "float32"
         self.model_id = model_id
         self.pool = pool
         self.report = report or (lambda p, s: None)
@@ -293,11 +300,22 @@ class ISRPipeline:
         nn.quantize(module, group_size=64, bits=8,
                     class_predicate=lambda p, m: isinstance(m, nn.Linear) and p.endswith(W.QUANT_TARGETS))
 
+    def _cast(self, module) -> None:
+        """float32 runs: every float parameter float32 except the baked bf16 modulation table (as stored)."""
+        if self.dtype != "float32":
+            return
+        import mlx.core as mx
+        from mlx.utils import tree_flatten, tree_unflatten
+        new = [(k, v.astype(mx.float32)) for k, v in tree_flatten(module.parameters())
+               if v.dtype in (mx.bfloat16, mx.float16) and not k.endswith("visual_modulation_table")]
+        module.update(tree_unflatten(new), strict=False)
+
     def _load_dit(self, build_blocks: bool):
         import mlx.core as mx
         from shutter.families.kandinsky_isr.model import Transformer
         dit = Transformer(build_blocks=False, **self.kw)
         W.load_module(dit, self.f.read_dit(self.f.dit_names(lambda n: W.block_of(n) is None)))
+        self._cast(dit)
         if build_blocks:
             blocks = []
             for i in range(self.kw["num_visual_blocks"]):
@@ -306,6 +324,7 @@ class ISRPipeline:
                 W.load_module(b, W.strip(self.f.read_dit(self.f.dit_names(lambda n, i=i: W.block_of(n) == i)),
                                          f"visual_transformer_blocks.{i}."))
                 self._quantize(b)
+                self._cast(b)
                 mx.eval(b.parameters())
                 blocks.append(b)
             dit.visual_transformer_blocks = blocks
@@ -386,15 +405,17 @@ class ISRPipeline:
         from shutter.families.kandinsky_isr.model import VAE
         vae = VAE(with_encoder=encoder, with_decoder=decoder)
         W.load_module(vae, self.f.read_vae(encoder=encoder, decoder=decoder))
-        # the VAE runs in bf16 like the reference's bf16 pipeline
-        vae.set_dtype(mx.bfloat16)
+        # the decoder runs in bf16 like the reference's bf16 pipeline; the encoder in self.encoder_dtype
+        vae.set_dtype(mx.float32 if self.dtype == "float32" else mx.bfloat16)
+        if encoder and self.encoder_dtype == "float32":
+            vae.encoder.set_dtype(mx.float32)
         mx.eval(vae.parameters())
         return vae
 
     def encode(self, vae, tiles: np.ndarray):
         """tiles [B, 1024, 1024, 3] in [0, 1] -> lq latents [B, 128, 128, 16] float32, scaled."""
         import mlx.core as mx
-        x = mx.array(tiles * 2.0 - 1.0).astype(mx.bfloat16)
+        x = mx.array(tiles * 2.0 - 1.0).astype(mx.float32 if self.encoder_dtype == "float32" else mx.bfloat16)
         lat = vae.encoder.mean(x).astype(mx.float32) * float(vae.scaling_factor)
         mx.eval(lat)
         return lat
@@ -409,8 +430,9 @@ class ISRPipeline:
         _Plain.decoder = vae.decoder
         outs = []
         for b in range(latents.shape[0]):
-            z = (latents[b:b + 1] / float(vae.scaling_factor)).astype(mx.bfloat16)
-            img = VAEBlockDecoder.decode(_Plain, mx.transpose(z, (0, 3, 1, 2)), strips=True, resnet_norm_fp32=False)
+            f32 = self.dtype == "float32"
+            z = (latents[b:b + 1] / float(vae.scaling_factor)).astype(mx.float32 if f32 else mx.bfloat16)
+            img = VAEBlockDecoder.decode(_Plain, mx.transpose(z, (0, 3, 1, 2)), strips=not f32, resnet_norm_fp32=f32)
             img = (mx.clip(img.astype(mx.float32), -1.0, 1.0) + 1.0) * 0.5
             outs.append(np.array(mx.transpose(img, (0, 2, 3, 1)))[0])
             del img
