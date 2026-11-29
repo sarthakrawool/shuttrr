@@ -15,8 +15,10 @@ Request (the Imagination Studio contract, shutter-ref/sync/imagination-studio/CO
   params        x2 (2x detail decoder), output_width / output_height (with x2), crop "WxH" (centre crop after the
                 decode), mode / efficiency / rung (memory steps), dense (no routed attention, test switch)
 
-Memory steps (all give the same clip): resident / split keep the 8-bit transformer (~36 GB) warm, staged frees it
-before the decode, stream_wide / stream_tight read the 50-block stack from the SSD with 8 / 2 blocks in memory.
+Memory steps: resident / split keep the 8-bit transformer (~36 GB) warm, staged frees it before the decode;
+stream_wide / stream_tight read the original bf16 50-block stack from the SSD with 4 / 2 blocks (1.37 GB each) in
+memory when the build has `transformer-bf16/` (faster per step than 8-bit and the released precision), else the
+8-bit stack with 8 / 2 blocks. The two precisions give near-identical clips, not bit-identical ones.
 The prompt encoder always runs one layer at a time.
 
 Output: an H.264 .mp4 with AAC stereo sound (32 kHz model audio) and the uncompressed .wav beside it (`audio`).
@@ -38,7 +40,8 @@ from shutter.core import parts as P
 from shutter.types import GB, Job, JobRequest, MemoryEstimate
 
 DEFAULT_PARTS = {"te_layer": 372_000_000, "te_layers": 50, "dit": 37_500_000_000, "dit_block": 735_000_000,
-                 "dit_blocks": 50, "dit_shell": 780_000_000, "vae": int(4.2 * GB), "x2": 4_900_000_000}
+                 "dit_blocks": 50, "dit_shell": 780_000_000, "stream_block": 1_370_000_000,
+                 "stream_shell": 1_400_000_000, "vae": int(4.2 * GB), "x2": 4_900_000_000}
 ALLOWED_STEPS = range(1, 41)
 
 
@@ -161,8 +164,18 @@ class FastH3Adapter(H3ImageAdapter):
         data = M.load_measured(self._opt("measured_path", None))
         size = f"{s.height}x{s.width}x{s.frames}"
         out = {}
+        from shutter.families.fasth3.pipeline import BF16_WINDOWS
+        parts = self.parts()
+        bf16 = bool(parts.get("stream_block")) and parts.get("stream_block") != parts.get("dit_block")
         for rid in M.RUNG_IDS:
-            e = P.estimate(ps, needs, rid)
+            window = None
+            use = ps
+            if rid in BF16_WINDOWS and bf16:      # streaming reads the bf16 stack (see pipeline.stream_c)
+                window = BF16_WINDOWS[rid]
+                blk = parts["stream_block"]
+                use = [P.PartSize("dit", "denoiser", parts["stream_shell"] + parts["dit_blocks"] * blk,
+                                  n_blocks=parts["dit_blocks"], block=blk)] + ps[1:]
+            e = P.estimate(use, needs, rid, window)
             peak = int(e["peak"])
             note = f"fasth3 {rid}: worst stage {e['worst']} ~{peak / GB:.1f} GB"
             m = M.measured_for(self.model_id, size, rid, data) or self._checked(size, rid)
@@ -235,7 +248,7 @@ class FastH3Adapter(H3ImageAdapter):
                   "steps": res["forwards"], "guidance": 0.0, "seed": s.seed,
                   "seconds": round(time.time() - t0, 1), "peak_memory_bytes": summ["peak_bytes"],
                   "peak_bytes": summ["peak_bytes"], "mode": pick["choice"].mode,
-                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": True,
+                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": True, "precision": pipe.stream_precision if rid.startswith("stream") else "8-bit",
                   "estimate_peak_bytes": pick["estimates"][rid].peak, "budget_bytes": pick["budget"],
                   "stages": meter.records, **summ, "size_key": f"{s.height}x{s.width}x{s.frames}",
                   "variant": "fasth3-8-step-v2", "notes": s.notes, "x2": s.x2,

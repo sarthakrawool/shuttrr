@@ -5,6 +5,8 @@
 
 What it writes:
 
+    transformer-bf16/  the released bf16 shards, hard-linked: what the SSD streaming steps read (faster per step and
+                   the original precision); leave out with --no-bf16
     transformer/   the FastH3 transformer, every large matrix MLX 8-bit (group 64, mx.quantize), one shard per block
                    (`transformer_blocks.N.*`) plus `shell.safetensors` (embedders, token refiner, time MLP, heads).
                    Names stay the checkpoint's diffusers names. ~36 GB (65 GB bf16).
@@ -126,7 +128,8 @@ def convert_transformer(src: Path, out: Path, log=print) -> dict:
     return {"bytes": total, "blocks": len(blocks), "seconds": round(time.time() - t0, 1)}
 
 
-def build(fasth3: Path, fl2va: Path, h3image: Path, out: Path, x2: Path | None = None, log=print) -> dict:
+def build(fasth3: Path, fl2va: Path, h3image: Path, out: Path, x2: Path | None = None, log=print,
+          link_bf16: bool = True) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     info: dict = {"format": "shuttrr-fasth3-1", "family": "fasth3", "variant": "fasth3-8-step-v2",
                   "sources": {"transformer": "FastVideo/FastVideo-FastH3-8-Step-V2 (bf16) -> MLX 8-bit g64",
@@ -136,6 +139,16 @@ def build(fasth3: Path, fl2va: Path, h3image: Path, out: Path, x2: Path | None =
     tr = out / "transformer"
     if not (tr / "model.safetensors.index.json").exists():
         info["transformer"] = convert_transformer(fasth3 / "transformer", tr, log)
+    # the original bf16 stack, hard-linked (no extra disk on the same volume): what the streaming steps read
+    bf = out / "transformer-bf16"
+    if link_bf16 and not (bf / "model.safetensors.index.json").exists():
+        bf.mkdir(parents=True, exist_ok=True)
+        src = fasth3 / "transformer"
+        for f in src.glob("diffusion_pytorch_model*.safetensors"):
+            _link(f, bf / f.name)
+        shutil.copy2(src / "config.json", bf / "config.json")
+        shutil.copy2(src / "diffusion_pytorch_model.safetensors.index.json", bf / "model.safetensors.index.json")
+        info["transformer_bf16"] = "hard links to the released bf16 shards (streaming steps)"
     for sub in ("scheduler", "audio_scheduler"):
         if (fasth3 / sub).is_dir():
             _link(fasth3 / sub, out / sub)
@@ -169,9 +182,10 @@ def main() -> None:
     ap.add_argument("--h3image", required=True, type=Path)
     ap.add_argument("--x2", type=Path)
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--no-bf16", action="store_true", help="leave out transformer-bf16/ (streaming then reads 8-bit)")
     a = ap.parse_args()
     print(json.dumps(build(a.fasth3.expanduser(), a.fl2va.expanduser(), a.h3image.expanduser(), a.out.expanduser(),
-                           a.x2.expanduser() if a.x2 else None), indent=1), flush=True)
+                           a.x2.expanduser() if a.x2 else None, link_bf16=not a.no_bf16), indent=1), flush=True)
 
 
 if __name__ == "__main__":

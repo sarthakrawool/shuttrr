@@ -53,6 +53,8 @@ RUNGS: dict[str, dict[str, Any]] = {
     "stream_wide": {"window": 8, "keep_dit": False},
     "stream_tight": {"window": 2, "keep_dit": False},
 }
+#: blocks held while streaming the bf16 stack (1.37 GB each): window 8 pushed swap beside Inkling (22 GB) on 64 GB
+BF16_WINDOWS = {"stream_wide": 4, "stream_tight": 2}
 _BLOCK = re.compile(r"^transformer_blocks\.(\d+)\.")
 
 
@@ -304,6 +306,11 @@ class FastH3Pipeline:
         self.check = check_cancelled or (lambda: None)
         self.meter = meter or Meter()
         self.dit_c = W.Component(self.dir / "transformer")
+        # streaming reads the original bf16 stack when the build has it (`transformer-bf16/`): faster per step than
+        # the 8-bit one (no unpacking) and the released precision; the 8-bit stack is for fully loaded runs
+        bf = self.dir / "transformer-bf16"
+        self.stream_c = W.Component(bf) if (bf / "model.safetensors.index.json").exists() else self.dit_c
+        self.stream_precision = "bf16" if self.stream_c is not self.dit_c else "8-bit"
         self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()))
         self.contract = json.loads((self.dir / "fastvideo_inference.json").read_text())
         self.n_blocks = len({int(m.group(1)) for n in self.dit_c.weight_map for m in [_BLOCK.match(n)] if m})
@@ -312,8 +319,8 @@ class FastH3Pipeline:
         self.timings: dict[str, float] = {}
 
     # ---- sizes
-    def shell_bytes(self) -> int:
-        return W.part_bytes(self.dit_c, lambda n: not _BLOCK.match(n))
+    def shell_bytes(self, comp=None) -> int:
+        return W.part_bytes(comp or self.dit_c, lambda n: not _BLOCK.match(n))
 
     def part_sizes(self) -> dict[str, int]:
         te = W.Component(self.dir / "text_encoder")
@@ -321,6 +328,8 @@ class FastH3Pipeline:
                 "dit": W.part_bytes(self.dit_c, lambda n: True),
                 "dit_block": W.part_bytes(self.dit_c, lambda n: n.startswith("transformer_blocks.0.")),
                 "dit_blocks": self.n_blocks, "dit_shell": self.shell_bytes(),
+                "stream_block": W.part_bytes(self.stream_c, lambda n: n.startswith("transformer_blocks.0.")),
+                "stream_shell": self.shell_bytes(self.stream_c),
                 "vae": int(4.2 * GB), "x2": self.x2_path().stat().st_size if self.x2_path() else 0}
 
     def x2_path(self) -> Optional[Path]:
@@ -333,15 +342,16 @@ class FastH3Pipeline:
         return f"fasth3/{self.model_id}/dit"
 
     def _shell_key(self) -> str:
-        return f"fasth3/{self.model_id}/shell"
+        return f"fasth3/{self.model_id}/shell-{self.stream_precision}"
 
-    def _load_dit(self, build_blocks: bool):
+    def _load_dit(self, build_blocks: bool, comp=None):
         import mlx.core as mx
         from shutter.families.fasth3.model import FastH3DiT
         from mlx.utils import tree_unflatten
         from shutter.families.fasth3.convert import FLOAT32
         dit = FastH3DiT(self.cfg, build_blocks=False)
-        shell = self.dit_c.load([n for n in self.dit_c.weight_map if not _BLOCK.match(n)], nocache=True)
+        comp = comp or self.dit_c
+        shell = comp.load([n for n in comp.weight_map if not _BLOCK.match(n)], nocache=True)
         W.load_into(dit, {k: (v.astype(mx.float32) if k.startswith(FLOAT32) else v) for k, v in shell.items()})
         mx.eval(dit.parameters())
         del shell
@@ -364,8 +374,8 @@ class FastH3Pipeline:
         return dit
 
     def load_shell(self):
-        return self.pool.get(self._shell_key(), lambda: self._load_dit(False), self.shell_bytes(),
-                             residency="streamed")
+        return self.pool.get(self._shell_key(), lambda: self._load_dit(False, self.stream_c),
+                             self.shell_bytes(self.stream_c), residency="streamed")
 
     def dit(self, rung: str):
         """(transformer, blocks runner or None, release())."""
@@ -374,9 +384,9 @@ class FastH3Pipeline:
             return self.pool.get(self._key(), lambda: self._load_dit(True), self.dit_c.total_bytes()), None, \
                 (lambda: None)
         shell_pooled = self.pool is not None and self._shell_key() in self.pool
-        window = r["window"]
+        window = (BF16_WINDOWS.get(rung) if self.stream_precision == "bf16" else None) or r["window"]
         if window:
-            dit = self.load_shell() if self.pool is not None else self._load_dit(False)
+            dit = self.load_shell() if self.pool is not None else self._load_dit(False, self.stream_c)
             stack = self._streamed_blocks(int(self.stream_window or window))
             return dit, stack, stack.close
         if shell_pooled:
@@ -392,7 +402,7 @@ class FastH3Pipeline:
         from mlx.utils import tree_flatten, tree_unflatten
         from shutter.core.stream import SlotStreamer, group_names_by_block
         from shutter.families.fasth3.model import Block
-        index = self.dit_c.tensor_index()
+        index = self.stream_c.tensor_index()
         groups, _ = group_names_by_block(index.names(), pattern=r"^(transformer_blocks)\.(\d+)\.")
         streamer = SlotStreamer(index, groups, window=window, readahead=max(1, window - 1), cyclic=True,
                                 nocache=True)
