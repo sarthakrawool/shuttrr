@@ -368,7 +368,13 @@ class McpServer:
             elif method == "tools/list":
                 result = {"tools": self.tools_list()}
             elif method == "tools/call":
-                result = self.call_tool(str(params.get("name")), params.get("arguments") or {})
+                args = params.get("arguments")
+                if args is None:
+                    args = {}
+                if not isinstance(args, dict):
+                    return {"jsonrpc": "2.0", "id": mid,
+                            "error": {"code": -32602, "message": "tools/call arguments must be a JSON object"}}
+                result = self.call_tool(str(params.get("name")), args)
             elif method in ("resources/list", "prompts/list"):
                 result = {method.split("/")[0]: []}
             else:
@@ -389,7 +395,9 @@ class McpServer:
             except ValueError:
                 reply: Any = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
             else:
-                if isinstance(msg, list):
+                if isinstance(msg, list) and not msg:
+                    reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "empty batch"}}
+                elif isinstance(msg, list):
                     reply = [r for r in (self.handle(m) for m in msg if isinstance(m, dict)) if r] or None
                 elif isinstance(msg, dict):
                     reply = self.handle(msg)

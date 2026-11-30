@@ -157,3 +157,19 @@ def test_stdio_subprocess_when_engine_is_down():
     assert out[1]["result"]["tools"]
     assert out[2]["result"]["isError"] and "not running" in out[2]["result"]["content"][0]["text"]
     assert out[3]["error"]["code"] == -32700
+
+
+def test_tools_call_arguments_must_be_an_object(mcp):
+    r = mcp.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "shuttrr_status", "arguments": "not-an-object"}})
+    assert r["error"]["code"] == -32602
+    # missing arguments still means {}
+    r = mcp.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "get_settings"}})
+    assert r["result"]["isError"] is False
+
+
+def test_empty_batch_is_an_invalid_request(mcp):
+    out = io.StringIO()
+    mcp.serve(io.StringIO("[]\n"), out)
+    reply = json.loads(out.getvalue())
+    assert reply["error"]["code"] == -32600 and reply["id"] is None
