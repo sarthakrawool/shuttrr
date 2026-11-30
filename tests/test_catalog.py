@@ -491,8 +491,9 @@ def test_variants_pick_by_mac_size():
         assert sum(x["variant_pick"] for x in r.values()) == 1
         assert r[want]["variant_reason"].startswith(f"Best for your {gb} GB Mac")
         assert all(x["group"] == "fasth3" for x in r.values())
-    r = rows_for(16)                      # nothing fits: the smallest is still marked, with the reason it does not fit
-    assert r["fasth3-8step-4bit"]["variant_pick"]
+    r = rows_for(16)                      # nothing fits: no badge, each package says why
+    assert not any(x["variant_pick"] for x in r.values())
+    assert "24 GB" in r["fasth3-8step-4bit"]["variant_reason"]
     assert "48 GB" in r["fasth3-8step-bf16"]["variant_reason"]
 
 
