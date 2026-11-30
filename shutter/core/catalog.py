@@ -269,6 +269,9 @@ def state_path(cfg: Config, model_id: str) -> Path:
 
 
 def total_memory() -> int:
+    t = os.environ.get("SHUTTER_TEST_TOTAL_GB")      # testing: how the catalog looks on a Mac with this much memory
+    if t:
+        return int(float(t) * GB)
     try:
         from shutter.core.memory import default_probe
         return int(default_probe().sample().total)
