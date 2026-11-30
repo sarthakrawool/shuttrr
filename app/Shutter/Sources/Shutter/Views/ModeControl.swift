@@ -10,6 +10,7 @@ struct ModeControl: View {
     @State private var previewIndex: Int?
 
     private static let modes = [KitOption(value: "fast", label: "Fast"),
+                                KitOption(value: "adaptive", label: "Adaptive"),
                                 KitOption(value: "low_memory", label: "Low memory")]
 
     var body: some View {
@@ -34,7 +35,8 @@ struct ModeControl: View {
                     slider(settings)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 } else if !compact {
-                    Text("Weights stay loaded for speed. Steps down by itself if a model would not fit.")
+                    Text(settings.mode == "adaptive" ? "Uses more memory while the Mac has it free and gives it back when other apps need it (FastH3; other models run as Fast)."
+                         : "Weights stay loaded for speed. Steps down by itself if a model would not fit.")
                         .font(Theme.Fonts.meta)
                         .foregroundStyle(Theme.Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)

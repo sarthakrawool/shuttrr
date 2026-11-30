@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -52,6 +53,9 @@ RUNGS: dict[str, dict[str, Any]] = {
     "staged": {"window": 0, "keep_dit": False},
     "stream_wide": {"window": 8, "keep_dit": False},
     "stream_tight": {"window": 2, "keep_dit": False},
+    # streams the bf16 stack like stream_tight and keeps as many blocks pinned as the Mac can spare, changing it
+    # between blocks (shutter.core.adaptive); same bytes and ops as stream_tight: the same clip
+    "adaptive": {"window": 2, "keep_dit": False, "adaptive": True},
 }
 #: blocks held while streaming the bf16 stack (1.37 GB each): window 8 pushed swap beside Inkling (22 GB) on 64 GB
 BF16_WINDOWS = {"stream_wide": 4, "stream_tight": 2}
@@ -87,7 +91,7 @@ class Settings:
     crop: Optional[tuple[int, int]] = None
     loras: list = field(default_factory=list)            # [(path, strength)]
     dense: bool = False
-    vsa_impl: str = "simd"
+    vsa_impl: str = "flash"
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -310,13 +314,48 @@ class FastH3Pipeline:
         # the 8-bit one (no unpacking) and the released precision; the 8-bit stack is for fully loaded runs
         bf = self.dir / "transformer-bf16"
         self.stream_c = W.Component(bf) if (bf / "model.safetensors.index.json").exists() else self.dit_c
-        self.stream_precision = "bf16" if self.stream_c is not self.dit_c else "8-bit"
+        self.stream_precision = "bf16" if self.stream_c is not self.dit_c else self._stack_precision(self.dir / "transformer")
+        q4 = self.dir / "transformer-q4"
+        self.has_q4 = (q4 / "model.safetensors.index.json").exists()
+        self.has_w8 = (self.dir / "transformer-w8" / "model.safetensors.index.json").exists()
         self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()))
         self.contract = json.loads((self.dir / "fastvideo_inference.json").read_text())
         self.n_blocks = len({int(m.group(1)) for n in self.dit_c.weight_map for m in [_BLOCK.match(n)] if m})
         self.stream_stats: dict[str, Any] = {}
         self.stream_window: Optional[int] = None
         self.timings: dict[str, float] = {}
+        self.adaptive_config = None           # shutter.core.adaptive.AdaptiveConfig (adapter sets it)
+        self.adaptive_log: Optional[str] = None
+        self.adaptive_fixed: Optional[int] = None   # pin exactly this many blocks (knee measurements)
+        self.adaptive_protected = None        # callable -> bool: a protected service (oMLX, Inkling) runs
+        self.adaptive_pending = 0             # denoise working memory not yet allocated when the stack starts
+        self.adaptive_summary: dict[str, Any] = {}
+        self.adaptive_grant = None            # Switchboard grant (resize(gb) -> gb) or None
+        self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
+        self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
+        self.adaptive_base = 0                # bytes the request needs without pins (grant = base + pins)
+
+    @staticmethod
+    def _stack_precision(folder: Path) -> str:
+        """"bf16" / "8-bit" / "4-bit" from a stack's index metadata (a published package keeps one stack as
+        transformer/: the 4-bit or the released bf16 one)."""
+        try:
+            meta = json.loads((folder / "model.safetensors.index.json").read_text()).get("metadata") or {}
+        except (OSError, ValueError):
+            return "8-bit"
+        bits = (meta.get("quantization") or {}).get("bits")
+        return "bf16" if not bits else f"{int(bits)}-bit" if str(bits).isdigit() else "8-bit"
+
+    def use_stream_precision(self, which: str) -> None:
+        """Streaming reads "bf16" (released stack), "8-bit" (transformer/) or "4-bit" (transformer-q4/, low memory)."""
+        if which == "w8a8" and self.has_w8:
+            self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-w8"), "w8a8"
+        elif which == "4-bit" and self.has_q4:
+            self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-q4"), "4-bit"
+        elif which == "8-bit":
+            self.stream_c, self.stream_precision = self.dit_c, "8-bit"
+        elif which == "bf16" and (self.dir / "transformer-bf16" / "model.safetensors.index.json").exists():
+            self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-bf16"), "bf16"
 
     # ---- sizes
     def shell_bytes(self, comp=None) -> int:
@@ -384,6 +423,10 @@ class FastH3Pipeline:
             return self.pool.get(self._key(), lambda: self._load_dit(True), self.dit_c.total_bytes()), None, \
                 (lambda: None)
         shell_pooled = self.pool is not None and self._shell_key() in self.pool
+        if r.get("adaptive"):
+            dit = self.load_shell() if self.pool is not None else self._load_dit(False, self.stream_c)
+            stack = self._adaptive_blocks()
+            return dit, stack, stack.close
         window = (BF16_WINDOWS.get(rung) if self.stream_precision == "bf16" else None) or r["window"]
         if window:
             dit = self.load_shell() if self.pool is not None else self._load_dit(False, self.stream_c)
@@ -401,7 +444,7 @@ class FastH3Pipeline:
         import mlx.nn as nn
         from mlx.utils import tree_flatten, tree_unflatten
         from shutter.core.stream import SlotStreamer, group_names_by_block
-        from shutter.families.fasth3.model import Block
+        from shutter.families.fasth3.model import Block, use_w8
         index = self.stream_c.tensor_index()
         groups, _ = group_names_by_block(index.names(), pattern=r"^(transformer_blocks)\.(\d+)\.")
         streamer = SlotStreamer(index, groups, window=window, readahead=max(1, window - 1), cyclic=True,
@@ -416,6 +459,7 @@ class FastH3Pipeline:
             if sh is None:
                 sh = Block(pipe.cfg)
                 nn.quantize(sh, class_predicate=lambda path, m: W.stored_quant(local, path, m))
+                use_w8(sh, local)
                 holder["shell"] = sh
                 if pipe.lora_hook is not None:
                     pipe.lora_hook(sh, None)
@@ -446,6 +490,80 @@ class FastH3Pipeline:
 
         return Blocks()
 
+    def _adaptive_blocks(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten, tree_unflatten
+        from shutter.core import adaptive as A
+        from shutter.core.stream import group_names_by_block
+        from shutter.families.fasth3.model import Block, use_w8
+        index = self.stream_c.tensor_index()
+        groups, _ = group_names_by_block(index.names(), pattern=r"^(transformer_blocks)\.(\d+)\.")
+        index.set_nocache(True)
+        unit = max(index.nbytes(g) for g in groups)
+        probe = A.default_fast_probe()
+        cfg = self.adaptive_config or A.AdaptiveConfig()
+        if not cfg.wired_limit_bytes:
+            cfg.wired_limit_bytes = A.wired_limit_bytes(probe if isinstance(probe, A.FastMacProbe) else None)
+        ctl = A.AdaptiveController(unit, unit, len(groups), config=cfg, probe=probe,
+                                   pending_bytes=self.adaptive_pending, protected=self.adaptive_protected,
+                                   log_path=self.adaptive_log, grant=self.adaptive_grant, base_bytes=self.adaptive_base)
+        empty = mx.zeros((0,), dtype=mx.float32)
+        pipe = self
+        holder: dict[str, Any] = {}
+        ctx: dict[str, Any] = {}
+
+        def shell_for(local):
+            sh = holder.get("shell")
+            if sh is None:
+                sh = Block(pipe.cfg)
+                nn.quantize(sh, class_predicate=lambda path, m: W.stored_quant(local, path, m))
+                use_w8(sh, local)
+                holder["shell"] = sh
+                if pipe.lora_hook is not None:
+                    pipe.lora_hook(sh, None)
+            return sh
+
+        def run_block(i, tensors, x):
+            local = {_BLOCK.sub("", n, count=1): a for n, a in tensors.items()}
+            sh = shell_for(local)
+            if pipe.lora_hook is not None:
+                local = pipe.lora_hook(sh, i, local)
+            sh.update(tree_unflatten(list(local.items())), strict=False)
+            x = sh(x, ctx["temb"], ctx["segs"], ctx["rope"], ctx["route"])
+            mx.eval(x)
+            sh.update(tree_unflatten([(k, empty) for k, _ in tree_flatten(sh.parameters())
+                                      if not (".lora_" in k or k.endswith((".A", ".B")))]), strict=False)
+            return x
+
+        stack = A.AdaptiveStack(index, groups, run_block, ctl, check=self.check, fixed_units=self.adaptive_fixed)
+
+        class Blocks:
+            controller = ctl
+
+            def __call__(self, x, temb, segs, rope, route):
+                ctx.update(temb=temb, segs=segs, rope=rope, route=route)
+                return stack(x)
+
+            def room(self) -> int:
+                return ctl.room()
+
+            @property
+            def pinned(self) -> int:
+                return len(stack.pins)
+
+            def close(self):
+                if stack.closed:
+                    return
+                info = stack.close()
+                pipe.stream_stats = info.pop("stream", {})
+                pipe.adaptive_summary = info
+                ctx.clear()
+                holder.clear()
+                index.close()
+
+        return Blocks()
+
     lora_hook = None          # set by the adapter: (shell, block index, local tensors) -> local tensors
 
     # ---- the request
@@ -471,9 +589,7 @@ class FastH3Pipeline:
         if kimgs and not (self.dir / "vision").is_dir():
             raise RuntimeError("this FastH3 build has no vision/ folder: a first or last frame needs the picture "
                                "reader of the MiniMax-H3-Image build")
-        text_side = _TextSide(self.dir, self.check, self.report)
-        text, truncated, tags = text_side.encode(s.prompt, kimgs or None)
-        del text_side
+        text, truncated, tags = self._encode_cached(s.prompt, kimgs)
         if truncated:
             s.notes.append("the prompt was longer than 1024 tokens: the end was cut off")
         condition = None
@@ -545,6 +661,8 @@ class FastH3Pipeline:
                 audio = aus.step(k, a_out, audio)
                 mx.eval(video, audio)
                 step_s.append(time.time() - ts)
+                if hasattr(blocks, "controller"):
+                    self.timings.setdefault("step_pinned", []).append(blocks.pinned)
                 self.report(0.08 + 0.8 * (k + 1) / steps, f"step {k + 1} of {steps}")
         finally:
             release()
@@ -561,8 +679,20 @@ class FastH3Pipeline:
         x2 = self.x2_path() if s.x2 else None
         if s.x2 and x2 is None:
             raise RuntimeError("this FastH3 build has no 2x decoder (x2/ folder)")
-        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=4)
+        batch = self.decode_batch
+        if not batch:   # by Mac size, not live memory, so a Mac always gives the same frames: batch 1 saves 1.1 GB
+            try:        # (native) / 4.7 GB (x2) at 864x480x124 and differs from batch 4 by at most 1/255
+                import os as _os
+                ram = _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")
+            except (ValueError, OSError, AttributeError):
+                ram = 0
+            batch = 1 if 0 < ram < 40 * GB else 4
+        self.timings["decode_batch"] = batch
+        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=int(batch))
         lat = PK.unpatchify(video[held:], lf, lh, lw, self.cfg.in_channels, self.cfg.patch_size)
+        if self.save_latents:
+            mx.eval(lat, audio)
+            np.savez(self.save_latents, video=np.array(lat.astype(mx.float32)), audio=np.array(audio.astype(mx.float32)))
         self.check()
         frames = dec.frames(lat)
         del dec
@@ -598,6 +728,45 @@ class FastH3Pipeline:
                 "width": int(frames.shape[2]), "height": int(frames.shape[1]), "rows": int(packed.rows),
                 "forwards": steps, "sparsity": sparse, "seconds_total": round(time.time() - t0, 1),
                 **self.timings}
+
+    text_cache_dir: Optional[Path] = None      # set to cache prompt encodings (adapter: <home>/cache/fasth3-text)
+
+    def _encode_cached(self, prompt: str, kimgs: list):
+        """The prompt encoder's output, from the cache when the same prompt (and keyframes) was read before: the
+        32B encoder takes ~3-10 s and ~0.4 GB per read and gives the same states every time."""
+        import hashlib
+        import mlx.core as mx
+        key = None
+        if self.text_cache_dir is not None:
+            h = hashlib.sha256(prompt.encode())
+            h.update(str(self.dir.resolve()).encode())
+            for im in kimgs:
+                h.update(np.ascontiguousarray(np.asarray(im)).tobytes())
+            key = Path(self.text_cache_dir) / f"{h.hexdigest()[:32]}.npz"
+            if key.exists():
+                try:
+                    z = np.load(key)
+                    states = mx.array(z["states"]).astype(getattr(mx, str(z["dtype"])))
+                    self.timings["text_cache"] = "hit"
+                    return states, bool(z["truncated"]), [int(t) for t in z["tags"]]
+                except Exception:
+                    pass
+        text_side = _TextSide(self.dir, self.check, self.report)
+        text, truncated, tags = text_side.encode(prompt, kimgs or None)
+        del text_side
+        if key is not None:
+            try:
+                key.parent.mkdir(parents=True, exist_ok=True)
+                tmp = key.with_suffix(".tmp.npz")
+                mx.eval(text)
+                np.savez(tmp, states=np.array(text.astype(mx.float32)), dtype=str(text.dtype).split(".")[-1],
+                         truncated=truncated,
+                         tags=np.asarray(tags if tags is not None else [], dtype=np.int32))
+                os.replace(tmp, key)
+                self.timings["text_cache"] = "miss"
+            except Exception:
+                pass
+        return text, truncated, tags
 
     def _unclipped(self, avae, latents):
         """The audio decoder's waveform without its hard clip at +-1, scaled down whole when it overshoots

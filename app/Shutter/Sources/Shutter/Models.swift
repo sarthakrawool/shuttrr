@@ -657,8 +657,15 @@ struct CatalogModel: Decodable, Identifiable, Hashable, Sendable {
     /// A complete copy already on this Mac (not registered yet, or kept by another Shuttrr home): the button says
     /// "Use Files on This Mac" and nothing is downloaded.
     var onDisk: CatalogOnDisk?
+    /// Packages of one model share a group (FastH3: 4-bit and bf16); the Download sheet shows one card per group.
+    var group: String = ""
+    var variantLabel: String = ""
+    /// The package recommended for this Mac (preselected), and a one-line why for every package.
+    var variantPick: Bool = false
+    var variantReason: String = ""
 
     enum CodingKeys: String, CodingKey {
+        case group, variantLabel = "variant_label", variantPick = "variant_pick", variantReason = "variant_reason"
         case id, name, summary, kind, installed, dir, notes, download, fit, disk, recommended, sample, makes, memory
         case licence, licenceAccepted = "licence_accepted", available, beta, update
         case onDisk = "on_disk"
@@ -696,7 +703,13 @@ struct CatalogModel: Decodable, Identifiable, Hashable, Sendable {
         beta = c.value(.beta, false)
         update = c.optional(.update)
         onDisk = c.optional(.onDisk)
+        group = c.value(.group, "")
+        variantLabel = c.value(.variantLabel, "")
+        variantPick = c.value(.variantPick, false)
+        variantReason = c.value(.variantReason, "")
     }
+
+    var groupKey: String { group.isEmpty ? id : group }
 
     var isDownloading: Bool { download?.isRunning ?? false }
     var needsLicence: Bool { licence != nil && !licenceAccepted }
@@ -1167,10 +1180,13 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     var vae: VAEOptions?
     /// Only in the answer to PUT /v1/models/<id>/vae: a download of the chosen decoder was started.
     var downloadStarted: Bool = false
+    /// The memory mode the model recommends ("adaptive" for FastH3); "" = none, the engine setting applies.
+    var recommendedMode: String = ""
 
     enum CodingKeys: String, CodingKey {
         case model, kind, styles, lora, references, editable, textureFix = "texture_fix", textureFixDefault = "texture_fix_default", defaults, macDefaults = "mac_defaults", userDefaults = "user_defaults"
         case sizes, limits, estimate, vae, downloadStarted = "download_started"
+        case recommendedMode = "recommended_mode"
     }
 
     var isImage: Bool { kind == "image" }
@@ -1193,6 +1209,7 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         estimate = c.optional(.estimate)
         vae = c.optional(.vae)
         downloadStarted = c.value(.downloadStarted, false)
+        recommendedMode = c.value(.recommendedMode, "")
     }
 }
 
@@ -1373,6 +1390,7 @@ struct EngineSettings: Decodable, Equatable, Sendable {
     /// The rung a mode runs at before fitting: Fast plans the first rung.
     func rungID(mode: String, efficiency: Double) -> String {
         guard !ladder.isEmpty else { return rung }
+        if mode == "adaptive" { return "adaptive" }
         return mode == "low_memory" ? ladder[index(for: efficiency)].id : ladder[0].id
     }
 

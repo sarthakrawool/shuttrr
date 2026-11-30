@@ -32,11 +32,30 @@ struct SectionedModelList: View {
     let models: [CatalogModel]
     /// Testing: SHUTTER_SHOW_NOFIT=1 opens the Doesn't fit section, for screenshots.
     @State private var showNoFit = ProcessInfo.processInfo.environment["SHUTTER_SHOW_NOFIT"] != nil
+    /// The package chosen per group (default: the one recommended for this Mac).
+    @State private var chosen: [String: String] = [:]
+
+    /// Packages of one model, in catalog order.
+    private func members(_ key: String) -> [CatalogModel] { models.filter { $0.groupKey == key } }
+
+    /// One row per group: the chosen package (or the installed one, or the recommended one).
+    private var cards: [CatalogModel] {
+        var seen = Set<String>()
+        var out: [CatalogModel] = []
+        for m in models where !seen.contains(m.groupKey) {
+            seen.insert(m.groupKey)
+            let all = members(m.groupKey)
+            let pick = all.first { $0.id == chosen[m.groupKey] } ?? all.first { $0.installed }
+                ?? all.first { $0.variantPick } ?? m
+            out.append(pick)
+        }
+        return out
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s5) {
             ForEach(FitSection.allCases) { section in
-                let rows = models.filter { FitSection.of($0) == section }
+                let rows = cards.filter { FitSection.of($0) == section }
                 if !rows.isEmpty {
                     VStack(alignment: .leading, spacing: Theme.Space.s2) {
                         if section == .noFit {
@@ -60,12 +79,77 @@ struct SectionedModelList: View {
                                 .foregroundStyle(section == .recommended ? Theme.Palette.ink : Theme.Palette.ink2)
                         }
                         if section != .noFit || showNoFit {
-                            ForEach(rows) { ModelDownloadRow(model: $0) }
+                            ForEach(rows) { m in
+                                let all = members(m.groupKey)
+                                VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                                    ModelDownloadRow(model: m)
+                                    if all.count > 1 {
+                                        VariantPicker(variants: all, selected: m.id) { chosen[m.groupKey] = $0 }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// The packages of one model (e.g. 4-bit and bf16): every one selectable, the one for this Mac badged and
+/// preselected, each with its size and a one-line why.
+struct VariantPicker: View {
+    let variants: [CatalogModel]
+    let selected: String
+    let choose: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(variants) { v in
+                Button { withAnimation(Motion.smooth) { choose(v.id) } } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) {
+                        Image(systemName: v.id == selected ? "largecircle.fill.circle" : "circle")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(v.id == selected ? Theme.Palette.ink : Theme.Palette.muted)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: Theme.Space.s2) {
+                                Text(v.variantLabel.isEmpty ? v.name : v.variantLabel)
+                                    .font(v.id == selected ? Theme.Fonts.rowMedium : Theme.Fonts.row)
+                                    .foregroundStyle(Theme.Palette.ink)
+                                Text(Fmt.gb(v.sizeBytes))
+                                    .font(Theme.Fonts.mono)
+                                    .foregroundStyle(Theme.Palette.muted)
+                                if v.variantPick {
+                                    Text("Recommended for this Mac")
+                                        .font(Theme.Fonts.metaSemibold)
+                                        .foregroundStyle(Theme.Palette.good)
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background(Capsule().fill(Theme.Palette.good.opacity(0.12)))
+                                }
+                                if v.installed {
+                                    Text("Installed").font(Theme.Fonts.meta).foregroundStyle(Theme.Palette.ink2)
+                                }
+                            }
+                            if !v.variantReason.isEmpty {
+                                Text(v.variantReason)
+                                    .font(Theme.Fonts.meta)
+                                    .foregroundStyle(Theme.Palette.ink2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, Theme.Space.s3)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                        .fill(v.id == selected ? Theme.Palette.white.opacity(0.9) : Color.clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(v.id == selected ? .isSelected : [])
+            }
+        }
+        .padding(.leading, Theme.Space.s4)
     }
 }
 

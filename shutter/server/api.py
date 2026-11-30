@@ -306,7 +306,7 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
             return _err(400, 'body must be a JSON object: {"mode"?, "efficiency"?}')
         mode, eff = data.get("mode"), data.get("efficiency")
         if mode is not None and not isinstance(mode, str):
-            return _err(400, "mode must be one of: fast, low_memory")
+            return _err(400, "mode must be one of: fast, adaptive, low_memory")
         if eff is not None and (isinstance(eff, bool) or not isinstance(eff, (int, float))):
             return _err(400, "efficiency must be a number from 0 to 1")
         try:

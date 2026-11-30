@@ -60,6 +60,8 @@ class Config:
 
 
 def compute_dtype(layer) -> mx.Dtype:
+    if hasattr(layer, "w8scale"):                  # W8A8 layer: takes bf16, quantizes rows itself
+        return mx.bfloat16
     scales = getattr(layer, "scales", None)
     if scales is not None:
         return scales.dtype
@@ -67,6 +69,31 @@ def compute_dtype(layer) -> mx.Dtype:
     if base is not None and not hasattr(layer, "weight"):
         return compute_dtype(base)
     return layer.weight.dtype
+
+
+class W8Linear(nn.Module):
+    """int8 weight (per output channel scale `w8scale`) x int8 rows on the tensor units (w8a8.linear)."""
+
+    def __init__(self, i: int, o: int):
+        super().__init__()
+        self.weight = mx.zeros((o, i), dtype=mx.int8)
+        self.w8scale = mx.zeros((o,), dtype=mx.float32)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        from shutter.families.fasth3 import w8a8
+        return w8a8.linear(x, self.weight, self.w8scale)
+
+
+def use_w8(module: nn.Module, tensors: dict) -> None:
+    """Swap every nn.Linear whose `<path>.w8scale` is in `tensors` for a W8Linear of the same shape."""
+    from mlx.utils import tree_unflatten
+    swaps = []
+    for name, m in module.named_modules():
+        if type(m) is nn.Linear and f"{name}.w8scale" in tensors:
+            o, i = m.weight.shape
+            swaps.append((name, W8Linear(i, o)))
+    if swaps:
+        module.update_modules(tree_unflatten(swaps))
 
 
 def lin(layer, x: mx.array) -> mx.array:
@@ -327,6 +354,26 @@ class FastH3DiT(nn.Module):
         return lin(self.proj_out, h[packed.video_rows]), lin(self.audio_proj_out, h[packed.audio_rows])
 
 
+_VSA_BEST: dict = {}
+
+
+def _best_vsa_impl() -> str:
+    """Routed-attention kernel for this GPU (measured per block at 864x480x124): base M5 (10 GPU cores) ours 0.67 s vs
+    TensorFold's 1.25 s; M5 Max (40 cores) TensorFold's 0.14 s vs ours 0.22 s. Env SHUTTER_VSA_IMPL overrides."""
+    if "v" not in _VSA_BEST:
+        import os
+        v = os.environ.get("SHUTTER_VSA_IMPL", "")
+        if not v:
+            try:
+                from shutter.core.chip import chip_info
+                c = chip_info()
+                v = "tf" if (c.get("gpu_cores") or 0) >= 24 or c.get("tier") in ("max", "ultra") else "flash"
+            except Exception:
+                v = "flash"
+        _VSA_BEST["v"] = v
+    return _VSA_BEST["v"]
+
+
 class Router:
     """FastVideo's routed attention, wired for one layout. `prepare(...)` builds the tile geometry once per request;
     calling the router with (attention, x, q, k, v) returns the mixed rows (1, rows, inner)."""
@@ -353,6 +400,21 @@ class Router:
             return attn.dense(q, k, v)
         heads, dim = attn.heads, attn.head_dim
         compress = lin(attn.to_gate_compress, x[0]).astype(x.dtype).reshape(rows, heads, dim)
+        impl = self.impl
+        if impl in ("flash", "auto"):
+            impl = _best_vsa_impl()
+        if impl == "tf" and dim == 128 and self.tile == 64:
+            from shutter.families.fasth3.vsa_fast import h3_vsa_attention_tf
+            return h3_vsa_attention_tf(q, k, v, compress, g, sparsity=self.sparsity)
+        if impl in ("flash", "auto") and dim == 128 and self.tile == 64:
+            from shutter.families.fasth3.vsa_fast import h3_vsa_attention_hmajor
+            return h3_vsa_attention_hmajor(q, k, v, compress, g, sparsity=self.sparsity)
+        if self.impl in ("flash_rowmajor", "nax", "classic") and dim == 128 and self.tile == 64:
+            from shutter.families.fasth3.vsa_fast import h3_vsa_attention_flash
+            out = h3_vsa_attention_flash(q[0].transpose(1, 0, 2), k[0].transpose(1, 0, 2), v[0].transpose(1, 0, 2), g,
+                                         sparsity=self.sparsity, gate_compress=compress,
+                                         impl="auto" if self.impl == "flash_rowmajor" else self.impl)
+            return out.reshape(1, rows, heads * dim)
         out = vsa.h3_vsa_attention(q[0].transpose(1, 0, 2), k[0].transpose(1, 0, 2), v[0].transpose(1, 0, 2), g,
                                    sparsity=self.sparsity, exempt=True, gate_compress=compress, impl=self.impl)
         return out.reshape(1, rows, heads * dim)

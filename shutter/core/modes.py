@@ -34,7 +34,13 @@ __all__ = ["LADDER", "RUNG_IDS", "MODES", "ModeChoice", "rung_for", "rung", "res
            "ladder_with_measurements", "measured_path", "load_measured", "save_measured",
            "record_measurement", "measured_for", "size_key"]
 
-MODES = ("fast", "low_memory")
+MODES = ("fast", "adaptive", "low_memory")
+
+#: not on the ladder: a step that changes while the request runs (shutter.core.adaptive). Adapters without it run
+#: an "adaptive" request as Fast.
+ADAPTIVE = {"id": "adaptive", "label": "Adaptive",
+            "detail": "Uses more memory when the Mac has it free and gives it back when other apps need it, as it goes.",
+            "identical": True}
 
 LADDER: list[dict[str, Any]] = [
     {"at": 0.00, "id": "resident", "label": "Full speed",
@@ -54,6 +60,8 @@ _BY_ID = {r["id"]: r for r in LADDER}
 
 def rung(rung_id: str) -> dict[str, Any]:
     """The ladder entry for an id (a copy). Raises ValueError for an unknown id."""
+    if rung_id == "adaptive":
+        return dict(ADAPTIVE)
     if rung_id not in _BY_ID:
         raise ValueError(f"unknown rung {rung_id!r} (known: {', '.join(RUNG_IDS)})")
     return dict(_BY_ID[rung_id])
@@ -106,8 +114,10 @@ def resolve_mode(params: Optional[Mapping[str, Any]], defaults: Optional[Mapping
     mode = str(mode).strip().lower().replace("-", "_")
     if mode in ("low", "lowmem", "low_mem", "memory"):
         mode = "low_memory"
+    if mode in ("auto", "adapt"):
+        mode = "adaptive"
     if mode not in MODES:
-        raise ValueError(f"mode must be 'fast' or 'low_memory', got {mode!r}")
+        raise ValueError(f"mode must be 'fast', 'adaptive' or 'low_memory', got {mode!r}")
     eff_raw = p.get("efficiency", d.get("efficiency", d.get("default_efficiency", 0.0 if mode == "fast" else 0.5)))
     eff = _clamp01(0.0 if eff_raw is None else eff_raw)
     if p.get("rung"):
@@ -116,6 +126,8 @@ def resolve_mode(params: Optional[Mapping[str, Any]], defaults: Optional[Mapping
         return ModeChoice(mode=mode, efficiency=eff, rung=rid, explicit_rung=True, step_down=False)
     if mode == "fast":
         return ModeChoice(mode="fast", efficiency=eff, rung="resident")
+    if mode == "adaptive":                 # adapters that support it switch to their adaptive step
+        return ModeChoice(mode="adaptive", efficiency=eff, rung="resident")
     return ModeChoice(mode="low_memory", efficiency=eff, rung=rung_for(eff)["id"])
 
 

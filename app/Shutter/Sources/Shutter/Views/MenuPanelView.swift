@@ -377,7 +377,7 @@ private struct GlassMode: View {
     @State private var dragValue: Double?
     @Namespace private var thumb
 
-    private static let modes = ["fast", "low_memory"]
+    private static let modes = ["fast", "adaptive", "low_memory"]
 
     var body: some View {
         if let settings = store.settings {
@@ -389,7 +389,7 @@ private struct GlassMode: View {
                         Button {
                             withAnimation(Motion.snappy) { store.setMode(mode) }
                         } label: {
-                            Text(mode == "fast" ? "Fast" : "Low memory")
+                            Text(mode == "fast" ? "Fast" : mode == "adaptive" ? "Adaptive" : "Low memory")
                                 .font(on ? Glass.rowMedium : Glass.row)
                                 .lineLimit(1)
                                 .fixedSize()
@@ -416,7 +416,8 @@ private struct GlassMode: View {
                 if settings.isLowMemory {
                     slider(settings).sectionTransition()
                 } else {
-                    Text("Weights stay loaded for speed. Steps down by itself if a model would not fit.")
+                    Text(settings.mode == "adaptive" ? "Uses more memory while the Mac has it free and gives it back when other apps need it (FastH3; other models run as Fast)."
+                         : "Weights stay loaded for speed. Steps down by itself if a model would not fit.")
                         .font(Glass.meta)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

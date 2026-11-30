@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
+from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -581,6 +581,66 @@ CATALOG["minimax-h3-image-8bit"] = {
     "sample": {"prompt": "A friendly cartoon robot holding a big white sign that reads HELLO, clean 3D animation "
                          "style, soft studio lighting", "width": 512, "height": 640, "seed": 42},
 }
+# FastH3 8-Step V2 (shutter/adapters/fasth3.py): FastVideo's 8-step student of MiniMax H3, text / first frame to video
+# with sound. Two packages of the same model (one card in Download a Model, the right one preselected for this Mac):
+# 4-bit (attention + FFN 4-bit; recommended under 64 GB) and the released bf16 (streamed from the SSD; 64 GB and up).
+# Both are planned Shuttrr repos (the upload needs the user's yes): until then they 404. FASTH3_PUBLISHED is the one
+# switch: False = listed as "Coming soon" (not downloadable, the Hub is not even asked); True = downloadable once the
+# Hub shows every pinned file (check_remote). 8-bit / fully resident stays out until the full-memory test passes.
+FASTH3_PUBLISHED = False
+FASTH3_LICENCE = {
+    "name": "MiniMax H3 Community License Agreement",
+    "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+    "points": [
+        "Not licensed for use in the European Union, the United Kingdom, South Korea or the United States of "
+        "America. Do not download it there.",
+        "Commercial products that use it must show \"MiniMax H3\"; above USD 20 million yearly revenue MiniMax needs "
+        "to authorise it in writing.",
+        "Do not use the clips it makes to train or improve other AI models.",
+        "FastH3 is FastVideo's distilled derivative of MiniMax H3; this build is a modified MiniMax H3 Work by Shuttrr "
+        "(see NOTICE). Not endorsed by MiniMax or FastVideo.",
+        "MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights "
+        "Reserved.",
+    ],
+}
+_FASTH3_STUDIO = {"date": "2026-11-30", "mac": "Mac Studio M5 Max (Mac17,14)", "memory_gb": 64, "mlx": "0.32",
+                  "chip": "Apple M5 Max", "frames": 124, "steps": 8, "identical": True}
+_FASTH3_COMMON = {
+    "kind": "video", "adapter": "fasth3", "family": "fasth3", "variant": "fasth3-8-step-v2", "group": "fasth3",
+    "beta": True, "check_remote": True, "coming_soon": not FASTH3_PUBLISHED, "licence": FASTH3_LICENCE,
+    "needs": ["mlx>=0.31", "tokenizers>=0.20", "huggingface_hub>=0.34"],
+    "check_files": ["fasth3.json", "transformer/model.safetensors.index.json", "text_encoder", "video_vae",
+                    "audio_vae", "tokenizer"],
+    "default_request": (352, 640, 124),
+    "summary": "Video with sound from a text prompt or a first frame, in 8 steps: 1280x704 clips (640x352 drawn 2x "
+               "by its detail decoder). Licensed by MiniMax, not for use in the EU, the UK, South Korea or the USA.",
+}
+CATALOG["fasth3-8step-4bit"] = {
+    **_FASTH3_COMMON, "name": "FastH3 (MiniMax H3) (Beta)", "variant_label": "4-bit, low memory",
+    "repo": "SarthakRawool/FastH3-8-Step-V2-MLX-4bit-LowMem", "folder": "FastH3-8-Step-V2-MLX-4bit-LowMem",
+    "revision": FASTH3_Q4["revision"], "files": FASTH3_Q4["files"],
+    "size_gb": round(sum(f["size"] for f in FASTH3_Q4["files"]) / GB, 1), "min_memory_gb": 24, "min_total_gb": 24,
+    # the variant for Macs under 64 GB (and the fallback anywhere the bf16 one does not fit comfortably)
+    "recommend": {"max_ram_gb": 64},
+    # the default request's peak is the 2x decode (16.1 GB measured with the bf16 package at batch 4; the 4-bit
+    # transformer needs less while generating, 6.2 GB at 864x480): to be re-measured with this package
+    "checked_on": [dict(_FASTH3_STUDIO, size="352x640", peaks_gb={"stream_tight": 16.1}, seconds={"stream_tight": 110},
+                        gen_peak_gb=6.0, note="decode-bound; 4-bit generation + x2 decode"),
+                   dict(_FASTH3_STUDIO, size="480x864", peaks_gb={"stream_tight": 13.6}, seconds={"stream_tight": 218},
+                        gen_peak_gb=6.2, note="4-bit stream_tight, 22.6 s/step")],
+}
+CATALOG["fasth3-8step-bf16"] = {
+    **_FASTH3_COMMON, "name": "FastH3 (MiniMax H3) (Beta)", "variant_label": "bf16, streamed (released precision)",
+    "repo": "SarthakRawool/FastH3-8-Step-V2-MLX-bf16-LowMem", "folder": "FastH3-8-Step-V2-MLX-bf16-LowMem",
+    "revision": FASTH3_BF16["revision"], "files": FASTH3_BF16["files"],
+    "size_gb": round(sum(f["size"] for f in FASTH3_BF16["files"]) / GB, 1), "min_memory_gb": 48, "min_total_gb": 48,
+    "recommend": {"min_ram_gb": 64},
+    "checked_on": [dict(_FASTH3_STUDIO, size="352x640", peaks_gb={"stream_wide": 16.1}, seconds={"stream_wide": 123},
+                        gen_peak_gb=9.3, note="bf16 stream_wide + x2 -> 1280x704, 11.7 s/step"),
+                   dict(_FASTH3_STUDIO, size="480x864", peaks_gb={"stream_wide": 13.6}, seconds={"stream_wide": 249},
+                        gen_peak_gb=11.4, note="bf16 streamed, TensorFold attention, 25.2 s/step")],
+}
+
 AUDIO_FRAMES_PER_S = 44100 / 2048
 
 # Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
@@ -655,6 +715,8 @@ def remote_ready(model_id: str, files_of: Optional[Callable[[str], list[dict[str
     For entries with `check_remote` (a build whose upload may still be running). Cached: a complete repo stays ready;
     an incomplete one is asked again after REMOTE_CHECK_S. Offline: the last answer (False when there is none)."""
     e = CATALOG[model_id]
+    if e.get("coming_soon"):
+        return False                     # listed, not downloadable: the repo is not published yet
     if not e.get("check_remote"):
         return True
     now = time.time() if now is None else now
@@ -691,6 +753,9 @@ def default_request_any(model_id: str, total_bytes: int) -> tuple[int, int, int]
         return h, w, 93
     if e["adapter"] == "kandinsky-vsr":
         return 1024, 1536, 121          # the output of a 512x768, 5 s clip at 2x
+    if e.get("default_request"):
+        h, w, f = e["default_request"]
+        return int(h), int(w), int(f)
     return default_request(model_id, total_bytes)
 
 
@@ -1388,7 +1453,9 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
             # "Use Files on This Mac" and nothing is downloaded
             "on_disk": None if local is None else {"dir": str(local), "elsewhere": local.parent != models_home(cfg)},
             "availability_note": "" if installed or local is not None or remote_ready(mid) else
-                                 "Coming soon: the model files are still uploading. Check back later.",
+                                 ("Coming soon: the model files are not published yet." if e.get("coming_soon") else
+                                  "Coming soon: the model files are still uploading. Check back later."),
+            "coming_soon": bool(e.get("coming_soon")) and not installed and local is None,
             "beta": bool(e.get("beta")),
             # installed, but files a newer Shuttrr needs are missing (e.g. H3-Image's picture reader): Download fetches
             # only those
@@ -1396,10 +1463,68 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
             # MiniMax-H3-Image's picture decoder: the choice in force and which choices are on disk
             "vae": vae_rows(folder if installed else None, e, spec.get("options")),
         })
+    resolve_variants(rows, total)
     # Recommended, then Fits but barely, then Doesn't fit (stable within each group)
     order = {"recommended": 0, "barely": 1, "unknown": 1, "no_fit": 2}
     rows.sort(key=lambda r: order.get(r["fit"]["level"], 1))
     return rows
+
+
+def _rule_matches(rule: dict[str, Any], total_bytes: int, chip: dict[str, Any]) -> bool:
+    """A variant's `recommend` rule for this Mac: min_ram_gb <= memory < max_ram_gb, chip tier in `chips`."""
+    gb = total_bytes / GB if total_bytes else 0
+    if rule.get("min_ram_gb") is not None and gb < float(rule["min_ram_gb"]):
+        return False
+    if rule.get("max_ram_gb") is not None and gb >= float(rule["max_ram_gb"]):
+        return False
+    if rule.get("chips") and (chip.get("tier") or "") not in rule["chips"]:
+        return False
+    return True
+
+
+def resolve_variants(rows: list[dict[str, Any]], total_bytes: int, chip: Optional[dict[str, Any]] = None) -> None:
+    """Models with several packages (catalog `group`) get one card in Download a Model: every variant is listed, the
+    one for this Mac is marked (`variant_pick`) and preselected, with a one-line why. Pick: the first variant whose
+    `recommend` rule matches this Mac and that fits (Recommended, else Fits but barely); else the smallest one that
+    fits; else the smallest. An installed variant does not change the pick (the card shows it as installed)."""
+    try:
+        chip = chip if chip is not None else chip_info()
+    except Exception:
+        chip = {}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        e = CATALOG.get(r["id"], {})
+        r["group"] = e.get("group") or r["id"]
+        r["variant_label"] = e.get("variant_label", "")
+        r["variant_pick"] = False
+        r["variant_reason"] = ""
+        groups.setdefault(r["group"], []).append(r)
+    rank = {"recommended": 0, "barely": 1, "unknown": 1, "no_fit": 2}
+    gb = round(total_bytes / GB) if total_bytes else 0
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        fits = [r for r in members if r["fit"]["level"] != "no_fit"]
+        ruled = [r for r in fits if _rule_matches(CATALOG[r["id"]].get("recommend") or {}, total_bytes, chip)]
+        pool = sorted(ruled or fits or members, key=lambda r: (rank.get(r["fit"]["level"], 1), r["size_bytes"]))
+        pick = pool[0]
+        pick["variant_pick"] = True
+        e = CATALOG[pick["id"]]
+        gen = next((c.get("gen_peak_gb") for c in e.get("checked_on") or [] if c.get("gen_peak_gb")), None)
+        mac = f"your {gb} GB Mac" if gb else "this Mac"
+        pick["variant_reason"] = (f"Best for {mac}: {pick['size_bytes'] / GB:.0f} GB download"
+                                  + (f", about {gen:.0f} GB while generating" if gen else "") + ".")
+        for r in members:
+            if r is pick:
+                continue
+            if r["fit"]["level"] == "no_fit":
+                r["variant_reason"] = r["fit"]["reason"]
+            else:
+                rule = CATALOG[r["id"]].get("recommend") or {}
+                if rule.get("min_ram_gb") and gb and gb < rule["min_ram_gb"]:
+                    r["variant_reason"] = f"Meant for Macs with {rule['min_ram_gb']:.0f} GB or more."
+                else:
+                    r["variant_reason"] = f"Also runs here: {r['size_bytes'] / GB:.0f} GB download."
 
 
 def _existing_parent(p: Path) -> Path:
