@@ -237,6 +237,64 @@ def _pread_into(fd: int, buf: memoryview, offset: int, what: str = "") -> None:
         done += n
 
 
+#: macOS IOV_MAX is 1024; stay well under it
+_MAX_IOV = 512
+#: one read call stays below 1 GiB (macOS caps a read at INT_MAX)
+_MAX_CALL = 1 << 30
+
+
+def _preadv_all(fd: int, views: List[memoryview], offset: int, what: str = "",
+                preadv: Optional[Callable] = None) -> int:
+    """Fill ``views`` in order from consecutive bytes of ``fd`` starting at ``offset``, with as few ``preadv`` calls
+    as possible (one, unless a call returns short). Returns the number of calls. Short reads resume inside the view
+    where the previous call stopped; EOF raises."""
+    preadv = preadv or os.preadv
+    total = sum(len(v) for v in views)
+    done, calls, vi, inner = 0, 0, 0, 0
+    while done < total:
+        # skip empty views / finished ones
+        while vi < len(views) and inner >= len(views[vi]):
+            vi, inner = vi + 1, 0
+        batch = [views[vi][inner:]] + list(views[vi + 1: vi + _MAX_IOV])
+        n = preadv(fd, batch, offset + done)
+        calls += 1
+        if n == 0:
+            raise EOFError(f"unexpected end of file reading {what!r} ({done}/{total} bytes)")
+        done += n
+        # advance (vi, inner) by n bytes
+        left = n
+        while left:
+            room = len(views[vi]) - inner
+            if left >= room:
+                left -= room
+                vi, inner = vi + 1, 0
+            else:
+                inner += left
+                left = 0
+    return calls
+
+
+def _plan_runs(entries: Sequence[Tuple[str, "TensorEntry", int]]) -> List[Tuple[str, int, List[Tuple[int, int]]]]:
+    """Group (name, entry, slab offset) items into runs that are back to back in the same file:
+    ``[(file, file offset, [(slab offset, nbytes), ...])]``. A run never exceeds ``_MAX_CALL`` bytes or
+    ``_MAX_IOV`` pieces, so each run is one ``preadv`` (barring short reads)."""
+    runs: List[Tuple[str, int, List[Tuple[int, int]]]] = []
+    end = None
+    size = 0
+    for _, e, off in entries:
+        if not e.nbytes:
+            continue
+        if (runs and runs[-1][0] == e.file and end == e.offset and len(runs[-1][2]) < _MAX_IOV
+                and size + e.nbytes <= _MAX_CALL):
+            runs[-1][2].append((off, e.nbytes))
+            size += e.nbytes
+        else:
+            runs.append((e.file, e.offset, [(off, e.nbytes)]))
+            size = e.nbytes
+        end = e.offset + e.nbytes
+    return runs
+
+
 def to_mlx_array(arr: np.ndarray, dtype: str):
     """numpy buffer -> mx.array with the safetensors dtype, without changing any bit.
 
@@ -571,22 +629,29 @@ class SlotStreamer(BlockStreamer):
     _ALIGN = 256
 
     def __init__(self, index: SafetensorsIndex, groups: Sequence[Sequence[str]], window: int = 2,
-                 readahead: int = 1, cyclic: bool = True, nocache: bool = False, **kw):
+                 readahead: int = 1, cyclic: bool = True, nocache: bool = False, coalesce: bool = True, **kw):
         import mlx.core as mx
 
         if kw.get("to_device") is False or kw.get("read_fn") is not None:
             raise ValueError("SlotStreamer always reads straight into MLX buffers")
         groups = [list(g) for g in groups]
         a = self._ALIGN
+        self.coalesce = bool(coalesce) and hasattr(os, "preadv")
         self._layout: List[List[Tuple[str, int, int]]] = []      # per group: (name, offset in slab, nbytes)
+        self._runs: List[List[Tuple[str, int, List[Tuple[int, int]]]]] = []
+        self._calls = 0
         size = 1
         for g in groups:
+            # slab order follows file order, so tensors stored back to back become one preadv (where they sit in
+            # the slab does not matter: block() hands out views by name)
+            order = sorted(g, key=lambda n: (index.entries[n].file, index.entries[n].offset)) if self.coalesce else g
             off, lay = 0, []
-            for n in g:
+            for n in order:
                 nb = index.entries[n].nbytes
                 lay.append((n, off, nb))
                 off += -(-nb // a) * a
             self._layout.append(lay)
+            self._runs.append(_plan_runs([(n, index.entries[n], o) for n, o, _ in lay]))
             size = max(size, off)
         self._slot_lock = threading.Lock()
         self._bufs: List[object] = []
@@ -631,10 +696,18 @@ class SlotStreamer(BlockStreamer):
         try:
             t0 = time.perf_counter()
             host = self._host[slot]
-            for name, off, nb in self._layout[i]:
-                if nb:
-                    e = self.index.entries[name]
-                    _pread_into(self.index._fd(e.file), memoryview(host[off: off + nb]), e.offset, name)
+            calls = 0
+            if self.coalesce:
+                mv = memoryview(host)
+                for path, foff, pieces in self._runs[i]:
+                    calls += _preadv_all(self.index._fd(path), [mv[o: o + nb] for o, nb in pieces], foff,
+                                         f"block {i}")
+            else:
+                for name, off, nb in self._layout[i]:
+                    if nb:
+                        e = self.index.entries[name]
+                        _pread_into(self.index._fd(e.file), memoryview(host[off: off + nb]), e.offset, name)
+                        calls += 1
             dt = time.perf_counter() - t0
         except BaseException:
             self._free_slot(slot)
@@ -642,6 +715,7 @@ class SlotStreamer(BlockStreamer):
         with self._cond:
             self._read_seconds += dt
             self._bytes_read += self._group_bytes[i]
+            self._calls += calls
         return slot
 
     def _release(self, i: int) -> None:
@@ -679,6 +753,13 @@ class SlotStreamer(BlockStreamer):
         finally:
             tensors = None
             self._release(i)
+
+    def stats(self) -> Dict[str, float]:
+        out = super().stats()
+        with self._cond:
+            out["read_calls"] = self._calls
+        out["coalesce"] = self.coalesce
+        return out
 
     def close(self) -> None:
         super().close()

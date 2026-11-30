@@ -40,19 +40,17 @@ import os
 import mlx.core as mx
 
 
-def _keep_fp32_exact():
+def keep_fp32_exact() -> None:
     """MLX 0.32 on GPUs with neural accelerators (Apple M5, `nax` kernels) runs float32 matmul and float32
     mx.fast.scaled_dot_product_attention as TF32 by default (MLX_ENABLE_TF32 defaults to 1): ~1e-3 relative
-    error, e.g. a 64x128 @ 128x64 fp32 matmul off by ~0.03 at |y| ~ 40. Every fp32 reference / exactness claim
-    here assumes real fp32, so turn TF32 off process-wide unless the user set MLX_ENABLE_TF32 themselves.
-    It has to be the process-wide setting: the value is read when a graph is evaluated (not built), and an
-    mx.compile'd function is evaluated outside any scope we could open. bf16 / fp16 work is unaffected."""
+    error. The fp32 reference / exactness checks here (selftest, tests) assume real fp32, so they call this first.
+    It is NOT called on import any more: importing this module used to switch TF32 off for the whole process, so
+    every later job (Wan's fp32 VAE decode, ~20 % slower) ran differently depending on whether a LongCat job had
+    been submitted before. Jobs that want real fp32 set it for themselves (shutter.core.tf32.fp32_exact)."""
     cfg = getattr(mx, "config", None)
     if cfg is not None and hasattr(cfg, "update") and "MLX_ENABLE_TF32" not in os.environ:
         cfg.update("MLX_ENABLE_TF32", 0)
 
-
-_keep_fp32_exact()
 
 
 BQ = 32
@@ -276,6 +274,7 @@ def make_inputs(B=1, H=2, NQ=200, NK=300, D=128, seed=0):
 
 
 def selftest(B=1, H=2, NQ=200, NK=300, D=128) -> dict:
+    keep_fp32_exact()
     q, k, v = make_inputs(B, H, NQ, NK, D)
     ref = reference(q, k, v)
     ran = metal_available()

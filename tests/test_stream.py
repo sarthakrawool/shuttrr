@@ -609,3 +609,97 @@ def test_slot_streamer_window_and_slots(tmp_path):
         assert len(s._free) == window              # closed: every slot back
         assert max(counts) <= window
     idx.close()
+
+
+# ---------------------------------------------------------------------------
+# SlotStreamer: coalesced reads (one preadv per run of back-to-back tensors)
+# ---------------------------------------------------------------------------
+
+from shutter.core import stream as _stream  # noqa: E402
+
+
+def _slabs(s, n):
+    """Bytes of every group, by tensor name, as read through `s`."""
+    out = {}
+    for i in range(n):
+        with s.block(i) as t:
+            for name, a in t.items():
+                out[name] = np.array(a.view(mx.uint8)).tobytes()
+    return out
+
+
+@pytest.mark.parametrize("shards", [1, 3])
+def test_slot_streamer_coalesced_equals_per_tensor(tmp_path, shards):
+    m = _make_model(mx.bfloat16, True)
+    paths = _save(m, tmp_path, shards=shards)
+    idx = SafetensorsIndex(paths)
+    groups, _ = group_names_by_block(idx.names())
+    with SlotStreamer(idx, groups, window=2, coalesce=False) as a:
+        ref = _slabs(a, len(groups))
+        calls_ref = a.stats()["read_calls"]
+    with SlotStreamer(idx, groups, window=2, coalesce=True) as b:
+        got = _slabs(b, len(groups))
+        st = b.stats()
+    assert got == ref
+    for name, raw in ref.items():                     # and equal to a plain read of each tensor
+        assert raw == idx.read(name).view(np.uint8).tobytes()
+    assert st["coalesce"] and st["read_calls"] < calls_ref
+    idx.close()
+
+
+def test_slot_streamer_coalesce_non_contiguous(tmp_path):
+    """Groups whose tensors are spread over the file (interleaved with other blocks') still read right."""
+    m = _make_model(mx.float32, False)
+    paths = _save(m, tmp_path, shards=1)
+    idx = SafetensorsIndex(paths)
+    groups, _ = group_names_by_block(idx.names())
+    # interleave: every group takes every other tensor of two neighbouring blocks -> holes in each run
+    flat = [n for g in groups for n in g]
+    mixed = [flat[0::2], flat[1::2]]
+    with SlotStreamer(idx, mixed, window=1, coalesce=False) as a:
+        ref = _slabs(a, 2)
+    with SlotStreamer(idx, mixed, window=1, coalesce=True) as b:
+        got = _slabs(b, 2)
+    assert got == ref
+    idx.close()
+
+
+def test_preadv_all_short_reads(tmp_path):
+    data = bytes(range(256)) * 41
+    p = tmp_path / "f.bin"
+    p.write_bytes(data)
+    sizes = [7, 0, 300, 1, 2000, 99, 5000]
+    bufs = [bytearray(n) for n in sizes]
+    calls = []
+
+    def stingy(fd, views, off):              # at most 113 bytes per call, across iovec boundaries
+        calls.append(len(views))
+        budget, got = 113, 0
+        for v in views:
+            if not budget:
+                break
+            k = min(len(v), budget)
+            v[:k] = os.pread(fd, k, off + got)
+            got, budget = got + k, budget - k
+        return got
+
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        n = _stream._preadv_all(fd, [memoryview(b) for b in bufs], 10, "t", preadv=stingy)
+        assert b"".join(bufs) == data[10: 10 + sum(sizes)]
+        assert n == len(calls) > 1
+        with pytest.raises(EOFError):
+            _stream._preadv_all(fd, [memoryview(bytearray(64))], len(data) - 10, "t")
+    finally:
+        os.close(fd)
+
+
+def test_plan_runs_caps():
+    E = _stream.TensorEntry
+    ents = [(f"t{i}", E("a", 100 + 10 * i, 10, "U8", (10,)), 256 * i) for i in range(5)]
+    ents.append(("x", E("a", 1000, 10, "U8", (10,)), 2000))          # gap -> new run
+    ents.append(("y", E("b", 1010, 10, "U8", (10,)), 3000))          # other file -> new run
+    runs = _stream._plan_runs(ents)
+    assert [(r[0], r[1], len(r[2])) for r in runs] == [("a", 100, 5), ("a", 1000, 1), ("b", 1010, 1)]
+    many = [(f"t{i}", E("a", i, 1, "U8", (1,)), 256 * i) for i in range(_stream._MAX_IOV + 3)]
+    assert [len(r[2]) for r in _stream._plan_runs(many)] == [_stream._MAX_IOV, 3]

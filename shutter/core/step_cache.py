@@ -142,7 +142,8 @@ class TeaCache:
         can = (r is not None and st.residual is not None and step >= self.warmup and not last
                and (self.max_consecutive is None or st.consecutive < self.max_consecutive)
                and (shape is None or st.shape == tuple(shape)))
-        skip = bool(can and st.acc < self.threshold)
+        # threshold 0 never skips, even when a fitted rescale polynomial goes negative
+        skip = bool(can and self.threshold > 0 and st.acc < self.threshold)
         if skip:
             st.skipped += 1
             st.consecutive += 1

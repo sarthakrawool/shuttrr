@@ -1140,21 +1140,23 @@ impl Engine {
             },
         };
 
-        // 3. memory guard
+        // 3. memory guard (warm components this job reuses are already resident: same rule as engine.py)
         let label = format!("job {} ({})", id, job.model());
+        let pool = self.current_worker().and_then(|w| w.last_pool()).map(|(p, _)| p);
+        let need = need.saturating_sub(pool.as_ref().map(|p| warm_for(p, job.model())).unwrap_or(0));
         let mut d = self.check(need, &label).await;
         if !d.0 {
-            if let Some(w) = self.current_worker() {
-                let warm = w
-                    .last_pool()
-                    .and_then(|(p, _)| p.get("total_bytes").and_then(Value::as_u64))
-                    .unwrap_or(0);
-                if warm > 0 {
-                    let freed = w.release(None, Duration::from_secs(5)).await.map(|r| r.0).unwrap_or_default();
-                    if !freed.is_empty() {
-                        self.bus.publish("model.unloaded", None, json!({"keys": freed}));
-                        d = self.check(need, &label).await;
+            if let (Some(w), Some(p)) = (self.current_worker(), pool.as_ref()) {
+                // free only what this job does not use (never its own warm model, pinned or in-use entries)
+                let mut freed: Vec<String> = Vec::new();
+                for key in unneeded_keys(p, job.model()) {
+                    if let Some((f, _)) = w.release(Some(&key), Duration::from_secs(5)).await {
+                        freed.extend(f);
                     }
+                }
+                if !freed.is_empty() {
+                    self.bus.publish("model.unloaded", None, json!({"keys": freed}));
+                    d = self.check(need, &label).await;
                 }
             }
         }
@@ -1325,6 +1327,7 @@ impl Engine {
             w.kill();
             outcome = Some(Outcome::Crashed(e));
         }
+        let is_dummy = self.family_of(job.model()).starts_with("dummy");
         let mut wd = base.as_ref().map(|b| memory::Watchdog::new(self.guard.swap_growth_bytes, 10.0, b));
         let mut wd_events: Vec<Value> = Vec::new();
         let mut watch_tick = tokio::time::interval(secs(self.cfg.watch_interval_s.max(0.01)));
@@ -1395,7 +1398,9 @@ impl Engine {
                             wd = Some(memory::Watchdog::new(self.guard.swap_growth_bytes, 10.0, &s));
                         }
                         let el = round_to(t0.elapsed().as_secs_f64(), 1);
-                        match wd.as_mut().map(|x| x.step(&s, t0.elapsed().as_secs_f64())) {
+                        // the job's own memory for swap attribution (engine.py: not for the dummy test models)
+                        let own = if is_dummy { None } else { memory::process_footprint(w.pid) };
+                        match wd.as_mut().map(|x| x.step_own(&s, t0.elapsed().as_secs_f64(), own)) {
                             Some(memory::WatchAction::Relieve(why)) => {
                                 // step down first: the worker frees MLX's cache and every idle component
                                 let _ = w.send(&protocol::op_release(None)).await;
@@ -1561,6 +1566,59 @@ impl Engine {
         if matches!(state, "failed") && job.message.starts_with(PROTECT_PREFIX) {
             crate::log!("shutterd: job {id} {}", job.message);
         }
+    }
+}
+
+/// A pool entry belongs to a job's model when its key starts with "<model>/" or the model id is one of the key's
+/// '/'-separated parts (e.g. "wan/<model id>/dit/stream2"). engine.py also asks the adapter's `pool_keys`; the
+/// daemon cannot, so it uses this rule only (every built-in adapter's keys contain the model id).
+fn pool_key_needed(key: &str, model: &str) -> bool {
+    !model.is_empty() && (key.starts_with(&format!("{model}/")) || key.split('/').any(|p| p == model))
+}
+
+fn pool_entries(pool: &Value) -> impl Iterator<Item = &Value> {
+    pool.get("entries").and_then(Value::as_array).into_iter().flatten()
+}
+
+/// Bytes of warm pool entries this job's model will reuse (subtracted from its need before the memory guard).
+pub(crate) fn warm_for(pool: &Value, model: &str) -> u64 {
+    pool_entries(pool)
+        .filter(|e| e.get("key").and_then(Value::as_str).map(|k| pool_key_needed(k, model)).unwrap_or(false))
+        .filter_map(|e| e.get("size_bytes").and_then(Value::as_u64))
+        .sum()
+}
+
+/// Warm entries that may be freed for this job: not its own, not pinned, not in use.
+pub(crate) fn unneeded_keys(pool: &Value, model: &str) -> Vec<String> {
+    pool_entries(pool)
+        .filter(|e| !e.get("pinned").and_then(Value::as_bool).unwrap_or(false))
+        .filter(|e| !e.get("in_use").and_then(Value::as_bool).unwrap_or(false))
+        .filter_map(|e| e.get("key").and_then(Value::as_str))
+        .filter(|k| !pool_key_needed(k, model))
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::{unneeded_keys, warm_for};
+    use serde_json::json;
+
+    #[test]
+    fn warm_pool_bytes_of_this_model_are_subtracted_and_only_others_freed() {
+        let p = json!({"total_bytes": 700, "entries": [
+            {"key": "wan/wan-1.3b/dit/stream2", "size_bytes": 100, "pinned": false, "in_use": false},
+            {"key": "wan-1.3b/text", "size_bytes": 200, "pinned": false, "in_use": false},
+            {"key": "zimage/z-image-turbo-8bit/dit", "size_bytes": 300, "pinned": false, "in_use": false},
+            {"key": "pinned/other", "size_bytes": 50, "pinned": true, "in_use": false},
+            {"key": "busy/other", "size_bytes": 50, "pinned": false, "in_use": true},
+            {"key": "wan/wan-1.3b-old/dit", "size_bytes": 7, "pinned": false, "in_use": false}
+        ]});
+        assert_eq!(warm_for(&p, "wan-1.3b"), 300);
+        assert_eq!(unneeded_keys(&p, "wan-1.3b"),
+                   vec!["zimage/z-image-turbo-8bit/dit".to_string(), "wan/wan-1.3b-old/dit".to_string()]);
+        assert_eq!(warm_for(&p, ""), 0);
+        assert_eq!(warm_for(&json!({}), "wan-1.3b"), 0);
     }
 }
 

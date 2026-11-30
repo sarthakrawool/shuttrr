@@ -16,6 +16,14 @@ HAS_METAL = bool(mx.metal.is_available())
 metal = pytest.mark.skipif(not HAS_METAL, reason="Metal is not available (CPU-only MLX)")
 
 
+
+@pytest.fixture(autouse=True)
+def _real_fp32():
+    """The kernels' fp32 parity checks assume real fp32 (importing shutter.kernels no longer switches TF32 off)."""
+    from shutter.core.tf32 import fp32_exact
+    with fp32_exact():
+        yield
+
 def f32(a):
     return np.array(a.astype(mx.float32))
 

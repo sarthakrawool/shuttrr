@@ -21,6 +21,14 @@ REAL_CODE = Path("/home/claude/ref/shutter-ref/longcat-mlx-code")
 # ============================================================================ TeaCache (pure, numpy)
 
 
+
+@pytest.fixture(autouse=True)
+def _real_fp32():
+    """The kernels' fp32 parity checks assume real fp32 (importing shutter.kernels no longer switches TF32 off)."""
+    from shutter.core.tf32 import fp32_exact
+    with fp32_exact():
+        yield
+
 def _toy_run(cache, steps=10, drift=0.01, seed=0):
     """A fake sampler: the 'block stack' is a fixed nonlinear map, the indicator moves by `drift` per step."""
     rng = np.random.default_rng(seed)
@@ -559,3 +567,20 @@ def test_run_reports_speed_and_refuses_on_a_tree_without_mount_point(tmp_path):
             del sys.modules[name]
         if str(code.resolve()) in sys.path:
             sys.path.remove(str(code.resolve()))
+
+
+def test_importing_kernels_leaves_tf32_alone_and_longcat_restores_it():
+    import importlib
+    import mlx.core as mx
+
+    from shutter.core import tf32
+    if "MLX_ENABLE_TF32" in __import__("os").environ:
+        pytest.skip("user set MLX_ENABLE_TF32")
+    mx.config.update("MLX_ENABLE_TF32", 1)
+    importlib.reload(importlib.import_module("shutter.kernels.block_sparse"))
+    importlib.reload(importlib.import_module("shutter.kernels.flash_attn"))
+    import shutter.adapters.longcat_speed  # noqa: F401  (what a LongCat submit imports)
+    assert tf32.current() == 1, "importing the kernels must not switch TF32 off for every later job"
+    with tf32.fp32_exact():
+        assert tf32.current() == 0
+    assert tf32.current() == 1

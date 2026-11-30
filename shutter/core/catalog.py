@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import sys
@@ -1002,6 +1003,15 @@ def expected_time(model_id: str, total_bytes: int, h: Optional[int] = None, w: O
     scale = _tokens(h, w, f, stride) / max(1, _tokens(ch, cw, int(c["frames"]), stride))
     if cores and c.get("gpu_cores"):
         scale *= float(c["gpu_cores"]) / cores
+    # a GPU core of another generation is not as fast (M5 cores have Neural Accelerators): chip.GEN_SPEED, estimate
+    from shutter.core.chip import gen_speed
+    run_chip = str(c.get("chip") or "")
+    if not run_chip:                     # older entries name the Mac only ("MacBook Pro M5 (Mac17,2)")
+        mm = re.search(r"\bM(\d+)\b", str(c.get("mac") or ""))
+        run_chip = f"Apple M{mm.group(1)}" if mm else ""
+    g_run, g_me = gen_speed(run_chip), gen_speed(str(me.get("name") or ""))
+    if g_run and g_me:
+        scale *= g_run / g_me
     seconds = (per_step * steps + fixed) * scale
     measured = rank[0] == 0 and rank[1] == 0 and steps == int(c["steps"])
     gb = f"{c['memory_gb']} GB " if c.get("memory_gb") else ""
@@ -1932,6 +1942,18 @@ def doctor(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
     add("Apple silicon Mac", mac, f"{platform.system()} {platform.machine()}"
         + ("" if mac else ". Shuttrr runs models with MLX, which needs an Apple silicon Mac"))
     add("Python 3.11 or newer", sys.version_info >= (3, 11), platform.python_version())
+    try:
+        ci = chip_info()
+        bits = [ci.get("name") or "unknown chip"]
+        if ci.get("gpu_cores"):
+            bits.append(f"{ci['gpu_cores']} GPU cores")
+        if ci.get("nax") is not None:
+            bits.append("Neural Accelerators" + ("" if ci["nax"] else ": no"))
+        if ci.get("metal_ceiling_bytes"):
+            bits.append(f"Metal working-set ceiling {ci['metal_ceiling_bytes'] / GB:.1f} GB")
+        add("Chip", True, ", ".join(bits))
+    except Exception:
+        pass
     total = total_memory()
     if total:
         add("Memory", True if total >= 16 * GB else None,

@@ -379,12 +379,33 @@ class WanModel(nn.Module):
         from .interrupt import BLOCK_EVERY, get_check
         check = get_check()
         n_blocks = len(self.blocks)
-        for i, block in enumerate(self.blocks):
-            kv = cross_kv_caches[i] if cross_kv_caches is not None else None
-            x = block(x, cross_kv_cache=kv, **kwargs)
-            if check is not None and (i + 1) % BLOCK_EVERY == 0 and i + 1 < n_blocks:
-                mx.eval(x)       # a cancel point inside the step (same operations, same order)
-                check()
+
+        def run_blocks(x):
+            for i, block in enumerate(self.blocks):
+                kv = cross_kv_caches[i] if cross_kv_caches is not None else None
+                x = block(x, cross_kv_cache=kv, **kwargs)
+                if check is not None and (i + 1) % BLOCK_EVERY == 0 and i + 1 < n_blocks:
+                    mx.eval(x)       # a cancel point inside the step (same operations, same order)
+                    check()
+            return x
+
+        # opt-in TeaCache (shutter.families.wan.step_cache): set by the pipeline on this object for one request
+        tc = getattr(self, "_step_cache", None)
+        if tc is None:
+            x = run_blocks(x)
+        else:
+            ind = (e0 if getattr(tc, "indicator", "e") == "e0" else e)[:1].astype(mx.float32)
+            mx.eval(ind)
+            slot, skip = tc.begin(ind, tuple(x.shape))
+            if skip:
+                x = (x.astype(mx.float32) + tc.slots[slot].residual).astype(x.dtype)
+            else:
+                x_in = x
+                x = run_blocks(x)
+                res = x.astype(mx.float32) - x_in.astype(mx.float32)
+                mx.eval(x, res)
+                tc.slots[slot].residual = res
+                tc.slots[slot].shape = tuple(x_in.shape)
 
         # Output head
         x = self.head(x, e)

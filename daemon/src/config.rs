@@ -24,7 +24,8 @@ pub struct Config {
     pub gpu_lock_path: PathBuf,
     pub gpu_lock_dirs: Vec<PathBuf>,
     pub busy_process_pattern: Option<String>,
-    /// None = automatic: clamp(total / 8, 2 GB, 8 GB) of this Mac's memory.
+    /// None = no reserve (since 0.2.3: a job may use all the memory macOS can give it right now; the
+    /// watchdog protects the Mac while it runs). A number keeps that many GB free on purpose.
     pub headroom_gb: Option<f64>,
     pub swap_growth_mb: f64,
     pub max_fraction: Option<f64>,

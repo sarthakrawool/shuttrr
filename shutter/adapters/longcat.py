@@ -1233,7 +1233,21 @@ class LongCatAvatarAdapter(Adapter):
         est.note += f"; ~{secs['total_s']:.0f} s for {n} segment(s) ({secs['seconds_per_step']} s/step)"
         return est
 
+    # LongCat jobs run with TF32 off (real fp32 in its fp32 regions). Until 0.3.9 this came from importing
+    # shutter.kernels at submit, which switched TF32 off for the whole process and every later job of any model;
+    # now it is set for LongCat's own jobs and restored after (shutter.core.tf32), so LongCat's numbers are unchanged
+    # and other models keep MLX's default.
     def warm(self, job: Job, ctx: RunContext) -> dict[str, Any]:
+        from shutter.core.tf32 import fp32_exact
+        with fp32_exact():
+            return self._warm(job, ctx)
+
+    def run(self, job: Job, ctx: RunContext) -> dict[str, Any]:
+        from shutter.core.tf32 import fp32_exact
+        with fp32_exact():
+            return self._run(job, ctx)
+
+    def _warm(self, job: Job, ctx: RunContext) -> dict[str, Any]:
         """POST /v1/models/<id>/load: build the generator for this Mac's default plan through the same cache a
         request uses (_get_generator), and load the DiT the way the chosen step keeps it (streamed steps: only the
         non-block part stays; blocks are read from the SSD during a request)."""
@@ -1377,7 +1391,7 @@ class LongCatAvatarAdapter(Adapter):
             plan.notes.append(f"speed.{opt} not applied: {why}")
         return speed
 
-    def run(self, job: Job, ctx: RunContext) -> dict[str, Any]:
+    def _run(self, job: Job, ctx: RunContext) -> dict[str, Any]:
         import numpy as np
 
         req = job.request

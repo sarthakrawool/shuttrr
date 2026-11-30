@@ -32,7 +32,7 @@ from shutter.core.config import Config
 from shutter.core.dirlock import DirLocks
 from shutter.core.memory import (
     ACTION_RELIEVE, ACTION_STOP, PRESSURE_CRITICAL, PROTECT_PREFIX, STOP_BODY, STOP_MESSAGE, GpuLock, MemoryGuard, OmlxService, ProcessRssService,
-    admission_budget, default_probe, parse_ps,
+    admission_budget, default_probe, metal_clamp, parse_ps,
 )
 from shutter.core import memory as _memory
 from shutter.core.pool import ModelPool
@@ -1555,10 +1555,12 @@ class Engine:
         mx = _mlx() if not getattr(adapter, "family", "") == "dummy" else None
         prev_limit = None
         cap_bytes = None
+        metal_info = None
         if mx is not None and hasattr(mx, "set_memory_limit"):
             try:
                 cap_bytes = _mlx_active() + admission_budget(base, self.guard.headroom_bytes)
-                prev_limit = mx.set_memory_limit(int(max(cap_bytes, int(est.peak))))
+                lim, metal_info = metal_clamp(int(max(cap_bytes, int(est.peak))))
+                prev_limit = mx.set_memory_limit(lim)
             except Exception:
                 prev_limit = None
 
@@ -1589,6 +1591,8 @@ class Engine:
                                                  if e["key"] in held))
             else:
                 result = adapter.run(run_job, ctx) or {}
+                if metal_info is not None and isinstance(result, dict):
+                    result.setdefault("metal_ceiling", metal_info)
             if self._abort_reason:  # adapter swallowed the Cancelled
                 raise Cancelled(self._abort_reason)
             if self._cancel.is_set() and not self._stopping.is_set():

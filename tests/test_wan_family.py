@@ -158,11 +158,16 @@ def test_convert_and_streamed_equals_resident(tmp_path, bits, layout):
     x, ctx = _inputs(cfg)
     resident = L.load_resident(out, cfg, part)
     a = _forward(resident, cfg, x, ctx, cached_kv=True)
-    for window in (1, 2, 8):
-        streamed = L.load_streamed(out, cfg, part, window=window)
-        b = _forward(streamed, cfg, x, ctx, cached_kv=False)
-        streamed.blocks.close()
-        assert np.array_equal(a, b), f"window {window}: max diff {np.abs(a - b).max()}"
+    for io in ("direct", "copy"):
+        for window in (1, 2, 8):
+            streamed = L.load_streamed(out, cfg, part, window=window, stream_io=io)
+            assert type(streamed.blocks.streamer).__name__ == ("SlotStreamer" if io == "direct" else "BlockStreamer")
+            for _ in range(2):        # second call reuses slots already filled by other blocks
+                b = _forward(streamed, cfg, x, ctx, cached_kv=False)
+                assert np.array_equal(a, b), f"{io} window {window}: max diff {np.abs(a - b).max()}"
+            streamed.blocks.close()
+    with pytest.raises(ValueError):
+        L.load_streamed(out, cfg, part, window=2, stream_io="mmap")
 
 
 def test_converted_matches_reference_weights(tmp_path):
@@ -213,10 +218,14 @@ def test_runtime_lora_streamed_equals_resident(tmp_path, naming):
     L.apply_loras_resident(res, lora)
     a = _forward(res, cfg, x, ctx, True)
     assert not np.array_equal(a, plain)                       # the LoRA does something
-    st = L.load_streamed(out, cfg, part, window=2, loras=lora)
-    b = _forward(st, cfg, x, ctx, False)
-    st.blocks.close()
-    assert np.array_equal(a, b)
+    for io in ("direct", "copy"):
+        st = L.load_streamed(out, cfg, part, window=2, loras=lora, stream_io=io)
+        b = _forward(st, cfg, x, ctx, False)
+        st.blocks.loras = {}                                  # LoRA off on the same streamed model
+        c = _forward(st, cfg, x, ctx, False)
+        st.blocks.close()
+        assert np.array_equal(a, b), io
+        assert np.array_equal(c, plain), io
     L.apply_loras_resident(res, {})                           # switching LoRAs off restores the base model
     assert np.array_equal(_forward(res, cfg, x, ctx, True), plain)
 
@@ -294,3 +303,65 @@ def test_vae_low_memory_decode_is_the_same(monkeypatch):
     monkeypatch.setattr(V, "_EVAL_AREA", 1)                     # on for every layer
     low = np.array(m.decode(lat))
     assert plain.shape == (1, 3, 9, 32, 48) and np.array_equal(plain, low)
+
+
+# ----------------------------------------------------------------------------- opt-in TeaCache
+
+
+def _steps(model, cfg, x, ctx, tc, ts=(999.0, 950.0, 900.0, 880.0, 870.0, 500.0)):
+    from shutter.families.wan.step_cache import make_cache  # noqa: F401
+    emb = model.embed_text([ctx, ctx])
+    outs = []
+    for i, t in enumerate(ts):
+        if tc is not None:
+            tc.new_step(i)
+        object.__setattr__(model, "_step_cache", tc)
+        out = model([x, x], t=mx.array([t, t]), context=emb, seq_len=8, cross_kv_caches=None)
+        mx.eval(out)
+        outs.append(np.array(out[0]))
+        x = x * 0.97        # the latent changes a little every step, as in a real run
+    object.__setattr__(model, "_step_cache", None)
+    return outs
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_step_cache_threshold_zero_is_exact_and_skips_when_on(tmp_path, streamed):
+    from shutter.families.wan.step_cache import WanStepCacheCfg, make_cache, parse_speed
+    root = _repo(tmp_path)
+    out = tmp_path / "b"
+    man = convert(root, out, bits=8, report=lambda s: None)
+    cfg, part = man["config"], man["parts"]["dit"]
+    x, ctx = _inputs(cfg)
+    m = L.load_streamed(out, cfg, part, window=2) if streamed else L.load_resident(out, cfg, part)
+    ref = _steps(m, cfg, x, ctx, None)
+    zero = _steps(m, cfg, x, ctx, make_cache(WanStepCacheCfg(threshold=0.0), "wan2.1-t2v-1.3b", 6))
+    for a, b in zip(ref, zero):
+        assert np.array_equal(a, b)
+    tc = make_cache(WanStepCacheCfg(threshold=10.0, coefficients=[1.0, 0.0]), None, 6)
+    on = _steps(m, cfg, x, ctx, tc)
+    st = tc.stats()
+    assert st["skipped"] > 0 and st["computed"] >= 2
+    assert np.array_equal(on[0], ref[0])                     # warm-up step computed
+    assert np.array_equal(on[-1].shape, ref[-1].shape)
+    assert not np.array_equal(on[2], ref[2])                 # a skipped step uses the cached residual
+    # last step always computed, but from a different (cached-path) latent history it is the real block output
+    assert tc.events[-1][3] == "compute"
+    capped = make_cache(WanStepCacheCfg(threshold=10.0, coefficients=[1.0, 0.0], max_consecutive=1), None, 6)
+    _steps(m, cfg, x, ctx, capped)
+    kinds = [e[3] for e in capped.events]
+    assert "skip,skip" not in ",".join(kinds)
+    if streamed:
+        m.blocks.close()
+    assert parse_speed(None) is None and parse_speed({"step_cache": False}) is None
+    assert parse_speed({"step_cache": True}).threshold == 0.08
+    with pytest.raises(ValueError):
+        parse_speed({"step_cache": {"threshold": -1}})
+    with pytest.raises(ValueError):
+        parse_speed({"block_sparse": True})
+
+
+def test_step_cache_uses_published_fit_only_for_known_variant():
+    from shutter.families.wan.step_cache import COEFFICIENTS, WanStepCacheCfg, make_cache
+    assert make_cache(WanStepCacheCfg(), "wan2.1-t2v-1.3b", 20).coefficients == COEFFICIENTS["wan2.1-t2v-1.3b"]
+    assert make_cache(WanStepCacheCfg(), "wan2.2-ti2v-5b", 20).coefficients is None
+    assert make_cache(WanStepCacheCfg(indicator="e0"), "wan2.1-t2v-1.3b", 20).coefficients is None

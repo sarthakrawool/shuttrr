@@ -102,6 +102,11 @@ class WanAdapter(Adapter):
                      guidance=gs, shift=float(p.get("shift", self._opt("default_shift", cfg.get("sample_shift", 5.0)))), seed=int(request.seed),
                      scheduler=str(p.get("scheduler", "unipc")), image=request.image,
                      vae_tile=_truthy(p.get("vae_tile", self._opt("vae_tile", False))), loras=list(p.get("loras") or []))
+        from shutter.families.wan.step_cache import parse_speed
+        s.step_cache = parse_speed(p.get("speed"))        # opt-in TeaCache; NOT bit-identical
+        if s.step_cache is not None:
+            s.notes.append(f"speed.step_cache: TeaCache threshold {s.step_cache.threshold}: faster, NOT "
+                           "bit-identical to the normal output")
         return align(cfg, s)
 
     # ---- memory
@@ -301,7 +306,9 @@ class WanAdapter(Adapter):
         meter.start("prep")
         pipe = WanPipeline(self.model_dir, self.manifest, cache=ctx.cache, report=ctx.report,
                            check_cancelled=ctx.check_cancelled, meter=meter)
-        models = self.model_source(ctx, rid, room=lambda held: self._room_after_denoise(ctx, held, pick, rid))
+        io = (req.params or {}).get("stream_io")     # test switch: "copy" = the older numpy-copy reader
+        models = self.model_source(ctx, rid, room=lambda held: self._room_after_denoise(ctx, held, pick, rid),
+                                   stream_io=io if io in ("direct", "copy") else None)
         frames, info = pipe.generate(s, models, keep_warm=_truthy(self._opt("keep_warm", True)))
         if models.reused:
             info["reused_loaded"] = models.reused
@@ -317,15 +324,17 @@ class WanAdapter(Adapter):
                 "seconds": round(time.time() - t0, 1), "peak_memory_bytes": summ["peak_bytes"],
                 "peak_bytes": summ["peak_bytes"], "mode": pick["choice"].mode,
                 "efficiency": pick["choice"].efficiency, "rung": rid,
-                "identical": not s.vae_tile, "estimate_peak_bytes": pick["estimates"][rid].peak,
+                "identical": not s.vae_tile and (s.step_cache is None or s.step_cache.threshold == 0),
+                "estimate_peak_bytes": pick["estimates"][rid].peak,
                 "budget_bytes": pick["budget"], "stages": meter.records, **summ, "info": info,
                 "size_key": M.size_key(s.height, s.width), "variant": self.manifest.get("variant"),
                 **({"stepped_down_from": pick["stepped_down_from"]} if pick["stepped_down_from"] else {})}
 
     # ---- load ahead of a request (POST /v1/models/<id>/load)
-    def model_source(self, ctx: RunContext, rid: str, room=None):
+    def model_source(self, ctx: RunContext, rid: str, room=None, stream_io: Optional[str] = None):
         return held_source_class()(self.model_dir, self.manifest, self.model_id, ctx.models, rid,
-                               nocache=_truthy(self._opt("stream_nocache", sys.platform == "darwin")), room=room)
+                               nocache=_truthy(self._opt("stream_nocache", sys.platform == "darwin")), room=room,
+                               stream_io=stream_io or self._opt("stream_io", "direct") or "direct")
 
     def _room_after_denoise(self, ctx: RunContext, held_bytes: int, pick: dict[str, Any], rid: str) -> bool:
         """At a step that frees the DiT before the decode: may a model loaded on purpose stay? Only when what macOS

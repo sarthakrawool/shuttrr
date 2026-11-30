@@ -721,3 +721,13 @@ def test_watch_without_own_memory_is_unchanged():
     g.begin_run()
     p.set(swap_used=900 * MiB)
     assert g.watch_step(now=1.0)[0] == m.ACTION_STOP
+
+
+def test_metal_clamp():
+    from shutter.core.memory import METAL_CEILING_SHARE, metal_clamp
+    lim, info = metal_clamp(20 * 2**30, ceiling=12 * 2**30)
+    assert lim == int(METAL_CEILING_SHARE * 12 * 2**30) and info["clamped"] and info["unclamped_bytes"] == 20 * 2**30
+    lim, info = metal_clamp(5 * 2**30, ceiling=12 * 2**30)
+    assert lim == 5 * 2**30 and not info["clamped"]
+    lim, info = metal_clamp(5 * 2**30, ceiling=0)          # unknown ceiling: unchanged
+    assert lim == 5 * 2**30 and info["ceiling_bytes"] is None
