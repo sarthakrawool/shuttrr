@@ -29,9 +29,15 @@ def _ref(g, q, k, v, gate, sparsity):
 @pytest.mark.parametrize("impl", ["auto", "classic"])
 @pytest.mark.parametrize("sparsity", [0.5, 0.8])
 def test_hmajor_matches_reference(impl, sparsity):
+    import contextlib
+    try:   # real fp32 for the pooled tile scores: under TF32 a near-tie can pick another key tile in either path
+        from shutter.core.tf32 import fp32_exact
+    except ImportError:
+        fp32_exact = contextlib.nullcontext
     g, q, k, v, gate = _case()
-    ref = _ref(g, q, k, v, gate, sparsity)
-    out = np.array(F.h3_vsa_attention_hmajor(q, k, v, gate, g, sparsity=sparsity, impl=impl).astype(mx.float32))
+    with fp32_exact():
+        ref = _ref(g, q, k, v, gate, sparsity)
+        out = np.array(F.h3_vsa_attention_hmajor(q, k, v, gate, g, sparsity=sparsity, impl=impl).astype(mx.float32))
     assert out.shape == ref.shape
     assert np.abs(out - ref).max() <= 8e-3          # one bf16 step; bit-equal to the gather path with NAX
     assert np.abs(out - ref).mean() <= 1e-4
