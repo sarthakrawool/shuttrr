@@ -819,3 +819,37 @@ FASTH3_BF16: dict[str, Any] = {"revision": None, "files": [
     {'path': 'vision/model.safetensors.index.json', 'size': 23012, 'sha256': 'fc86c05b2f1cf454726b26300c58606c53e76749b41c4300282f4bd146b69627'},
     {'path': 'x2/MiniMax-H3-X2-Detail-v1.safetensors', 'size': 5246877148, 'sha256': '2296840f4acedcaa976688e7d7b97f7bf570b136e400385d3f46224011897aac'},
 ]}
+
+
+# Qwen-Image-Edit-2511: the mflux-community q6 build (Apache 2.0) that Shuttrr converts on the Mac after download
+# (shutter/families/qwenimage/convert.py), and the lightx2v Lightning 8-step LoRA (Apache 2.0). Pinned 2026-11-30.
+QWEN_EDIT_Q6_SRC: dict[str, Any] = {"repo": "mflux-community/qwen-image-edit-2511-mflux-q6", "revision": "406618ebd23c482473cf07aad763b94a2cd247c9", "files": [
+    {'path': 'text_encoder/0.safetensors', 'size': 2080974747, 'sha256': '3cc20328106979352a6eed012ba34f7db259e6c4a253b3c8b7efd6c62434944f'},
+    {'path': 'text_encoder/1.safetensors', 'size': 2136050811, 'sha256': 'eb2e582fae50348cd669652ebe7a5008ee4b5b844657fd63910590c0ce23b5c9'},
+    {'path': 'text_encoder/2.safetensors', 'size': 2059005283, 'sha256': '471eddea07bb8bd976efa638e085b5a74fa005a8a265cf5cc16a18180752de7c'},
+    {'path': 'text_encoder/3.safetensors', 'size': 2136050873, 'sha256': '8812532b39b8d2e0cc5d4aae3a84e47af35ec5f001954d5b12ec035f60fab364'},
+    {'path': 'text_encoder/4.safetensors', 'size': 2059005365, 'sha256': '57e7bb0200efb838a878f660efc782db313342f074b03724f49fc17e5acf353f'},
+    {'path': 'text_encoder/5.safetensors', 'size': 2136050879, 'sha256': '904b61520296c1708738dca4644bea5e2f6aa02b70f192c24efe573a5139d279'},
+    {'path': 'text_encoder/6.safetensors', 'size': 2141371242, 'sha256': 'ccc08a76414b89b75cfdfd094c2883a26763b70e7f288dc6802f1ce587b9c645'},
+    {'path': 'text_encoder/7.safetensors', 'size': 745924546, 'sha256': '1d4d6fbc23aa88ed377097921e496bf1626a9111da5f33074bdd9c82dd32e46c'},
+    {'path': 'text_encoder/model.safetensors.index.json', 'size': 49676, 'sha256': None},
+    {'path': 'tokenizer/tokenizer.json', 'size': 11417006, 'sha256': '444a80c37c7f34f485c050cf374595a0cb7d88735459cf0505fd204453c33178'},
+    {'path': 'tokenizer/tokenizer_config.json', 'size': 269, 'sha256': None},
+    {'path': 'transformer/0.safetensors', 'size': 2119868314, 'sha256': '683e6f7faab583416a8a272ab7175d0290fec16a35662deeaefab72e9f53ab99'},
+    {'path': 'transformer/1.safetensors', 'size': 2140792289, 'sha256': '8fe18ec68ca235e9d7c54576b21ee0b211d3b93ad6d74a3a42a32f5faa0ca577'},
+    {'path': 'transformer/2.safetensors', 'size': 2110074829, 'sha256': 'a8f125d0696557fde14a1c48c9aa757fb208cba5b8d90a0a72e20d6a71e3645e'},
+    {'path': 'transformer/3.safetensors', 'size': 2146660263, 'sha256': '1c82e6b35c9afb9deeb533700f533a00e89277238ae4ea005d58d7c0dcae101c'},
+    {'path': 'transformer/4.safetensors', 'size': 2134925605, 'sha256': '12a9cd5c785676f8ebeae20f9cc87487373569e19fde088d4b0da027dc75e8e3'},
+    {'path': 'transformer/5.safetensors', 'size': 2140771095, 'sha256': 'd5a886864697c9432ca7fd82358e85e79b7eca3c1aeade36a80f62a54e2dca79'},
+    {'path': 'transformer/6.safetensors', 'size': 2140773683, 'sha256': '453ed45b502b460fe8727f2fae78deefaf96e23703b22935fb2b33ca4d3a33e8'},
+    {'path': 'transformer/7.safetensors', 'size': 1672888317, 'sha256': 'e078b11dddc5b4d30edd522d6df1e17b0e0beaa513802874007abff0c8bdea11'},
+    {'path': 'transformer/model.safetensors.index.json', 'size': 241738, 'sha256': None},
+    {'path': 'vae/0.safetensors', 'size': 253586133, 'sha256': 'dc801f97ed053747dd8d13913d17d23f0acd08dfda2cc2656d80bbe5c38880b4'},
+    {'path': 'vae/model.safetensors.index.json', 'size': 13512, 'sha256': None},
+    {'path': '.gitattributes', 'size': 1580, 'sha256': None},
+    {'path': 'README.md', 'size': 3073, 'sha256': None},
+    {'path': 'manifest.json', 'size': 78, 'sha256': None},
+]}
+QWEN_EDIT_LIGHTNING: dict[str, Any] = {"repo": "lightx2v/Qwen-Image-Edit-2511-Lightning", "revision": "107d238d68b8387e32843d0b4a2e24ceb0d3ad86", "files": [
+    {'path': 'Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors', 'size': 849608296, 'sha256': 'a9e81a58a78f260f67b337a6f615e8fa4cd3bc79847c77b7d61a581b789b1ba8'},
+]}

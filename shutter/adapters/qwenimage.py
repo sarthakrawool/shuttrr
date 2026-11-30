@@ -23,8 +23,8 @@ Params:
 Memory steps (every one gives the same picture, bit for bit; shutter/families/qwenimage/pipeline.py): resident /
 split keep the transformer warm, staged frees it before the decode, stream_wide / stream_tight read the 60 blocks
 from the SSD with 8 / 2 slots, adaptive = stream_tight + pins. Fast mode runs as adaptive (option adaptive_default).
-A request writes `<shutter home>/leases/qwen-image-edit.json` while it runs and asks Switchboard (if running) for
-its memory; neither ever blocks it.
+A request writes `<shutter home>/leases/qwen-image-edit.json` while it runs (other tools may read it; it never
+blocks anything).
 
 Output: an 8-bit RGB PNG per picture.
 """
@@ -262,7 +262,7 @@ class QwenImageEditAdapter(ZImageAdapter):
         import mlx.core as mx
 
         from shutter.adapters.dummy import png_bytes
-        from shutter.adapters.fasth3 import _hold_grant, _protected_running
+        from shutter.adapters.fasth3 import _protected_running
         from shutter.families.qwenimage.pipeline import QwenEditPipeline
         from shutter.families.zimage.pipeline import Meter
         req = job.request
@@ -300,7 +300,6 @@ class QwenImageEditAdapter(ZImageAdapter):
                 "qwenimage-text"
         est = int(pick["estimates"][rid].peak)
         base = int(pick["estimates"]["stream_tight"].peak)
-        grant = None
         if rid == "adaptive":
             from shutter.core import adaptive as A
             opts = dict(self._opt("adaptive", None) or {})
@@ -318,11 +317,8 @@ class QwenImageEditAdapter(ZImageAdapter):
             if total:
                 want = min(want, int(total * 0.85))
             pipe.adaptive_base = base
-            grant = _hold_grant(want, base)
-            pipe.adaptive_grant = grant
             lease.set(rung=rid, need_gb=round(want / GB, 1), min_gb=round(base / GB, 1))
         else:
-            grant = _hold_grant(est, est)
             lease.set(rung=rid, need_gb=round(est / GB, 1), min_gb=round(base / GB, 1))
         seeds = s.seeds
         outputs: list[str] = []
@@ -332,14 +328,7 @@ class QwenImageEditAdapter(ZImageAdapter):
             path.write_bytes(png_bytes(img))
             outputs.append(str(path))
 
-        try:
-            pipe.generate(s, rid, on_image=save)
-        finally:
-            if grant is not None:
-                try:
-                    grant.release()
-                except Exception:
-                    pass
+        pipe.generate(s, rid, on_image=save)
         summ = meter.summary()
         ctx.report(1.0, "done")
         den = [r for r in meter.records if r["stage"].startswith("denoise")]

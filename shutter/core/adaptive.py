@@ -23,7 +23,7 @@ as the streamed step it replaces, bit for bit, whatever the controller decides.
 
 Limits the controller respects (all in :class:`AdaptiveConfig`):
 
-* ``margin_bytes`` (3 GB): what stays free for everything else (Switchboard plans with the same 3 GB headroom).
+* ``margin_bytes`` (3 GB): what stays free for everything else.
 * ``protect_burst_bytes`` (2 GB) more while a protected service (oMLX / Inkling / a TensorFold server) is running: its
   memory is never counted as ours to take, and it may grow (a request's KV cache) without meeting a full Mac.
 * Only ``free + speculative + purgeable + inactive_share * inactive`` counts as reclaimable. Active file pages (a
@@ -219,7 +219,7 @@ def wired_limit_bytes(probe: Optional[FastMacProbe] = None) -> int:
 
 @dataclass
 class AdaptiveConfig:
-    margin_bytes: int = 3 * GB             # left for everything else (Switchboard's headroom)
+    margin_bytes: int = 3 * GB             # left for everything else
     protect_burst_bytes: int = 2 * GB      # more while a protected service runs (its next request's KV cache)
     inactive_share: float = 0.5            # part of the inactive list counted as reclaimable
     protect_file_pages: bool = True        # with a protected service running, inactive file pages are not ours
@@ -308,7 +308,7 @@ class AdaptiveController:
         self._protected_cache = (-math.inf, False)
         self.last: Optional[Reading] = None
         self.min_headroom: Optional[int] = None
-        # a memory broker (Switchboard's sbgrant Grant: resize(want_gb) -> granted_gb) caps what pins may hold:
+        # an optional memory broker (an object with resize(want_gb) -> granted_gb) caps what pins may hold:
         # base_bytes = the request without pins (its smallest step), the grant covers base + pins + extra slots
         self.grant = grant
         self.base = int(base_bytes)

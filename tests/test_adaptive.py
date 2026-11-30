@@ -399,26 +399,3 @@ def test_compressor_growth_holds_then_sheds():
     clk.t = 9
     p = c.tick(rc(6.5))                              # +5.5 GB: shed
     assert p.action == "shrink" and p.units < u
-
-
-@pytest.mark.parametrize("host", ["http://127.0.0.1:1", "http://10.255.255.1:7171"])   # refused / silently dropped
-def test_no_switchboard_fails_open_fast_and_adaptive_still_moves(monkeypatch, host):
-    """Switchboard not installed: no sbd, no socket. The grant must come back offline at once (no 30 s HTTP wait) and
-    Adaptive must still grow and shrink by free memory alone."""
-    monkeypatch.setenv("SB_HOST", host)
-    from shutter.adapters.fasth3 import _hold_grant
-    t0 = time.time()
-    g = _hold_grant(40 * GB, 8 * GB)
-    assert time.time() - t0 < 1.5
-    assert g is not None and g.offline
-    clk = Clock()
-    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=clk, grant=g,
-                           base_bytes=8 * GB)
-    assert c.start(R(3 + 1.5 + 4 * 1.37 + 0.1)).units == 4      # sized by free memory, not by a broker
-    clk.t = 1
-    c.tick(R(30))
-    clk.t = 5
-    assert c.tick(R(30)).action == "grow"
-    clk.t = 6
-    assert c.tick(R(1)).action == "shrink"
-    g.release()

@@ -330,7 +330,7 @@ class FastH3Pipeline:
         self.adaptive_protected = None        # callable -> bool: a protected service (oMLX, Inkling) runs
         self.adaptive_pending = 0             # denoise working memory not yet allocated when the stack starts
         self.adaptive_summary: dict[str, Any] = {}
-        self.adaptive_grant = None            # Switchboard grant (resize(gb) -> gb) or None
+        self.adaptive_grant = None            # optional memory broker (resize(gb) -> gb) or None
         self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
         self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
         self.adaptive_base = 0                # bytes the request needs without pins (grant = base + pins)

@@ -142,50 +142,6 @@ class _Lease:
         return d if time.time() - float(d.get("heartbeat_at", 0)) <= cls.STALE_S else None
 
 
-def _sbd_reachable(sbgrant, timeout: float = 0.3) -> bool:
-    """Whether a Switchboard daemon answers a TCP connect within `timeout` (its address from sbgrant's own lookup)."""
-    import socket
-    from urllib.parse import urlparse
-    try:
-        u = urlparse(sbgrant._host())
-        with socket.create_connection((u.hostname or "127.0.0.1", u.port or 80), timeout=timeout):
-            return True
-    except (OSError, ValueError):
-        return False
-
-
-def _hold_grant(want_bytes: int, min_bytes: int):
-    """A Switchboard grant for an adaptive run, or None. Never waits and never blocks the request: without sbd the
-    client grants everything at once (fails open); a refusal or a busy broker just means no pins beyond the base."""
-    try:
-        from shutter.core import sbgrant
-    except Exception:
-        return None
-    if not _sbd_reachable(sbgrant):      # no Switchboard here (most Macs): fail open at once, never wait on a socket
-        return sbgrant.Grant(None, offline=True, need_gb=round(want_bytes / GB, 1))
-    try:
-        g = sbgrant.hold("fasth3", app="shuttrr", need_gb=round(want_bytes / GB, 1), min_gb=round(min_bytes / GB, 1),
-                         wait_s=0, note="adaptive")
-    except Exception:
-        return _NoGrowth(min_bytes)
-    if not g.offline:
-        g.__enter__()                     # heartbeat thread
-    return g
-
-
-class _NoGrowth:
-    """Stands in for a grant the broker would not give now: Adaptive keeps to its base (no pins)."""
-
-    def __init__(self, base_bytes: int):
-        self.base = base_bytes / GB
-
-    def resize(self, want_gb: float) -> float:
-        return self.base
-
-    def release(self) -> None:
-        pass
-
-
 class FastH3Adapter(H3ImageAdapter):
     family = "fasth3"
     kind = "video"
@@ -435,8 +391,6 @@ class FastH3Adapter(H3ImageAdapter):
             if total:
                 want = min(want, int(total * 0.85))
             pipe.adaptive_base = base
-            grant = _hold_grant(want, base)
-            pipe.adaptive_grant = grant
             lease.set(need_gb=round(want / GB, 1), min_gb=round(base / GB, 1))
         sw = p.get("stream_window") or self._opt("stream_window", None)
         if sw:

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
+from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -689,11 +689,14 @@ CATALOG["qwen-image-edit-2511"] = {
                "Give it 1-3 pictures.",
     "kind": "image", "adapter": "qwen-image-edit", "family": "qwen-image-edit", "variant": "qwen-image-edit-2511",
     "task": "image-edit",
-    "repo": "mflux-community/qwen-image-edit-2511-mflux-q6", "folder": "Qwen-Image-Edit-2511-Shuttrr-q6",
-    "build": {"from_repo": "mflux-community/qwen-image-edit-2511-mflux-q6",
-              "command": "python -m shutter.families.qwenimage.convert SRC OUT --te q8,q4 --tokenizer TOKENIZER.json",
-              "lora": "lightx2v/Qwen-Image-Edit-2511-Lightning: Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16"},
-    "size_gb": 30.0, "min_memory_gb": 16, "min_total_gb": 16,
+    "repo": QWEN_EDIT_Q6_SRC["repo"], "folder": "Qwen-Image-Edit-2511-Shuttrr-q6",
+    "converter": "qwenimage", "source_folder": "sources/qwen-image-edit-2511-mflux-q6",
+    "source_revision": QWEN_EDIT_Q6_SRC["revision"], "source_files": QWEN_EDIT_Q6_SRC["files"],
+    "lora_repo": QWEN_EDIT_LIGHTNING["repo"], "lora_revision": QWEN_EDIT_LIGHTNING["revision"],
+    "lora_files": QWEN_EDIT_LIGHTNING["files"],
+    "size_gb": round((sum(f["size"] for f in QWEN_EDIT_Q6_SRC["files"])
+                      + sum(f["size"] for f in QWEN_EDIT_LIGHTNING["files"])) / GB, 1),
+    "built_size_gb": 42.0, "min_memory_gb": 16, "min_total_gb": 16,
     "needs": ["mlx>=0.31", "tokenizers>=0.20", "Pillow"],
     "check_files": ["qwenimage.json", "transformer", "text_encoder", "vision", "vae", "tokenizer/tokenizer.json"],
     "checked_on": QWEN_EDIT_CHECKED,
@@ -1679,6 +1682,9 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
     prior = read_state(cfg, model_id)
     if prior and prior.get("state") in RUNNING and int(prior.get("pid", 0)) != os.getpid():
         raise DownloadError(f"{e['name']} is already {prior['state']}")
+    if e.get("converter") == "qwenimage":
+        return _download_and_convert_qwen(model_id, cfg, e, dest, on_progress=on_progress, fetch=fetch,
+                                          poll_s=poll_s)
     if e.get("needs_conversion"):
         return _download_and_convert(model_id, cfg, e, dest, on_progress=on_progress, fetch=fetch,
                                      total_of=total_of, poll_s=poll_s)
@@ -1982,6 +1988,71 @@ def _download_and_convert(model_id: str, cfg: Config, e: dict[str, Any], dest: P
         notes.append(f"The original download is in {src_dir} ({folder_bytes(src_dir) / GB:.0f} GB). Shuttrr does "
                      "not need it any more; delete it to free the space.")
     done = dict(state="done", done_bytes=folder_bytes(dest), total_bytes=folder_bytes(dest), notes=notes, **base0)
+    _write_state(cfg, model_id, **done)
+    if on_progress:
+        on_progress(done)
+    return done
+
+
+def _download_and_convert_qwen(model_id: str, cfg: Config, e: dict[str, Any], dest: Path, *,
+                               on_progress: Optional[Callable[[dict[str, Any]], None]],
+                               fetch: Optional[Callable[..., None]], poll_s: float) -> dict[str, Any]:
+    """Qwen-Image-Edit-2511: fetch the pinned mflux-community q6 build and the Lightning LoRA, check every file's
+    sha256, convert on this Mac (renames the stored 6-bit transformer; adds the 8 / 4-bit prompt readers), put the LoRA
+    in lora/. `fetch(repo, folder, revision, only)` stands in for Hugging Face in tests."""
+    from shutter.families.qwenimage.convert import convert as qconvert
+    src_dir = models_home(cfg) / e["source_folder"]
+    lora_dir = src_dir / "_lora"
+    base0 = dict(pid=os.getpid(), dir=str(dest), source_dir=str(src_dir), started=time.time())
+    if not is_complete(dest, e) or not (dest / "lora" / e["lora_files"][0]["path"]).exists():
+        files = list(e["source_files"])
+        total = sum(int(f["size"]) for f in files) + sum(int(f["size"]) for f in e["lora_files"])
+        have = folder_bytes(src_dir) if src_dir.exists() else 0
+        free = shutil.disk_usage(_existing_parent(dest)).free
+        need = max(0, total - have) + int(e["built_size_gb"] * GB) + 3 * GB
+        base = dict(base0, total_bytes=total)
+        if free < need:
+            msg = (f"not enough free disk space: {e['name']} needs {need / GB:.0f} GB more (the download plus the "
+                   f"converted build), this disk has {free / GB:.0f} GB free")
+            _write_state(cfg, model_id, state="failed", done_bytes=have, error=msg, **base)
+            raise DownloadError(msg)
+        src_dir.mkdir(parents=True, exist_ok=True)
+        get = fetch or (lambda repo, folder, revision, only: _hf_download(repo, folder, revision=revision, only=only))
+
+        def fetch_all() -> None:
+            get(e["repo"], src_dir, e["source_revision"], [f["path"] for f in files])
+            get(e["lora_repo"], lora_dir, e["lora_revision"], [f["path"] for f in e["lora_files"]])
+        _run_with_progress(cfg, model_id, base, "downloading", src_dir, total, fetch_all, on_progress, poll_s)
+        bad, how = verify_files(src_dir, files)
+        bad += [f"lora/{b}" for b in verify_files(lora_dir, e["lora_files"])[0]]
+        if bad:
+            msg = f"the download does not match the pinned files: {', '.join(bad[:4])}. Start it again"
+            _write_state(cfg, model_id, state="failed", done_bytes=folder_bytes(src_dir), error=msg, **base)
+            raise DownloadError(msg)
+        built_total = int(e["built_size_gb"] * GB)
+        stage = ["Converting"]
+
+        def run_convert() -> None:
+            qconvert(src_dir, dest, None, (8, 4), src_dir / "tokenizer" / "tokenizer.json",
+                     log=lambda line: stage.__setitem__(0, str(line).strip()))
+            (dest / "lora").mkdir(exist_ok=True)
+            for f in e["lora_files"]:
+                shutil.copyfile(lora_dir / f["path"], dest / "lora" / f["path"])
+        _run_with_progress(cfg, model_id, dict(base0, total_bytes=built_total), "converting", dest, built_total,
+                           run_convert, on_progress, poll_s, stage=stage)
+    if not is_complete(dest, e):
+        msg = "the conversion finished but the build is incomplete. Start it again to redo the conversion"
+        _write_state(cfg, model_id, state="failed", done_bytes=folder_bytes(dest), error=msg,
+                     total_bytes=int(e["built_size_gb"] * GB), **base0)
+        raise DownloadError(msg)
+    register(cfg, model_id, dest)
+    notes = [f"Converted to Shuttrr's streaming build in {dest} (6-bit transformer as published, prompt readers in "
+             "bf16 / 8-bit / 4-bit, Lightning 8-step LoRA)."]
+    if src_dir.exists():
+        notes.append(f"The original download is in {src_dir} ({folder_bytes(src_dir) / GB:.0f} GB). Shuttrr does "
+                     "not need it any more; delete it to free the space.")
+    done = dict(state="done", done_bytes=folder_bytes(dest), total_bytes=folder_bytes(dest), notes=notes,
+                verified="sha256", **base0)
     _write_state(cfg, model_id, **done)
     if on_progress:
         on_progress(done)
