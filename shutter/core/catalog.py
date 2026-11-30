@@ -728,8 +728,11 @@ def remote_ready(model_id: str, files_of: Optional[Callable[[str], list[dict[str
         return hit[1]
     try:
         have = {f["path"]: f for f in (files_of or _hf_files)(e["repo"])}
+        # the Hub gives sha256 only for LFS files; small files (configs, LICENSE) are compared by size here and by
+        # sha256 after the download (verify_files)
         ok = all(f["path"] in have and have[f["path"]].get("size") == f["size"]
-                 and (not f.get("sha256") or have[f["path"]].get("sha256") == f["sha256"])
+                 and (not f.get("sha256") or not have[f["path"]].get("sha256")
+                      or have[f["path"]].get("sha256") == f["sha256"])
                  for f in e.get("files") or [])
     except Exception:
         ok = hit[1] if hit else False

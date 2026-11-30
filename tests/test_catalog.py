@@ -512,3 +512,17 @@ def test_fasth3_coming_soon_until_published(monkeypatch):
         assert C.CATALOG[mid]["coming_soon"]
         assert C.remote_ready(mid, files_of=lambda repo: asked.append(repo) or []) is False
     assert asked == []                    # the Hub is not even asked while the flag is off
+
+
+def test_remote_ready_small_files_without_hub_sha(monkeypatch):
+    from shutter.core import catalog as C
+    mid = "fasth3-8step-4bit"
+    monkeypatch.setitem(C.CATALOG[mid], "coming_soon", False)
+    C._remote_cache.pop(mid, None)
+    hub = [{"path": f["path"], "size": f["size"],
+            "sha256": f["sha256"] if f["size"] > 10 * 2**20 else None} for f in C.CATALOG[mid]["files"]]
+    assert C.remote_ready(mid, files_of=lambda repo: hub)
+    C._remote_cache.pop(mid, None)
+    hub[0] = dict(hub[0], size=hub[0]["size"] + 1)
+    assert not C.remote_ready(mid, files_of=lambda repo: hub)
+    C._remote_cache.pop(mid, None)
