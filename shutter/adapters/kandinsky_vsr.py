@@ -15,6 +15,10 @@ Request: `inputs.video` (a clip on this Mac or an upload id). Params:
   tiles_batch      tiles per model call, 1..4 (default 1)
   encode_chunk / decode_chunk   latent frames per K-VAE chunk (defaults 4 / 1); the clip is the same for any value
   seed             the noise the low-resolution latents are mixed with (default the request seed)
+  decode           canvas (default: the denoised tiles are blended in latent space and the frame is decoded
+                   once, ~2x less decoder work) or tiles (diffusers' order: each overlapping tile decoded and the
+                   pixels blended; slower, the reference)
+  piece_area       canvas decode: largest decoder piece in latent pixels (default: the memory of one tile)
 
 The clip is cut to 1 + 4k frames (the K-VAE's stride) and the size padded to a multiple of 16 (cropped back after).
 Up to 361 frames (15 s at 24 fps); the model was trained on 5 s clips. The source's audio is copied over.
@@ -112,8 +116,15 @@ class KandinskyVSRAdapter(Adapter):
         ec, dc = int(p.get("encode_chunk", 4)), int(p.get("decode_chunk", self._opt("decode_chunk", 1)))
         if not (1 <= ec <= 16 and 1 <= dc <= 16):
             raise ValueError("encode_chunk and decode_chunk must be from 1 to 16 latent frames")
+        dm = str(p.get("decode", self._opt("decode", "canvas"))).lower()
+        if dm not in ("canvas", "tiles"):
+            raise ValueError("decode must be canvas or tiles")
+        pa = p.get("piece_area", self._opt("piece_area", None))
+        pa = int(pa) if pa else None
+        if pa is not None and not 256 <= pa <= 1 << 20:
+            raise ValueError("piece_area must be from 256 to 1048576 latent pixels")
         return {"scale": scale, "attention": "nabla_union" if att == "nabla" else "dense", "overlap": ov,
-                "tiles_batch": tb, "encode_chunk": ec, "decode_chunk": dc,
+                "tiles_batch": tb, "encode_chunk": ec, "decode_chunk": dc, "decode": dm, "piece_area": pa,
                 "seed": int(p.get("seed", request.seed or 0))}
 
     # ---- memory
@@ -177,7 +188,8 @@ class KandinskyVSRAdapter(Adapter):
         F, (oh, ow), frames_out = upscale_clip(
             self.model_dir, clip, s["scale"], seed=s["seed"], min_overlap=s["overlap"], tiles_batch=s["tiles_batch"],
             attention=s["attention"], encode_chunk=s["encode_chunk"], decode_chunk=s["decode_chunk"],
-            report=ctx.report, check=ctx.check_cancelled, stages=st, canvas_dir=work)
+            report=ctx.report, check=ctx.check_cancelled, stages=st, canvas_dir=work, decode_mode=s["decode"],
+            piece_area=s["piece_area"])
         ctx.report(0.98, "writing the clip")
         cmd = _encode_cmd(out_path, (ow, oh), info.get("fps") or 24.0, 14,
                           src if info.get("has_audio") else None, raw_input=True)
@@ -190,12 +202,14 @@ class KandinskyVSRAdapter(Adapter):
             p.wait()
         if p.returncode:
             raise RuntimeError(f"ffmpeg failed writing the clip ({p.returncode})")
-        try:
-            (work / "kvsr_canvas.npy").unlink()
-        except OSError:
-            pass
+        del frames_out
+        for name in ("kvsr_canvas.npy", "kvsr_lowfeat.npy", "kvsr_out_u8.npy"):
+            try:
+                (work / name).unlink()
+            except OSError:
+                pass
         ctx.report(1.0, "done")
         return {"output": str(out_path), "kind": "video", "width": ow, "height": oh, "frames": F,
                 "fps": info.get("fps"), "upscale_factor": s["scale"], "attention": s["attention"],
                 "seconds": round(time.time() - t0, 1), "peak_bytes": st.peak(), "peak_memory_bytes": st.peak(),
-                "stages": st.records, "identical": True, "notes": notes, "variant": "kandinsky-6.0-vsr-2.0"}
+                "stages": st.records, "identical": True, "decode": s["decode"], "notes": notes, "variant": "kandinsky-6.0-vsr-2.0"}
