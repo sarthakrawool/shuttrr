@@ -277,7 +277,7 @@ def convert(src: Path, out: Path, bits: Optional[int] = None, te_bits: Iterable[
         if not (src / sub).is_dir():
             raise FileNotFoundError(f"{src} has no {sub}/ (expected an mflux-saved Qwen-Image build)")
     tok = Path(tokenizer).expanduser() if tokenizer else src / "tokenizer" / "tokenizer.json"
-    if not tok.exists():
+    if not tok.exists() and not share_te:
         raise FileNotFoundError(f"no tokenizer.json ({tok}); pass --tokenizer")
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()

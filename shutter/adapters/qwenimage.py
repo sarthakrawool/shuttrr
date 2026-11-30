@@ -16,6 +16,8 @@ Params:
   loras         [{"path", "strength"}]: more LoRAs at run time (diffusers / PEFT / ComfyUI / kohya names)
   te            prompt reader: "bf16" (default, as released), "q8", "q4" (8 / 4-bit, from text_encoder_q8|q4)
   precision     "mflux" (default; float32 activations, the reference for mflux-saved weights) or "bf16" (faster)
+  vae           "lowmem" (default: one-frame convolutions, attention in chunks; half the memory) or "exact" (mflux's
+                arithmetic: with precision mflux the picture is bit-identical to mflux 0.24)
   mode, efficiency, rung    memory steps (docs/MODES.md); "adaptive" streams and pins blocks while memory is free
 
 Memory steps (every one gives the same picture, bit for bit; shutter/families/qwenimage/pipeline.py): resident /
@@ -289,6 +291,7 @@ class QwenImageEditAdapter(ZImageAdapter):
         pipe = QwenEditPipeline(self.model_dir, self.model_id, pool=ctx.models if keep else None, report=ctx.report,
                                 check_cancelled=ctx.check_cancelled, meter=meter)
         pipe.set_precision(str(p.get("precision") or self._opt("precision", "mflux")))
+        pipe.vae_mode = str(p.get("vae") or self._opt("vae", "lowmem"))
         te = str(p.get("te") or self._opt("te", "bf16"))
         if te != "bf16":
             pipe.use_te(te)

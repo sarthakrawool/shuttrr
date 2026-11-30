@@ -13,6 +13,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+#: "exact": mflux's arithmetic (causal 3D convs over 2 zero frames, full attention): bit-identical to mflux.
+#: "lowmem": the same maths for one frame without the zero frames (Conv2d with the kernel's last time slice) and the
+#: mid-block attention in query chunks: ~3x less working memory, differs from "exact" at float rounding level.
+MODE = "exact"
+ATTN_CHUNK = 2048
+
 LATENTS_MEAN = np.array([-0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
                          -0.3632, -0.1922, -0.9497, 0.2503, -0.2921], dtype=np.float32)
 LATENTS_STD = np.array([2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652, 1.5579,
@@ -31,6 +37,14 @@ class CausalConv3d(nn.Module):
             pt, ph, pw = p
         else:
             pt = ph = pw = p
+        if MODE == "lowmem" and x.shape[2] == 1 and self.conv3d.weight.shape[1] == 2 * pt + 1:
+            # one frame: the zero frames in front only meet the kernel's first time slices
+            w = self.conv3d.weight[:, -1]                       # (O, kH, kW, C)
+            xi = mx.transpose(x[:, :, 0], (0, 2, 3, 1))
+            y = mx.conv2d(xi, w, stride=1, padding=(ph, pw))
+            if "bias" in self.conv3d:
+                y = y + self.conv3d.bias
+            return mx.transpose(y, (0, 3, 1, 2))[:, :, None]
         if pt or ph or pw:
             x = mx.pad(x, [(0, 0), (0, 0), (2 * pt, 0), (ph, ph), (pw, pw)])
         x = mx.transpose(x, (0, 2, 3, 4, 1))
@@ -110,7 +124,16 @@ class AttentionBlock(nn.Module):
         qkv = mx.transpose(mx.reshape(qkv, (b * t, 1, c * 3, h * w)), (0, 1, 3, 2))
         q, k, v = mx.split(qkv, 3, axis=-1)
         scale = 1.0 / mx.sqrt(mx.array(float(c)))
-        o = mx.matmul(mx.softmax(mx.matmul(q, mx.transpose(k, (0, 1, 3, 2))) * scale, axis=-1), v)
+        kt = mx.transpose(k, (0, 1, 3, 2))
+        if MODE == "lowmem" and q.shape[2] > ATTN_CHUNK:
+            parts = []
+            for i in range(0, q.shape[2], ATTN_CHUNK):
+                part = mx.matmul(mx.softmax(mx.matmul(q[:, :, i:i + ATTN_CHUNK], kt) * scale, axis=-1), v)
+                mx.eval(part)
+                parts.append(part)
+            o = mx.concatenate(parts, axis=2)
+        else:
+            o = mx.matmul(mx.softmax(mx.matmul(q, kt) * scale, axis=-1), v)
         o = mx.reshape(mx.transpose(mx.squeeze(o, 1), (0, 2, 1)), (b * t, c, h, w))
         o = mx.transpose(self.proj(mx.transpose(o, (0, 2, 3, 1))), (0, 3, 1, 2))
         return mx.transpose(mx.reshape(o, (b, t, c, h, w)), (0, 2, 1, 3, 4)) + idt

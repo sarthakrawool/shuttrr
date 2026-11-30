@@ -119,6 +119,7 @@ class QwenEditPipeline:
         self.sigmas_override = None            # np.ndarray of steps + 1 sigmas (parity tests: mflux's schedule)
         self.rope_mode = "official"            # "official": Qwen2.5-VL mrope for picture tokens; "sequential": mflux
         self.always_cfg = False                # mflux runs the negative pass even at guidance 1
+        self.vae_mode = "lowmem"               # "exact": mflux's VAE arithmetic (2x the memory); see vae.MODE
         self.preproc = "diffusers"             # "mflux": bicubic picture-reader resize, no "Picture 1:" prefix,
                                                # references VAE-encoded at the output size, default size = picture's
         # adaptive memory (set by the adapter)
@@ -256,7 +257,9 @@ class QwenEditPipeline:
     # ---- encode: reference pictures through the VAE
     def _load_vae(self, encoder: bool):
         import mlx.core as mx
+        from shutter.families.qwenimage import vae as V
         from shutter.families.qwenimage.vae import build
+        V.MODE = self.vae_mode
         names = [n for n in self.vae_c.weight_map if encoder or not (n.startswith("encoder.") or n.startswith("quant_conv."))]
         return build(self.vae_c.load(names, nocache=True), encoder=encoder)
 
@@ -265,7 +268,7 @@ class QwenEditPipeline:
         import mlx.core as mx
         lats, shapes, todo = [], [], []
         for im, dg in zip(refs, ref_digests):
-            key = self._cache_key("vae", self.precision, self.preproc, str(out_wh), dg)
+            key = self._cache_key("vae", self.precision, self.preproc, self.vae_mode, str(out_wh), dg)
             if key is not None and key.exists():
                 lats.append(mx.load(str(key))["latents"])
             else:
@@ -282,7 +285,7 @@ class QwenEditPipeline:
             z = PR.pack(z.astype(self.dtype), h // 8, w // 8)
             mx.eval(z)
             lats[i] = z
-            key = self._cache_key("vae", self.precision, self.preproc, str(out_wh), dg)
+            key = self._cache_key("vae", self.precision, self.preproc, self.vae_mode, str(out_wh), dg)
             if key is not None:
                 try:
                     key.parent.mkdir(parents=True, exist_ok=True)
