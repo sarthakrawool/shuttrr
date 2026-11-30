@@ -690,11 +690,17 @@ CATALOG["kandinsky-vsr-2.0"] = {
     "no_rungs": True, "hidden": True,
 }
 
-# Qwen-Image-Edit-2511 (picture editing; shutter/adapters/qwenimage.py, shutter/families/qwenimage). Unlisted: the build
-# is made on this Mac from the mflux-community q6 weights by `python -m shutter.families.qwenimage.convert` (no Shuttrr
-# repo yet), plus the lightx2v Lightning 8-step LoRA in lora/. Apache 2.0 (model and LoRA). Measured beside a local LLM server on
-# a 64 GB M5 Max Mac Studio.
-QWEN_EDIT_CHECKED: list[dict[str, Any]] = []
+# Qwen-Image-Edit-2511 (picture editing; shutter/adapters/qwenimage.py, shutter/families/qwenimage). The build is made
+# on this Mac from the mflux-community q6 weights by `python -m shutter.families.qwenimage.convert` (no Shuttrr repo
+# yet), plus the lightx2v Lightning 8-step LoRA and the skin LoRA in lora/. Apache 2.0 (model and LoRAs).
+# Measured on a 64 GB M5 Max Mac Studio, engine requests, bf16, Lightning 8 steps, 1024x1024 (the stream_tight peak is
+# the low-memory VAE; resident keeps the q6 transformer warm). Not yet measured on a 16 or 24 GB Mac.
+_QWEN_EDIT_STUDIO = {"date": "2026-11-30", "mac": "Mac Studio M5 Max", "memory_gb": 64, "mlx": "0.32.5",
+                     "chip": "Apple M5 Max", "frames": 1, "steps": 8, "identical": True}
+QWEN_EDIT_CHECKED: list[dict[str, Any]] = [
+    dict(_QWEN_EDIT_STUDIO, size="1024x1024", peaks_gb={"resident": 22.6, "stream_tight": 6.0},
+         seconds={"resident": 45, "stream_tight": 66}),
+]
 CATALOG["qwen-image-edit-2511"] = {
     "name": "Qwen-Image-Edit-2511",
     "summary": "Edits a picture from a sentence: change clothes, backgrounds, text or style while keeping the person. "
@@ -718,7 +724,6 @@ CATALOG["qwen-image-edit-2511"] = {
     "image_default_size": (1024, 1024), "image_default_steps": 8,
     "licence_note": "Apache 2.0 (Qwen-Image-Edit-2511 by Alibaba Qwen; Lightning LoRA by lightx2v / ModelTC; skin LoRA "
                     "by tlennon-ie)",
-    "hidden": True,
 }
 
 
