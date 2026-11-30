@@ -102,6 +102,11 @@ class WanAdapter(Adapter):
                      guidance=gs, shift=float(p.get("shift", self._opt("default_shift", cfg.get("sample_shift", 5.0)))), seed=int(request.seed),
                      scheduler=str(p.get("scheduler", "unipc")), image=request.image,
                      vae_tile=_truthy(p.get("vae_tile", self._opt("vae_tile", False))), loras=list(p.get("loras") or []))
+        from shutter.families.wan.step_cache import parse_speed
+        s.step_cache = parse_speed(p.get("speed"))        # opt-in TeaCache; NOT bit-identical
+        if s.step_cache is not None:
+            s.notes.append(f"speed.step_cache: TeaCache threshold {s.step_cache.threshold}: faster, NOT "
+                           "bit-identical to the normal output")
         return align(cfg, s)
 
     # ---- memory
@@ -319,7 +324,8 @@ class WanAdapter(Adapter):
                 "seconds": round(time.time() - t0, 1), "peak_memory_bytes": summ["peak_bytes"],
                 "peak_bytes": summ["peak_bytes"], "mode": pick["choice"].mode,
                 "efficiency": pick["choice"].efficiency, "rung": rid,
-                "identical": not s.vae_tile, "estimate_peak_bytes": pick["estimates"][rid].peak,
+                "identical": not s.vae_tile and (s.step_cache is None or s.step_cache.threshold == 0),
+                "estimate_peak_bytes": pick["estimates"][rid].peak,
                 "budget_bytes": pick["budget"], "stages": meter.records, **summ, "info": info,
                 "size_key": M.size_key(s.height, s.width), "variant": self.manifest.get("variant"),
                 **({"stepped_down_from": pick["stepped_down_from"]} if pick["stepped_down_from"] else {})}

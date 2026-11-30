@@ -76,6 +76,7 @@ class Settings:
     vae_tile: bool = False
     loras: list = field(default_factory=list)    # [{"path", "strength", "expert": "both"|"high"|"low"}]
     notes: list = field(default_factory=list)
+    step_cache: Any = None            # opt-in TeaCache (step_cache.WanStepCacheCfg); NOT bit-identical
 
 
 def align(cfg: dict[str, Any], s: Settings) -> Settings:
@@ -379,6 +380,51 @@ class WanPipeline:
         return np.clip((v + 1.0) / 2.0 * 255.0, 0, 255).astype(np.uint8)
 
     # ---- the whole run
+    def _denoise(self, timesteps, models, prepared, note_stream, tc, latents, dual, boundary, blend, mask, z_img,
+                 mask_tokens, seq_len, batch, y, gs, sched):
+        import mlx.core as mx
+        emb_cache = prepared.cache
+        last_name = None
+        for i, tv in enumerate(timesteps):
+            self.check_cancelled()
+            name = ("dit_high" if tv >= boundary else "dit_low") if dual else "dit"
+            if name not in emb_cache and models.current and models.current != name and models.r["one_expert"]:
+                emb_cache.pop(models.current, None)
+            model = models.get(name)
+            note_stream(model)
+            if tc is not None:
+                if last_name is not None and name != last_name:
+                    tc.invalidate()                  # another expert: its residual is not this one's
+                tc.new_step(i)
+                object.__setattr__(model, "_step_cache", tc)
+            last_name = name
+            emb, kv, rcs = prepared(name, model)
+            if blend:
+                tt = mask_tokens * tv
+                pad = seq_len - tt.shape[1]
+                if pad > 0:
+                    tt = mx.concatenate([tt, mx.full((1, pad), tv)], axis=1)
+                t_batch = tt if batch == 1 else mx.concatenate([tt, tt], axis=0)
+            else:
+                t_batch = mx.array([tv] * batch)
+            y_arg = None if y is None else [y] * batch
+            preds = model([latents] * batch, t=t_batch, context=emb, seq_len=seq_len, cross_kv_caches=kv,
+                          y=y_arg, rope_cos_sin=rcs)
+            if batch == 1:
+                pred = preds[0]
+            else:
+                scale = (gs[1] if tv >= boundary else gs[0]) if (dual and isinstance(gs, tuple)) else (
+                    gs if not isinstance(gs, tuple) else gs[0])
+                pred = preds[1] + scale * (preds[0] - preds[1])
+            del preds
+            latents = sched.step(pred[None], tv, latents[None]).squeeze(0)
+            if blend:
+                latents = (1.0 - mask) * z_img + mask * latents
+            del pred
+            mx.eval(latents)
+            self.report(0.08 + 0.8 * (i + 1) / len(timesteps), f"denoising, step {i + 1} of {len(timesteps)}")
+        return latents
+
     def generate(self, s: Settings, models: ModelSource, keep_warm: bool = True) -> tuple[Any, dict[str, Any]]:
         """Run with cancel points inside the DiT steps and the decode (model/interrupt.py) for this thread."""
         from shutter.families.wan.model import interrupt
@@ -464,6 +510,7 @@ class WanPipeline:
             mx.eval(emb, rcs, *([x for pair in kv for x in pair] if kv else []))
             emb_cache[name] = (emb, kv, rcs)
             return emb_cache[name]
+        prepared.cache = emb_cache
 
         stream0: dict[int, tuple[Any, dict]] = {}     # streamer id -> (streamer, stats before this request)
 
@@ -472,40 +519,25 @@ class WanPipeline:
             if b is not None and id(b.streamer) not in stream0:
                 stream0[id(b.streamer)] = (b.streamer, b.streamer.stats())
 
+        tc = None
+        if s.step_cache is not None:
+            from shutter.families.wan.step_cache import make_cache
+            tc = make_cache(s.step_cache, self.man.get("variant"), len(timesteps))
+        self.step_cache = tc
         t2 = time.time()
         self._mark("denoise")
-        for i, tv in enumerate(timesteps):
-            self.check_cancelled()
-            name = ("dit_high" if tv >= boundary else "dit_low") if dual else "dit"
-            if name not in emb_cache and models.current and models.current != name and models.r["one_expert"]:
-                emb_cache.pop(models.current, None)
-            model = models.get(name)
-            note_stream(model)
-            emb, kv, rcs = prepared(name, model)
-            if blend:
-                tt = mask_tokens * tv
-                pad = seq_len - tt.shape[1]
-                if pad > 0:
-                    tt = mx.concatenate([tt, mx.full((1, pad), tv)], axis=1)
-                t_batch = tt if batch == 1 else mx.concatenate([tt, tt], axis=0)
-            else:
-                t_batch = mx.array([tv] * batch)
-            y_arg = None if y is None else [y] * batch
-            preds = model([latents] * batch, t=t_batch, context=emb, seq_len=seq_len, cross_kv_caches=kv,
-                          y=y_arg, rope_cos_sin=rcs)
-            if batch == 1:
-                pred = preds[0]
-            else:
-                scale = (gs[1] if tv >= boundary else gs[0]) if (dual and isinstance(gs, tuple)) else (
-                    gs if not isinstance(gs, tuple) else gs[0])
-                pred = preds[1] + scale * (preds[0] - preds[1])
-            del preds
-            latents = sched.step(pred[None], tv, latents[None]).squeeze(0)
-            if blend:
-                latents = (1.0 - mask) * z_img + mask * latents
-            del pred
-            mx.eval(latents)
-            self.report(0.08 + 0.8 * (i + 1) / len(timesteps), f"denoising, step {i + 1} of {len(timesteps)}")
+        try:
+            latents = self._denoise(timesteps, models, prepared, note_stream, tc, latents, dual, boundary, blend,
+                                    mask, z_img, mask_tokens, seq_len, batch, y, gs, sched)
+        finally:
+            if tc is not None:                       # the model is pooled: never leave the cache on it
+                for m in list(models._objs.values()):
+                    if getattr(m, "_step_cache", None) is not None:
+                        object.__setattr__(m, "_step_cache", None)
+                for st in tc.slots.values():          # free the fp32 residual before the decode
+                    st.residual = st.prev_indicator = None
+        model = None  # noqa: F841
+
         self.timings["denoise_s"] = round(time.time() - t2, 1)
         self.timings["seconds_per_step"] = round((time.time() - t2) / max(1, len(timesteps)), 2)
         self.stream_stats = {}
@@ -537,6 +569,8 @@ class WanPipeline:
                 "guidance": list(gs) if isinstance(gs, tuple) else gs, "shift": s.shift, "seed": s.seed,
                 "scheduler": s.scheduler, "notes": s.notes, "timings": dict(self.timings),
                 **({"stream": dict(self.stream_stats)} if self.stream_stats else {}),
+                **({"speed": __import__("shutter.families.wan.step_cache", fromlist=["report"]).report(
+                    s.step_cache, tc, self.man.get("variant"))} if s.step_cache is not None else {}),
                 "expert_loads": models.reloads, "loras": [str(Path(str(x.get("path") if isinstance(x, dict) else x)).name)
                                                           for x in s.loras or []]}
         return frames, info
