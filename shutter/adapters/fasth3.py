@@ -142,6 +142,18 @@ class _Lease:
         return d if time.time() - float(d.get("heartbeat_at", 0)) <= cls.STALE_S else None
 
 
+def _sbd_reachable(sbgrant, timeout: float = 0.3) -> bool:
+    """Whether a Switchboard daemon answers a TCP connect within `timeout` (its address from sbgrant's own lookup)."""
+    import socket
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(sbgrant._host())
+        with socket.create_connection((u.hostname or "127.0.0.1", u.port or 80), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def _hold_grant(want_bytes: int, min_bytes: int):
     """A Switchboard grant for an adaptive run, or None. Never waits and never blocks the request: without sbd the
     client grants everything at once (fails open); a refusal or a busy broker just means no pins beyond the base."""
@@ -149,6 +161,8 @@ def _hold_grant(want_bytes: int, min_bytes: int):
         from shutter.core import sbgrant
     except Exception:
         return None
+    if not _sbd_reachable(sbgrant):      # no Switchboard here (most Macs): fail open at once, never wait on a socket
+        return sbgrant.Grant(None, offline=True, need_gb=round(want_bytes / GB, 1))
     try:
         g = sbgrant.hold("fasth3", app="shuttrr", need_gb=round(want_bytes / GB, 1), min_gb=round(min_bytes / GB, 1),
                          wait_s=0, note="adaptive")
