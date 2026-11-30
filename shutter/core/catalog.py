@@ -1519,7 +1519,7 @@ def resolve_variants(rows: list[dict[str, Any]], total_bytes: int, chip: Optiona
         e = CATALOG[pick["id"]]
         gen = next((c.get("gen_peak_gb") for c in e.get("checked_on") or [] if c.get("gen_peak_gb")), None)
         mac = f"your {gb} GB Mac" if gb else "this Mac"
-        pick["variant_reason"] = (f"Best for {mac}: {pick['size_bytes'] / GB:.0f} GB download"
+        pick["variant_reason"] = (f"Best for {mac}: {pick['size_bytes'] / GB:.1f} GB download"
                                   + (f", about {gen:.0f} GB while generating" if gen else "") + ".")
         for r in members:
             if r is pick:
@@ -1531,7 +1531,7 @@ def resolve_variants(rows: list[dict[str, Any]], total_bytes: int, chip: Optiona
                 if rule.get("min_ram_gb") and gb and gb < rule["min_ram_gb"]:
                     r["variant_reason"] = f"Meant for Macs with {rule['min_ram_gb']:.0f} GB or more."
                 else:
-                    r["variant_reason"] = f"Also runs here: {r['size_bytes'] / GB:.0f} GB download."
+                    r["variant_reason"] = f"Also runs here: {r['size_bytes'] / GB:.1f} GB download."
 
 
 def _existing_parent(p: Path) -> Path:
