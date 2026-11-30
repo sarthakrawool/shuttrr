@@ -252,10 +252,15 @@ def _block_strip(wrapped: bool) -> Callable[[str], str]:
 
 def load_streamed(build: Path, cfg: dict[str, Any], part: dict[str, Any], window: int,
                   loras: Optional[dict[str, list]] = None, nocache: bool = False,
-                  on_block: Optional[Callable[[int, int], None]] = None):
-    """A WanModel whose blocks are read from the SSD while it runs, `window` blocks in memory at a time."""
+                  on_block: Optional[Callable[[int, int], None]] = None, stream_io: str = "direct"):
+    """A WanModel whose blocks are read from the SSD while it runs, `window` blocks in memory at a time.
+
+    stream_io "direct" (default): SlotStreamer reads each block straight into reusable MLX buffers (no numpy copy on
+    the compute thread); "copy": the older BlockStreamer (numpy read + copy into MLX). Same bytes, same ops: the
+    output is bit-identical either way. Slot views are only valid inside `streamer.block(i)`; StreamedBlocks
+    evaluates the block output and clears the shell before leaving it."""
     mx, _ = _mx()
-    from shutter.core.stream import BlockStreamer, SafetensorsIndex, group_names_by_block
+    from shutter.core.stream import BlockStreamer, SafetensorsIndex, SlotStreamer, group_names_by_block
     from shutter.families.wan.model.dit import WanModel
     from shutter.families.wan.model.transformer import WanAttentionBlock
 
@@ -272,7 +277,10 @@ def load_streamed(build: Path, cfg: dict[str, Any], part: dict[str, Any], window
                               cross_attn_norm=cfg.get("cross_attn_norm", True), eps=1e-6)
     quantize_module(shell, part.get("quant"), prefix="blocks.0.")
     w = max(1, min(int(window), n))
-    streamer = BlockStreamer(index, groups, window=w, readahead=max(0, w - 1), cyclic=True, nocache=nocache)
+    if stream_io not in ("direct", "copy"):
+        raise ValueError(f"stream_io must be 'direct' or 'copy', not {stream_io!r}")
+    cls = SlotStreamer if stream_io == "direct" else BlockStreamer
+    streamer = cls(index, groups, window=w, readahead=max(0, w - 1), cyclic=True, nocache=nocache)
     blocks = StreamedBlocks(shell, streamer, n, loras=loras, on_block=on_block)
     object.__setattr__(trunk, "_streamed_blocks", blocks)
     # WanModel.__call__ iterates self.blocks: point it at the streamed sequence

@@ -158,11 +158,16 @@ def test_convert_and_streamed_equals_resident(tmp_path, bits, layout):
     x, ctx = _inputs(cfg)
     resident = L.load_resident(out, cfg, part)
     a = _forward(resident, cfg, x, ctx, cached_kv=True)
-    for window in (1, 2, 8):
-        streamed = L.load_streamed(out, cfg, part, window=window)
-        b = _forward(streamed, cfg, x, ctx, cached_kv=False)
-        streamed.blocks.close()
-        assert np.array_equal(a, b), f"window {window}: max diff {np.abs(a - b).max()}"
+    for io in ("direct", "copy"):
+        for window in (1, 2, 8):
+            streamed = L.load_streamed(out, cfg, part, window=window, stream_io=io)
+            assert type(streamed.blocks.streamer).__name__ == ("SlotStreamer" if io == "direct" else "BlockStreamer")
+            for _ in range(2):        # second call reuses slots already filled by other blocks
+                b = _forward(streamed, cfg, x, ctx, cached_kv=False)
+                assert np.array_equal(a, b), f"{io} window {window}: max diff {np.abs(a - b).max()}"
+            streamed.blocks.close()
+    with pytest.raises(ValueError):
+        L.load_streamed(out, cfg, part, window=2, stream_io="mmap")
 
 
 def test_converted_matches_reference_weights(tmp_path):
@@ -213,10 +218,14 @@ def test_runtime_lora_streamed_equals_resident(tmp_path, naming):
     L.apply_loras_resident(res, lora)
     a = _forward(res, cfg, x, ctx, True)
     assert not np.array_equal(a, plain)                       # the LoRA does something
-    st = L.load_streamed(out, cfg, part, window=2, loras=lora)
-    b = _forward(st, cfg, x, ctx, False)
-    st.blocks.close()
-    assert np.array_equal(a, b)
+    for io in ("direct", "copy"):
+        st = L.load_streamed(out, cfg, part, window=2, loras=lora, stream_io=io)
+        b = _forward(st, cfg, x, ctx, False)
+        st.blocks.loras = {}                                  # LoRA off on the same streamed model
+        c = _forward(st, cfg, x, ctx, False)
+        st.blocks.close()
+        assert np.array_equal(a, b), io
+        assert np.array_equal(c, plain), io
     L.apply_loras_resident(res, {})                           # switching LoRAs off restores the base model
     assert np.array_equal(_forward(res, cfg, x, ctx, True), plain)
 

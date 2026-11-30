@@ -102,8 +102,10 @@ class ModelSource:
     (so the guard admits every load and evicts idle models when memory is short)."""
 
     def __init__(self, build: Path, manifest: dict[str, Any], model_id: str, pool, rung: str, *,
-                 nocache: bool = False, on_block: Optional[Callable[[int, int], None]] = None):
+                 nocache: bool = False, on_block: Optional[Callable[[int, int], None]] = None,
+                 stream_io: str = "direct"):
         self.build, self.man, self.model_id, self.pool = Path(build), manifest, model_id, pool
+        self.stream_io = stream_io if stream_io in ("direct", "copy") else "direct"
         self.cfg = manifest["config"]
         self.rung = rung
         self.r = RUNGS[rung]
@@ -119,7 +121,9 @@ class ModelSource:
 
     def key(self, name: str) -> str:
         w = self.r["window"]
-        return f"wan/{self.model_id}/{name}/" + (f"stream{w}" if w else "resident")
+        # "copy" (the older reader) gets its own pool entry, so a held direct model is never reused for it
+        return f"wan/{self.model_id}/{name}/" + ((f"stream{w}" + ("-copy" if self.stream_io == "copy" else ""))
+                                                   if w else "resident")
 
     def size(self, name: str) -> int:
         p = self.man["parts"][name]
@@ -165,7 +169,7 @@ class ModelSource:
             self.reloads += 1
             if w:
                 m = L.load_streamed(self.build, self.cfg, part, window=w, nocache=self.nocache,
-                                    loras={}, on_block=self.on_block)
+                                    loras={}, on_block=self.on_block, stream_io=self.stream_io)
             else:
                 m = L.load_resident(self.build, self.cfg, part)
                 L.apply_loras_resident(m, {})        # LoRA slots (empty): LoRAs change per request, no reload
@@ -234,6 +238,7 @@ class WanPipeline:
         self.check_cancelled = check_cancelled
         self.meter = meter
         self.timings: dict[str, float] = {}
+        self.stream_stats: dict[str, Any] = {}
 
     def _mark(self, stage: str):
         if self.meter is not None:
@@ -460,6 +465,13 @@ class WanPipeline:
             emb_cache[name] = (emb, kv, rcs)
             return emb_cache[name]
 
+        stream0: dict[int, tuple[Any, dict]] = {}     # streamer id -> (streamer, stats before this request)
+
+        def note_stream(m):
+            b = getattr(m, "_streamed_blocks", None)
+            if b is not None and id(b.streamer) not in stream0:
+                stream0[id(b.streamer)] = (b.streamer, b.streamer.stats())
+
         t2 = time.time()
         self._mark("denoise")
         for i, tv in enumerate(timesteps):
@@ -468,6 +480,7 @@ class WanPipeline:
             if name not in emb_cache and models.current and models.current != name and models.r["one_expert"]:
                 emb_cache.pop(models.current, None)
             model = models.get(name)
+            note_stream(model)
             emb, kv, rcs = prepared(name, model)
             if blend:
                 tt = mask_tokens * tv
@@ -495,6 +508,18 @@ class WanPipeline:
             self.report(0.08 + 0.8 * (i + 1) / len(timesteps), f"denoising, step {i + 1} of {len(timesteps)}")
         self.timings["denoise_s"] = round(time.time() - t2, 1)
         self.timings["seconds_per_step"] = round((time.time() - t2) / max(1, len(timesteps)), 2)
+        self.stream_stats = {}
+        for st, before in stream0.values():          # this request's share of each streamer's counters
+            now = st.stats()
+            for k, v in now.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and not k.endswith("_peak"):
+                    self.stream_stats[k] = self.stream_stats.get(k, 0) + v - before.get(k, 0)
+                elif k.endswith("_peak"):
+                    self.stream_stats[k] = max(self.stream_stats.get(k, 0), v)
+            self.stream_stats["io"] = "direct" if type(st).__name__ == "SlotStreamer" else "copy"
+        for k in ("read_seconds", "wait_seconds", "convert_seconds"):
+            if k in self.stream_stats:
+                self.stream_stats[k] = round(self.stream_stats[k], 3)
         emb_cache.clear()
         # drop this frame's references too, or the DiT (and its cross K/V) outlive finish() and stay in memory
         # through the decode at the steps that free it
@@ -511,6 +536,7 @@ class WanPipeline:
         info = {"size": [s.width, s.height], "frames": int(frames.shape[0]), "steps": s.steps,
                 "guidance": list(gs) if isinstance(gs, tuple) else gs, "shift": s.shift, "seed": s.seed,
                 "scheduler": s.scheduler, "notes": s.notes, "timings": dict(self.timings),
+                **({"stream": dict(self.stream_stats)} if self.stream_stats else {}),
                 "expert_loads": models.reloads, "loras": [str(Path(str(x.get("path") if isinstance(x, dict) else x)).name)
                                                           for x in s.loras or []]}
         return frames, info
