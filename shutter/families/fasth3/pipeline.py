@@ -317,6 +317,7 @@ class FastH3Pipeline:
         self.stream_precision = "bf16" if self.stream_c is not self.dit_c else "8-bit"
         q4 = self.dir / "transformer-q4"
         self.has_q4 = (q4 / "model.safetensors.index.json").exists()
+        self.has_w8 = (self.dir / "transformer-w8" / "model.safetensors.index.json").exists()
         self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()))
         self.contract = json.loads((self.dir / "fastvideo_inference.json").read_text())
         self.n_blocks = len({int(m.group(1)) for n in self.dit_c.weight_map for m in [_BLOCK.match(n)] if m})
@@ -334,7 +335,9 @@ class FastH3Pipeline:
 
     def use_stream_precision(self, which: str) -> None:
         """Streaming reads "bf16" (released stack), "8-bit" (transformer/) or "4-bit" (transformer-q4/, low memory)."""
-        if which == "4-bit" and self.has_q4:
+        if which == "w8a8" and self.has_w8:
+            self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-w8"), "w8a8"
+        elif which == "4-bit" and self.has_q4:
             self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-q4"), "4-bit"
         elif which == "8-bit":
             self.stream_c, self.stream_precision = self.dit_c, "8-bit"
@@ -428,7 +431,7 @@ class FastH3Pipeline:
         import mlx.nn as nn
         from mlx.utils import tree_flatten, tree_unflatten
         from shutter.core.stream import SlotStreamer, group_names_by_block
-        from shutter.families.fasth3.model import Block
+        from shutter.families.fasth3.model import Block, use_w8
         index = self.stream_c.tensor_index()
         groups, _ = group_names_by_block(index.names(), pattern=r"^(transformer_blocks)\.(\d+)\.")
         streamer = SlotStreamer(index, groups, window=window, readahead=max(1, window - 1), cyclic=True,
@@ -443,6 +446,7 @@ class FastH3Pipeline:
             if sh is None:
                 sh = Block(pipe.cfg)
                 nn.quantize(sh, class_predicate=lambda path, m: W.stored_quant(local, path, m))
+                use_w8(sh, local)
                 holder["shell"] = sh
                 if pipe.lora_hook is not None:
                     pipe.lora_hook(sh, None)
@@ -479,7 +483,7 @@ class FastH3Pipeline:
         from mlx.utils import tree_flatten, tree_unflatten
         from shutter.core import adaptive as A
         from shutter.core.stream import group_names_by_block
-        from shutter.families.fasth3.model import Block
+        from shutter.families.fasth3.model import Block, use_w8
         index = self.stream_c.tensor_index()
         groups, _ = group_names_by_block(index.names(), pattern=r"^(transformer_blocks)\.(\d+)\.")
         index.set_nocache(True)
@@ -501,6 +505,7 @@ class FastH3Pipeline:
             if sh is None:
                 sh = Block(pipe.cfg)
                 nn.quantize(sh, class_predicate=lambda path, m: W.stored_quant(local, path, m))
+                use_w8(sh, local)
                 holder["shell"] = sh
                 if pipe.lora_hook is not None:
                     pipe.lora_hook(sh, None)

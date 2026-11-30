@@ -65,8 +65,16 @@ KEEP_8BIT_IN_Q4 = (".adaln_proj.linear.weight", ".attn.to_gate_compress.weight",
 
 
 def quantize_tensor(name: str, t, bits: int = QUANT_BITS):
-    """{name: tensor} as stored in the build."""
+    """{name: tensor} as stored in the build. bits 8 / 4: MLX affine (group 64); bits "w8": int8 symmetric per output
+    channel (`.weight` int8 + `.w8scale` float32) for the W8A8 tensor-unit path, the modulation stays affine 8-bit."""
     import mlx.core as mx
+    if bits == "w8" and name.endswith(QUANTIZED) and not name.endswith(".adaln_proj.linear.weight"):
+        from shutter.families.fasth3 import w8a8
+        q, sc = w8a8.quantize_weight(t)
+        base = name[: -len(".weight")]
+        return {f"{base}.weight": q, f"{base}.w8scale": sc}
+    if bits == "w8":
+        bits = 8
     if name.endswith(QUANTIZED) or name in QUANTIZED_TOP:
         w = t.astype(mx.bfloat16)
         b_ = 8 if bits == 4 and (name.endswith(KEEP_8BIT_IN_Q4) or name in KEEP_8BIT_IN_Q4) else bits
@@ -78,7 +86,7 @@ def quantize_tensor(name: str, t, bits: int = QUANT_BITS):
     return {name: t}
 
 
-def convert_transformer(src: Path, out: Path, log=print, bits: int = QUANT_BITS) -> dict:
+def convert_transformer(src: Path, out: Path, log=print, bits=QUANT_BITS) -> dict:
     import mlx.core as mx
     name = "diffusion_pytorch_model.safetensors.index.json"
     if not (src / name).exists():

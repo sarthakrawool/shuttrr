@@ -387,6 +387,8 @@ class FastH3Adapter(H3ImageAdapter):
                               check_cancelled=ctx.check_cancelled, meter=meter)
         p = req.params or {}
         prec = str(p.get("stream_precision") or self._opt("stream_precision", None) or "auto")
+        if _truthy(p.get("w8a8", False)):
+            prec = "w8a8"             # experimental: int8 weights x int8 rows on the tensor units (transformer-w8/)
         if prec == "auto":            # 4-bit streaming on Macs under 32 GB when the build has it (pipeline.has_q4)
             total = int(self.total_bytes(req, ctx) or 0)
             prec = "4-bit" if pipe.has_q4 and 0 < total < 32 * GB else ""

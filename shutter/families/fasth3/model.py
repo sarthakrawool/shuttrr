@@ -60,6 +60,8 @@ class Config:
 
 
 def compute_dtype(layer) -> mx.Dtype:
+    if hasattr(layer, "w8scale"):                  # W8A8 layer: takes bf16, quantizes rows itself
+        return mx.bfloat16
     scales = getattr(layer, "scales", None)
     if scales is not None:
         return scales.dtype
@@ -67,6 +69,31 @@ def compute_dtype(layer) -> mx.Dtype:
     if base is not None and not hasattr(layer, "weight"):
         return compute_dtype(base)
     return layer.weight.dtype
+
+
+class W8Linear(nn.Module):
+    """int8 weight (per output channel scale `w8scale`) x int8 rows on the tensor units (w8a8.linear)."""
+
+    def __init__(self, i: int, o: int):
+        super().__init__()
+        self.weight = mx.zeros((o, i), dtype=mx.int8)
+        self.w8scale = mx.zeros((o,), dtype=mx.float32)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        from shutter.families.fasth3 import w8a8
+        return w8a8.linear(x, self.weight, self.w8scale)
+
+
+def use_w8(module: nn.Module, tensors: dict) -> None:
+    """Swap every nn.Linear whose `<path>.w8scale` is in `tensors` for a W8Linear of the same shape."""
+    from mlx.utils import tree_unflatten
+    swaps = []
+    for name, m in module.named_modules():
+        if type(m) is nn.Linear and f"{name}.w8scale" in tensors:
+            o, i = m.weight.shape
+            swaps.append((name, W8Linear(i, o)))
+    if swaps:
+        module.update_modules(tree_unflatten(swaps))
 
 
 def lin(layer, x: mx.array) -> mx.array:
