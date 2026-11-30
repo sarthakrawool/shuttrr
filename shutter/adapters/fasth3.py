@@ -71,121 +71,6 @@ def _protected_running() -> bool:
     return any(n.startswith(p) for n in names for p in PROTECTED_NAMES)
 
 
-class _Lease:
-    """`<shutter home>/leases/<family>.json` while a request of this family runs, from the start of `run` (loading)
-    through the decode: {pid, job_id, rung, started_at, heartbeat_at}, rewritten atomically every 5 s by a thread.
-    Deleted when the request ends (also on error or cancel, and at interpreter exit); after a crash the heartbeat stops,
-    and readers count a lease whose heartbeat is older than 15 s as inactive. Other tools read it (the guard that
-    keeps Inkling from loading while FastH3 runs); Shuttrr itself never blocks or unloads anything because of it."""
-
-    HEARTBEAT_S = 5.0
-    STALE_S = 15.0
-
-    def __init__(self, family: str, job_id: str, rung: str = ""):
-        import atexit
-        import os
-        import threading
-        home = Path(os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser()
-        self.path: Optional[Path] = home / "leases" / f"{family}.json"
-        self.data = {"family": family, "pid": os.getpid(), "job_id": job_id, "rung": rung,
-                     "started_at": time.time(), "heartbeat_at": time.time()}
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._write()
-        self._t = threading.Thread(target=self._beat, name="shutter-lease", daemon=True)
-        self._t.start()
-        atexit.register(self.release)
-
-    def _write(self) -> None:
-        import json
-        import os
-        with self._lock:
-            if self.path is None:
-                return
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                self.data["heartbeat_at"] = time.time()
-                tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(self.data))
-                os.replace(tmp, self.path)
-            except OSError:
-                pass
-
-    def set(self, **kw) -> None:
-        self.data.update(kw)
-        self._write()
-
-    def _beat(self) -> None:
-        while not self._stop.wait(self.HEARTBEAT_S):
-            self._write()
-
-    def release(self) -> None:
-        self._stop.set()
-        with self._lock:
-            if self.path is not None:
-                try:
-                    self.path.unlink()
-                except OSError:
-                    pass
-                self.path = None
-
-    @classmethod
-    def active(cls, family: str = "fasth3", home: Optional[str] = None) -> Optional[dict]:
-        """The live lease, or None (no file, unreadable, or heartbeat older than STALE_S)."""
-        import json
-        import os
-        p = Path(home or os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser() / "leases" / f"{family}.json"
-        try:
-            d = json.loads(p.read_text())
-        except (OSError, ValueError):
-            return None
-        return d if time.time() - float(d.get("heartbeat_at", 0)) <= cls.STALE_S else None
-
-
-def _sbd_reachable(sbgrant, timeout: float = 0.3) -> bool:
-    """Whether a Switchboard daemon answers a TCP connect within `timeout` (its address from sbgrant's own lookup)."""
-    import socket
-    from urllib.parse import urlparse
-    try:
-        u = urlparse(sbgrant._host())
-        with socket.create_connection((u.hostname or "127.0.0.1", u.port or 80), timeout=timeout):
-            return True
-    except (OSError, ValueError):
-        return False
-
-
-def _hold_grant(want_bytes: int, min_bytes: int):
-    """A Switchboard grant for an adaptive run, or None. Never waits and never blocks the request: without sbd the
-    client grants everything at once (fails open); a refusal or a busy broker just means no pins beyond the base."""
-    try:
-        from shutter.core import sbgrant
-    except Exception:
-        return None
-    if not _sbd_reachable(sbgrant):      # no Switchboard here (most Macs): fail open at once, never wait on a socket
-        return sbgrant.Grant(None, offline=True, need_gb=round(want_bytes / GB, 1))
-    try:
-        g = sbgrant.hold("fasth3", app="shuttrr", need_gb=round(want_bytes / GB, 1), min_gb=round(min_bytes / GB, 1),
-                         wait_s=0, note="adaptive")
-    except Exception:
-        return _NoGrowth(min_bytes)
-    if not g.offline:
-        g.__enter__()                     # heartbeat thread
-    return g
-
-
-class _NoGrowth:
-    """Stands in for a grant the broker would not give now: Adaptive keeps to its base (no pins)."""
-
-    def __init__(self, base_bytes: int):
-        self.base = base_bytes / GB
-
-    def resize(self, want_gb: float) -> float:
-        return self.base
-
-    def release(self) -> None:
-        pass
-
-
 class FastH3Adapter(H3ImageAdapter):
     family = "fasth3"
     kind = "video"
@@ -371,13 +256,9 @@ class FastH3Adapter(H3ImageAdapter):
         from shutter.families.zimage.pipeline import Meter
         req = job.request
         t0 = time.time()
-        lease = _Lease("fasth3", job.id)
-        try:
-            return self._run(job, ctx, req, t0, lease)
-        finally:
-            lease.release()
+        return self._run(job, ctx, req, t0)
 
-    def _run(self, job: Job, ctx: RunContext, req, t0: float, lease: "_Lease") -> dict[str, Any]:
+    def _run(self, job: Job, ctx: RunContext, req, t0: float) -> dict[str, Any]:
         import mlx.core as mx
 
         from shutter.families.fasth3.pipeline import FastH3Pipeline
@@ -428,16 +309,6 @@ class FastH3Adapter(H3ImageAdapter):
             needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2)
             pipe.adaptive_pending = int(needs.denoise)
             pipe.adaptive_protected = _protected_running
-            base = int(pick["estimates"]["adaptive"].peak)
-            unit = int(self.parts().get("stream_block") or self.parts()["dit_block"])
-            total = int(self.total_bytes(req, ctx) or 0)
-            want = base + int(self.parts()["dit_blocks"]) * unit
-            if total:
-                want = min(want, int(total * 0.85))
-            pipe.adaptive_base = base
-            grant = _hold_grant(want, base)
-            pipe.adaptive_grant = grant
-            lease.set(need_gb=round(want / GB, 1), min_gb=round(base / GB, 1))
         sw = p.get("stream_window") or self._opt("stream_window", None)
         if sw:
             pipe.stream_window = max(1, min(16, int(sw)))
@@ -445,15 +316,7 @@ class FastH3Adapter(H3ImageAdapter):
             from shutter.families.fasth3 import lora as FL
             pipe.lora_hook = FL.hook(s.loras, pipe.cfg)
             s.notes.extend(pipe.lora_hook.notes)
-        lease.set(rung=rid)
-        if rid != "adaptive":
-            est = int(pick["estimates"][rid].peak)
-            lease.set(need_gb=round(est / GB, 1), min_gb=round(int(pick["estimates"]["stream_tight"].peak) / GB, 1))
-        try:
-            res = pipe.generate(s, rid, out_path)
-        finally:
-            if pipe.adaptive_grant is not None:
-                pipe.adaptive_grant.release()
+        res = pipe.generate(s, rid, out_path)
         summ = meter.summary()
         ctx.report(1.0, "done")
         steps = res.get("step_s") or []

@@ -330,10 +330,8 @@ class FastH3Pipeline:
         self.adaptive_protected = None        # callable -> bool: a protected service (oMLX, Inkling) runs
         self.adaptive_pending = 0             # denoise working memory not yet allocated when the stack starts
         self.adaptive_summary: dict[str, Any] = {}
-        self.adaptive_grant = None            # Switchboard grant (resize(gb) -> gb) or None
         self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
         self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
-        self.adaptive_base = 0                # bytes the request needs without pins (grant = base + pins)
 
     @staticmethod
     def _stack_precision(folder: Path) -> str:
@@ -507,7 +505,7 @@ class FastH3Pipeline:
             cfg.wired_limit_bytes = A.wired_limit_bytes(probe if isinstance(probe, A.FastMacProbe) else None)
         ctl = A.AdaptiveController(unit, unit, len(groups), config=cfg, probe=probe,
                                    pending_bytes=self.adaptive_pending, protected=self.adaptive_protected,
-                                   log_path=self.adaptive_log, grant=self.adaptive_grant, base_bytes=self.adaptive_base)
+                                   log_path=self.adaptive_log)
         empty = mx.zeros((0,), dtype=mx.float32)
         pipe = self
         holder: dict[str, Any] = {}

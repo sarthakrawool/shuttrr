@@ -218,25 +218,6 @@ def test_resolve_adaptive_mode():
     assert normalize_mode("Adaptive") == "adaptive" and rung_id("adaptive", 0.5) == "adaptive"
 
 
-# ---------------------------------------------------------------- lease
-
-def test_lease_lifecycle(tmp_path, monkeypatch):
-    monkeypatch.setenv("SHUTTER_HOME", str(tmp_path))
-    from shutter.adapters.fasth3 import _Lease
-    lease = _Lease("fasth3", "job1")
-    d = _Lease.active("fasth3")
-    assert d and d["pid"] == os.getpid() and d["job_id"] == "job1" and d["started_at"] <= d["heartbeat_at"]
-    lease.set(rung="adaptive")
-    assert _Lease.active("fasth3")["rung"] == "adaptive"
-    lease.release()
-    assert _Lease.active("fasth3") is None and not (tmp_path / "leases" / "fasth3.json").exists()
-    # a crashed run leaves a file whose heartbeat stops: stale after 15 s
-    p = tmp_path / "leases" / "fasth3.json"
-    p.write_text(json.dumps({"pid": 1, "job_id": "x", "started_at": time.time() - 60,
-                             "heartbeat_at": time.time() - 16}))
-    assert _Lease.active("fasth3") is None
-
-
 # ---------------------------------------------------------------- streaming with pins (MLX)
 
 mx = pytest.importorskip("mlx.core")
@@ -342,46 +323,6 @@ def test_adaptive_streamer_window_changes(tmp_path):
     assert st["misses"] + st["hits"] == 7
 
 
-class FakeGrant:
-    def __init__(self, cap_gb):
-        self.cap = cap_gb
-        self.asked = []
-
-    def resize(self, want_gb):
-        self.asked.append(want_gb)
-        return min(want_gb, self.cap)
-
-
-def test_grant_caps_pins_and_is_returned_on_shrink():
-    clk = Clock()
-    g = FakeGrant(cap_gb=8 + 3 * 1.37 + 0.01)       # base 8 GB + room for 3 pins
-    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=clk, grant=g,
-                           base_bytes=8 * GB)
-    assert c.start(R(40)).units == 3                 # memory for ~25, the broker allows 3
-    clk.t = 1
-    c.tick(R(40))
-    clk.t = 5
-    assert c.tick(R(40)).action != "grow" and c.units == 3
-    clk.t = 6
-    c.tick(R(2))                                     # memory gone: shrink, and tell the broker
-    assert c.units < 3 and g.asked[-1] == pytest.approx(round((8 * GB + c.units * UNIT) / GB, 2))
-
-
-def test_no_growth_grant_keeps_base(monkeypatch):
-    from shutter.adapters.fasth3 import _NoGrowth
-    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=Clock(),
-                           grant=_NoGrowth(8 * GB), base_bytes=8 * GB)
-    assert c.start(R(40)).units == 0
-
-
-def test_hold_grant_fails_open_without_sbd(monkeypatch):
-    monkeypatch.setenv("SB_HOST", "http://127.0.0.1:1")      # nothing listens there
-    from shutter.adapters.fasth3 import _hold_grant
-    g = _hold_grant(40 * GB, 8 * GB)
-    assert g is not None and g.offline and g.resize(20) == 20
-    g.release()
-
-
 def test_compressor_growth_holds_then_sheds():
     clk = Clock()
     c = ctl(clk)
@@ -401,24 +342,24 @@ def test_compressor_growth_holds_then_sheds():
     assert p.action == "shrink" and p.units < u
 
 
-@pytest.mark.parametrize("host", ["http://127.0.0.1:1", "http://10.255.255.1:7171"])   # refused / silently dropped
-def test_no_switchboard_fails_open_fast_and_adaptive_still_moves(monkeypatch, host):
-    """Switchboard not installed: no sbd, no socket. The grant must come back offline at once (no 30 s HTTP wait) and
-    Adaptive must still grow and shrink by free memory alone."""
-    monkeypatch.setenv("SB_HOST", host)
-    from shutter.adapters.fasth3 import _hold_grant
-    t0 = time.time()
-    g = _hold_grant(40 * GB, 8 * GB)
-    assert time.time() - t0 < 1.5
-    assert g is not None and g.offline
+def test_adaptive_grows_and_shrinks_by_free_memory_alone():
+    """Adaptive decides only from the Mac's own free memory: sized at start by what is free, grows while room stays,
+    sheds when it is gone. No memory broker, no lease file."""
     clk = Clock()
-    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=clk, grant=g,
-                           base_bytes=8 * GB)
-    assert c.start(R(3 + 1.5 + 4 * 1.37 + 0.1)).units == 4      # sized by free memory, not by a broker
+    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=clk)
+    assert c.start(R(3 + 1.5 + 4 * 1.37 + 0.1)).units == 4      # sized by free memory
     clk.t = 1
     c.tick(R(30))
     clk.t = 5
     assert c.tick(R(30)).action == "grow"
     clk.t = 6
     assert c.tick(R(1)).action == "shrink"
-    g.release()
+
+
+def test_fasth3_writes_no_lease_and_asks_no_broker(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHUTTER_HOME", str(tmp_path))
+    import shutter.adapters.fasth3 as F
+    assert not any(hasattr(F, n) for n in ("_Lease", "_hold_grant", "_sbd_reachable", "_NoGrowth"))
+    import importlib.util
+    assert importlib.util.find_spec("shutter.core.sbgrant") is None
+    assert not (tmp_path / "leases").exists()
