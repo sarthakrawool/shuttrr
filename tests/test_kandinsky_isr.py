@@ -4,6 +4,7 @@ installed) parity of the MLX DiT with the upstream PyTorch model."""
 from __future__ import annotations
 
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import pytest
 
 from shutter.families.kandinsky_isr import pipeline as P
 
-UPSTREAM_SRC = Path("/Users/sarthakrawool/Documents/Agency/shutter-ref/sync/kandinsky-sr/src/kandinsky-image-sr/src")
+UPSTREAM_SRC = Path(os.environ.get("KANDINSKY_ISR_UPSTREAM_SRC", "/nonexistent/kandinsky-image-sr/src"))
 
 
 def test_tile_positions_cover_and_end_flush():
