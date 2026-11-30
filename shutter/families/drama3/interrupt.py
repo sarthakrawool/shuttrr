@@ -1,4 +1,4 @@
-"""Cancel points inside Drama 3's long work (Shuttrr 0.3.8, branch imagination-studio-bridge).
+"""Cancel points inside Drama 3's long work (Shuttrr 0.3.8).
 
 The adapter sets `CHECK` to the running request's check_cancelled() for the length of a run (load included). The
 model load polls after every backbone layer (the streamed load reads each layer's experts from the SSD), the decode
