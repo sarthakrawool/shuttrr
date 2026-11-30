@@ -155,6 +155,8 @@ impl Engine {
             headroom_auto: cfg.headroom_bytes().is_none(),
             swap_growth_bytes: cfg.swap_growth_bytes(),
             max_fraction: cfg.max_fraction,
+            protected_refuse: cfg.protected_refuse,
+            protected_margin_bytes: cfg.protected_margin_bytes(),
         };
         let busy_re = match &cfg.busy_process_pattern {
             Some(p) => Some(Regex::new(p).map_err(|e| format!("busy_process_pattern: {e}"))?),
@@ -731,7 +733,7 @@ impl Engine {
                 "headroom_bytes": headroom,
                 "headroom_auto": self.guard.headroom_auto,
                 "swap_growth_bytes": self.guard.swap_growth_bytes,
-                "protected": protected.iter().map(|p| json!({"name": p["name"], "busy": p["busy"]})).collect::<Vec<_>>(),
+                "protected": protected.iter().map(|p| json!({"name": p["name"], "busy": p["busy"], "running": p["running"]})).collect::<Vec<_>>(),
             },
             "pool": {"total_bytes": total_bytes, "entries": entries},
             "queue": {
@@ -849,7 +851,7 @@ impl Engine {
             "free_for_models": free, "max_job_bytes": cap, "swap": swap, "pressure": pressure,
             "held": sum(None), "resident_bytes": sum(Some("resident")), "streamed_bytes": sum(Some("streamed")),
             "components": comps,
-            "protected": protected.iter().map(|p| json!({"name": p["name"], "busy": p["busy"]})).collect::<Vec<_>>(),
+            "protected": protected.iter().map(|p| json!({"name": p["name"], "busy": p["busy"], "running": p["running"]})).collect::<Vec<_>>(),
         });
         if let Some(e) = error {
             out["error"] = json!(e);

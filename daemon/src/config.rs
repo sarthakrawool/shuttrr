@@ -36,6 +36,8 @@ pub struct Config {
     pub omlx_timeout_s: f64,
     pub protected_process_pattern: Option<String>,
     pub protected_process_min_gb: f64,
+    pub protected_refuse: bool,
+    pub protected_margin_gb: f64,
     pub api_key: Option<String>,
     pub dummy_model: bool,
     pub models: Map<String, Value>,
@@ -98,6 +100,8 @@ impl Config {
             omlx_timeout_s: 1.5,
             protected_process_pattern: Some("omlx|splash|strata".into()),
             protected_process_min_gb: 20.0,
+            protected_refuse: false,
+            protected_margin_gb: 2.0,
             api_key: None,
             dummy_model: true,
             models: Map::new(),
@@ -268,6 +272,8 @@ impl Config {
         num!("omlx_timeout_s", c.omlx_timeout_s);
         opt_str!("protected_process_pattern", c.protected_process_pattern);
         num!("protected_process_min_gb", c.protected_process_min_gb);
+        num!("protected_margin_gb", c.protected_margin_gb);
+        boolean!("protected_refuse", c.protected_refuse);
         opt_str!("api_key", c.api_key);
         boolean!("dummy_model", c.dummy_model);
         match m.get("models") {
@@ -332,6 +338,10 @@ impl Config {
         // 1024 was the default 0.2.3 - 0.2.14 wrote into config.json; 0.3.0 reads it as the new 256 MB default
         let mb = if self.swap_growth_mb == 1024.0 { 256.0 } else { self.swap_growth_mb };
         (mb.max(0.0) * crate::util::MIB) as u64
+    }
+
+    pub fn protected_margin_bytes(&self) -> u64 {
+        (self.protected_margin_gb.max(0.0) * crate::util::GB) as u64
     }
 
     pub fn protected_process_min_bytes(&self) -> u64 {

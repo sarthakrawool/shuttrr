@@ -740,14 +740,33 @@ def admission_budget(sample: MemorySample, headroom_bytes: int = 0) -> int:
     return max(0, int(sample.available) - max(0, int(headroom_bytes or 0)))
 
 
+def careful_budget(sample: MemorySample, headroom_bytes: int = 0, margin_bytes: int = 0,
+                   inactive_share: float = 0.5) -> int:
+    """What a request may use while a protected app (a local LLM server) is running: only memory macOS can hand over
+    without touching that app or swap: free + speculative + purgeable + half of the inactive pages. Active file-backed
+    pages are not counted (a server that maps its model from the SSD would have to read it back), nor the other half of
+    inactive (it is often the server's own recently used memory). Minus the user's headroom and `margin_bytes` (room
+    for the app to grow, e.g. its KV cache). Falls back to `available` when the platform gives no breakdown."""
+    if sample.free is None:
+        base = int(sample.available)
+    else:
+        base = (int(sample.free) + int(sample.speculative or 0) + int(sample.purgeable or 0)
+                + int(inactive_share * int(sample.inactive or 0)))
+        base = min(base, int(sample.available))
+    return max(0, base - max(0, int(headroom_bytes or 0)) - max(0, int(margin_bytes or 0)))
+
+
 class MemoryGuard:
     """Admission control. check() refuses when (in this order):
 
-    1. a protected service is busy;
+    1. `protected_refuse` is on and a protected service is busy (the pre-0.4.0 rule, now opt-in: it made every job
+       wait beside a local LLM server holding more than `protected_process_min_gb`, even with plenty of room);
     2. macOS reports *critical* memory pressure ("warn" is fine: a busy Mac sits there often);
     3. `max_fraction` is set and need > max_fraction * total;
-    4. need > available (what macOS can give now: free + reclaimable). There is no fixed reserve:
-       `headroom_bytes` is 0 unless the user sets `headroom_gb` themselves.
+    4. need > the budget: `available` (free + reclaimable) minus the user's headroom; while a protected service is
+       running, the careful budget instead (careful_budget: no file cache, half of inactive, minus
+       `protected_margin_bytes`), so a job never pushes the running server, or anything else, into swap.
+       There is no fixed reserve: `headroom_bytes` is 0 unless the user sets `headroom_gb` themselves.
 
     While a request runs, a `Watchdog` (watch_step) decides when to free caches and when to stop.
     """
@@ -760,9 +779,13 @@ class MemoryGuard:
         swap_growth_bytes: int = 1 * GiB,
         max_fraction: Optional[float] = None,
         grace_s: float = 10.0,
+        protected_refuse: bool = False,
+        protected_margin_bytes: int = 2 * GiB,
     ):
         self.probe = probe
         self.protected = list(protected)
+        self.protected_refuse = bool(protected_refuse)
+        self.protected_margin_bytes = int(protected_margin_bytes)
         self.headroom_bytes = int(headroom_bytes)
         self.swap_growth_bytes = int(swap_growth_bytes)
         self.max_fraction = max_fraction
@@ -803,9 +826,9 @@ class MemoryGuard:
             self.last_decision = d
             return d
 
-        reason = self._protected_reason()
-        if reason:
-            return done(False, reason)
+        running = self._protected_reason()
+        if running and self.protected_refuse:
+            return done(False, running)
         if s.pressure == PRESSURE_CRITICAL:
             return done(
                 False,
@@ -819,8 +842,15 @@ class MemoryGuard:
                 f"{self.max_fraction:.0%} limit of this Mac's {fmt_gb(s.total)} "
                 f"({fmt_gb(cap)}).",
             )
-        budget = admission_budget(s, self.headroom_bytes)
-        extra = f" (after the {fmt_gb(self.headroom_bytes)} headroom you set)" if self.headroom_bytes else ""
+        if running:
+            budget = careful_budget(s, self.headroom_bytes, self.protected_margin_bytes)
+            who = running.split(" is using ")[0] if " is using " in running else "a protected app"
+            extra = (f" (memory {who} is not using, keeping {fmt_gb(self.protected_margin_bytes)} more free next to "
+                     f"it" + (f", after the {fmt_gb(self.headroom_bytes)} headroom you set" if self.headroom_bytes
+                              else "") + ")")
+        else:
+            budget = admission_budget(s, self.headroom_bytes)
+            extra = f" (after the {fmt_gb(self.headroom_bytes)} headroom you set)" if self.headroom_bytes else ""
         if need_bytes > budget and not self.admit_any:
             n, b = fmt_gb(need_bytes), fmt_gb(budget)
             if n == b:
@@ -880,7 +910,9 @@ class MemoryGuard:
                 setattr(svc, "last_error", f"busy() raised {e!r}")
             services.append({
                 "name": getattr(svc, "name", type(svc).__name__),
-                "busy": reason,
+                # "busy" blocks jobs only with protected_refuse; otherwise the app is just "running" (careful budget)
+                "busy": reason if self.protected_refuse else None,
+                "running": reason,
                 "last_error": getattr(svc, "last_error", None),
             })
         return {
@@ -1034,6 +1066,7 @@ class GpuLock:
 
 
 __all__ = [
+    "careful_budget",
     "MemorySample", "SystemProbe", "MacProbe", "LinuxProbe", "FakeProbe", "default_probe",
     "parse_vm_stat", "parse_swapusage", "parse_pressure_level", "parse_meminfo", "parse_ps",
     "ProtectedService", "OmlxService", "ProcessRssService",

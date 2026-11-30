@@ -367,7 +367,7 @@ fn system_text(sy: &Value) -> String {
         ),
     ];
     for p in sy["guard"]["protected"].as_array().cloned().unwrap_or_default() {
-        lines.push(format!("protect  {}: {}", s(&p, "name"), p["busy"].as_str().unwrap_or("idle")));
+        lines.push(format!("protect  {}: {}", s(&p, "name"), p["busy"].as_str().or(p["running"].as_str().map(|_| "running (careful memory budget)")).unwrap_or("idle")));
     }
     let n = |k: &str| q[k].as_i64().unwrap_or(0);
     lines.push(format!(

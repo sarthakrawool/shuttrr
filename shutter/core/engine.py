@@ -421,7 +421,9 @@ class Engine:
         self.guard = MemoryGuard(self.probe, protected=list(protected),
                                  headroom_bytes=headroom,
                                  swap_growth_bytes=self.config.swap_growth_bytes,
-                                 max_fraction=self.config.max_fraction)
+                                 max_fraction=self.config.max_fraction,
+                                 protected_refuse=bool(getattr(self.config, 'protected_refuse', False)),
+                                 protected_margin_bytes=self.config.protected_margin_bytes)
         self.pool = ModelPool(self.guard, on_event=self.bus.publish, clock=clock)
         self.cache = ContentCache(self.config.cache_dir, self.config.cache_max_bytes)
         self.registry = registry or Registry(self.config)
@@ -1009,7 +1011,7 @@ class Engine:
                 "headroom_bytes": self.guard.headroom_bytes,
                 "headroom_auto": self.headroom_auto,
                 "swap_growth_bytes": self.guard.swap_growth_bytes,
-                "protected": [{"name": p["name"], "busy": p["busy"]} for p in snap["protected"]],
+                "protected": [{"name": p["name"], "busy": p["busy"], "running": p.get("running")} for p in snap["protected"]],
             },
             "pool": {
                 "total_bytes": pool["total_bytes"],
@@ -1088,7 +1090,7 @@ class Engine:
             "resident_bytes": sum(c["size_bytes"] for c in comps if c["residency"] == "resident"),
             "streamed_bytes": sum(c["size_bytes"] for c in comps if c["residency"] == "streamed"),
             "components": comps,
-            "protected": [{"name": p["name"], "busy": p["busy"]} for p in snap["protected"]],
+            "protected": [{"name": p["name"], "busy": p["busy"], "running": p.get("running")} for p in snap["protected"]],
         }
         if model:
             out["model"] = self._model_fit(model, request or {}, free, comps)

@@ -157,7 +157,9 @@ class Worker:
         self.guard = MemoryGuard(self.probe, protected=list(protected),
                                  headroom_bytes=self.config.headroom_bytes,
                                  swap_growth_bytes=self.config.swap_growth_bytes,
-                                 max_fraction=self.config.max_fraction)
+                                 max_fraction=self.config.max_fraction,
+                                 protected_refuse=bool(getattr(self.config, 'protected_refuse', False)),
+                                 protected_margin_bytes=self.config.protected_margin_bytes)
         self.pool = ModelPool(self.guard, on_event=self._on_pool_event)
         self.cache = ContentCache(self.config.cache_dir, self.config.cache_max_bytes)
         self.registry = Registry(self.config)

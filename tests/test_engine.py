@@ -210,14 +210,24 @@ def test_refusal_frees_unneeded_pool_entries(tmp_path, engines):
 def test_protected_service_blocks_and_unblocks(tmp_path, engines):
     svc = Busy()
     svc.reason = "oMLX has a model loaded (flash)"
-    eng = make_engine(tmp_path, protected=[svc])
+    eng = make_engine(tmp_path, protected=[svc], protected_refuse=True)      # the opt-in pre-0.4.0 rule
     engines.append(eng)
     job = eng.submit(req())
     wait_until(lambda: eng.get(job.id).state == JobState.WAITING_MEMORY)
     assert eng.get(job.id).message == svc.reason
-    assert eng.system()["guard"]["protected"] == [{"name": "oMLX", "busy": svc.reason}]
+    assert eng.system()["guard"]["protected"] == [{"name": "oMLX", "busy": svc.reason, "running": svc.reason}]
     svc.reason = None
     wait_until(lambda: eng.get(job.id).state == JobState.DONE)
+
+
+def test_running_protected_app_does_not_block_by_default(tmp_path, engines):
+    svc = Busy()
+    svc.reason = "splash is using 29.0 GB of memory"
+    eng = make_engine(tmp_path, protected=[svc])
+    engines.append(eng)
+    job = eng.submit(req())
+    wait_until(lambda: eng.get(job.id).state == JobState.DONE)
+    assert eng.system()["guard"]["protected"] == [{"name": "oMLX", "busy": None, "running": svc.reason}]
 
 
 def test_swap_growth_aborts_and_releases_pool(tmp_path, engines, gated):
