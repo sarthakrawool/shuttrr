@@ -160,7 +160,7 @@ Response `201`:
     {"key": "dummy/dit", "model": "dummy", "size_bytes": 536870912, "residency": "resident",
      "in_use": false, "pinned": false, "idle_s": 1.0}
   ],
-  "protected": [{"name": "oMLX", "busy": false}],
+  "protected": [{"name": "oMLX", "busy": null, "running": "oMLX has a model loaded (qwen)"}],
   "model": {                      // only with ?model=
     "id": "dummy", "need_bytes": 1073741824, "warm_bytes": 536870912,
     "fits": true, "short_by_bytes": 0, "error": null
