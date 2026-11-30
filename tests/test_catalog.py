@@ -470,3 +470,34 @@ def test_fast_peak_uses_quickest_measured_step_without_resident():
     peaks = {r: int(g * GB) for r, g in c["peaks_gb"].items()}
     assert cat._fast_peak(c, peaks) == 7 * GB
     assert cat._fast_peak(c, {**peaks, "resident": 9 * GB}) == 9 * GB
+
+
+def test_variants_pick_by_mac_size():
+    from shutter.core import catalog as C
+
+    def rows_for(gb):
+        rows = []
+        for mid in ("fasth3-8step-4bit", "fasth3-8step-bf16"):
+            e = C.CATALOG[mid]
+            rows.append({"id": mid, "fit": C.classify_fit(mid, gb * C.GB, baseline=3 * C.GB),
+                         "size_bytes": int(e["size_gb"] * C.GB)})
+        C.resolve_variants(rows, gb * C.GB, chip={"tier": "max"})
+        return {r["id"]: r for r in rows}
+
+    for gb, want in ((24, "fasth3-8step-4bit"), (32, "fasth3-8step-4bit"), (48, "fasth3-8step-4bit"),
+                     (64, "fasth3-8step-bf16"), (128, "fasth3-8step-bf16")):
+        r = rows_for(gb)
+        assert r[want]["variant_pick"], (gb, want)
+        assert sum(x["variant_pick"] for x in r.values()) == 1
+        assert r[want]["variant_reason"].startswith(f"Best for your {gb} GB Mac")
+        assert all(x["group"] == "fasth3" for x in r.values())
+    r = rows_for(16)                      # nothing fits: the smallest is still marked, with the reason it does not fit
+    assert r["fasth3-8step-4bit"]["variant_pick"]
+    assert "48 GB" in r["fasth3-8step-bf16"]["variant_reason"]
+
+
+def test_single_models_are_their_own_group():
+    from shutter.core import catalog as C
+    rows = [{"id": "z-image-turbo-8bit", "fit": {"level": "recommended", "reason": ""}, "size_bytes": 1}]
+    C.resolve_variants(rows, 16 * C.GB, chip={})
+    assert rows[0]["group"] == "z-image-turbo-8bit" and not rows[0]["variant_pick"]

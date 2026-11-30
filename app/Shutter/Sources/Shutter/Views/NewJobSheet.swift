@@ -505,12 +505,27 @@ struct NewJobSheet: View {
                                 KitOption(value: "adaptive", label: "Adaptive"),
                                 KitOption(value: "low_memory", label: "Low memory")]
 
+    /// The mode choices, the recommended one marked (FastH3: Adaptive).
+    private var modeOptions: [KitOption<String>] {
+        let rec = options?.recommendedMode ?? ""
+        return Self.modes.map { o in
+            o.value == rec ? KitOption(value: o.value, label: o.label + " (Recommended)") : o
+        }
+    }
+
     @ViewBuilder
     private var memoryStep: some View {
         if let settings = store.settings {
             LabeledField("Memory step (this request)") {
-                KitSegmented(options: Self.modes,
+                KitSegmented(options: modeOptions,
                              selection: Binding(get: { mode }, set: { mode = $0; modeTouched = true }))
+                if mode == "adaptive" {
+                    Text("Uses more memory while the Mac has it free and gives it back when other apps need it. "
+                         + (options?.recommendedMode == "adaptive" ? "Recommended for this model." : "Models without it run as Fast."))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.Palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if mode == "low_memory", !settings.ladder.isEmpty {
                     StepSlider(count: settings.ladder.count,
                                index: Binding(get: { min(rungIndex, settings.ladder.count - 1) },
@@ -544,6 +559,7 @@ struct NewJobSheet: View {
         let loaded = try? await APIClient.current().requestOptions(model: model)
         guard !Task.isCancelled, let loaded else { return }
         options = loaded
+        if !modeTouched, !loaded.recommendedMode.isEmpty { mode = loaded.recommendedMode }
         draft = RequestDraft(loaded.defaults, image: loaded.isImage)
         cleanTexture = loaded.textureFixDefault
         estimate = loaded.estimate

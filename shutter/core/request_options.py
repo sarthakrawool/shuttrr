@@ -239,7 +239,19 @@ def _clean_values(body: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+#: memory mode a family recommends (the app marks it and preselects it); FastH3: adaptive (shutter.core.adaptive)
+RECOMMENDED_MODE = {"fasth3": "adaptive"}
+
+
 def request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:
+    out = _request_options(cfg, model_id, total_bytes)
+    rec = RECOMMENDED_MODE.get(str(_spec(cfg, model_id).get("adapter") or ""))
+    if rec:
+        out["recommended_mode"] = rec
+    return out
+
+
+def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:
     spec = _spec(cfg, model_id)
     if _is_image(spec):
         return _image_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)

@@ -333,13 +333,11 @@ class FastH3Adapter(H3ImageAdapter):
         return out
 
     def adaptive_default(self) -> bool:
-        """Fast mode runs as Adaptive on this model (option `adaptive_default`, on when the build has the bf16
-        stack: bf16 streaming is faster per step than the 8-bit resident stack, see REPORT.md)."""
+        """Fast mode runs as Adaptive on FastH3 (the recommended setting since 0.3.9: streaming plus pins while memory
+        is free; the fully resident 8-bit path is not offered until it is measured). Option `adaptive_default` false
+        turns it off."""
         v = self._opt("adaptive_default", None)
-        if v is not None:
-            return _truthy(v)
-        parts = self.parts()
-        return bool(parts.get("stream_block")) and parts.get("stream_block") != parts.get("dit_block")
+        return True if v is None else _truthy(v)
 
     def choose_rung(self, request: JobRequest, ctx: Optional[RunContext] = None, s=None) -> dict[str, Any]:
         pick = super().choose_rung(request, ctx, s)

@@ -314,7 +314,7 @@ class FastH3Pipeline:
         # the 8-bit one (no unpacking) and the released precision; the 8-bit stack is for fully loaded runs
         bf = self.dir / "transformer-bf16"
         self.stream_c = W.Component(bf) if (bf / "model.safetensors.index.json").exists() else self.dit_c
-        self.stream_precision = "bf16" if self.stream_c is not self.dit_c else "8-bit"
+        self.stream_precision = "bf16" if self.stream_c is not self.dit_c else self._stack_precision(self.dir / "transformer")
         q4 = self.dir / "transformer-q4"
         self.has_q4 = (q4 / "model.safetensors.index.json").exists()
         self.has_w8 = (self.dir / "transformer-w8" / "model.safetensors.index.json").exists()
@@ -334,6 +334,17 @@ class FastH3Pipeline:
         self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
         self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
         self.adaptive_base = 0                # bytes the request needs without pins (grant = base + pins)
+
+    @staticmethod
+    def _stack_precision(folder: Path) -> str:
+        """"bf16" / "8-bit" / "4-bit" from a stack's index metadata (a published package keeps one stack as
+        transformer/: the 4-bit or the released bf16 one)."""
+        try:
+            meta = json.loads((folder / "model.safetensors.index.json").read_text()).get("metadata") or {}
+        except (OSError, ValueError):
+            return "8-bit"
+        bits = (meta.get("quantization") or {}).get("bits")
+        return "bf16" if not bits else f"{int(bits)}-bit" if str(bits).isdigit() else "8-bit"
 
     def use_stream_precision(self, which: str) -> None:
         """Streaming reads "bf16" (released stack), "8-bit" (transformer/) or "4-bit" (transformer-q4/, low memory)."""
