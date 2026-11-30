@@ -142,6 +142,36 @@ class _Lease:
         return d if time.time() - float(d.get("heartbeat_at", 0)) <= cls.STALE_S else None
 
 
+def _hold_grant(want_bytes: int, min_bytes: int):
+    """A Switchboard grant for an adaptive run, or None. Never waits and never blocks the request: without sbd the
+    client grants everything at once (fails open); a refusal or a busy broker just means no pins beyond the base."""
+    try:
+        from shutter.core import sbgrant
+    except Exception:
+        return None
+    try:
+        g = sbgrant.hold("fasth3", app="shuttrr", need_gb=round(want_bytes / GB, 1), min_gb=round(min_bytes / GB, 1),
+                         wait_s=0, note="adaptive")
+    except Exception:
+        return _NoGrowth(min_bytes)
+    if not g.offline:
+        g.__enter__()                     # heartbeat thread
+    return g
+
+
+class _NoGrowth:
+    """Stands in for a grant the broker would not give now: Adaptive keeps to its base (no pins)."""
+
+    def __init__(self, base_bytes: int):
+        self.base = base_bytes / GB
+
+    def resize(self, want_gb: float) -> float:
+        return self.base
+
+    def release(self) -> None:
+        pass
+
+
 class FastH3Adapter(H3ImageAdapter):
     family = "fasth3"
     kind = "video"
@@ -371,6 +401,16 @@ class FastH3Adapter(H3ImageAdapter):
             needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2)
             pipe.adaptive_pending = int(needs.denoise)
             pipe.adaptive_protected = _protected_running
+            base = int(pick["estimates"]["adaptive"].peak)
+            unit = int(self.parts().get("stream_block") or self.parts()["dit_block"])
+            total = int(self.total_bytes(req, ctx) or 0)
+            want = base + int(self.parts()["dit_blocks"]) * unit
+            if total:
+                want = min(want, int(total * 0.85))
+            pipe.adaptive_base = base
+            grant = _hold_grant(want, base)
+            pipe.adaptive_grant = grant
+            lease.set(need_gb=round(want / GB, 1), min_gb=round(base / GB, 1))
         sw = p.get("stream_window") or self._opt("stream_window", None)
         if sw:
             pipe.stream_window = max(1, min(16, int(sw)))
@@ -379,7 +419,14 @@ class FastH3Adapter(H3ImageAdapter):
             pipe.lora_hook = FL.hook(s.loras, pipe.cfg)
             s.notes.extend(pipe.lora_hook.notes)
         lease.set(rung=rid)
-        res = pipe.generate(s, rid, out_path)
+        if rid != "adaptive":
+            est = int(pick["estimates"][rid].peak)
+            lease.set(need_gb=round(est / GB, 1), min_gb=round(int(pick["estimates"]["stream_tight"].peak) / GB, 1))
+        try:
+            res = pipe.generate(s, rid, out_path)
+        finally:
+            if pipe.adaptive_grant is not None:
+                pipe.adaptive_grant.release()
         summ = meter.summary()
         ctx.report(1.0, "done")
         steps = res.get("step_s") or []

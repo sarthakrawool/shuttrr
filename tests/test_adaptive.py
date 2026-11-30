@@ -340,3 +340,43 @@ def test_adaptive_streamer_window_changes(tmp_path):
     index.close()
     assert 2 not in s.pinned or True
     assert st["misses"] + st["hits"] == 7
+
+
+class FakeGrant:
+    def __init__(self, cap_gb):
+        self.cap = cap_gb
+        self.asked = []
+
+    def resize(self, want_gb):
+        self.asked.append(want_gb)
+        return min(want_gb, self.cap)
+
+
+def test_grant_caps_pins_and_is_returned_on_shrink():
+    clk = Clock()
+    g = FakeGrant(cap_gb=8 + 3 * 1.37 + 0.01)       # base 8 GB + room for 3 pins
+    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=clk, grant=g,
+                           base_bytes=8 * GB)
+    assert c.start(R(40)).units == 3                 # memory for ~25, the broker allows 3
+    clk.t = 1
+    c.tick(R(40))
+    clk.t = 5
+    assert c.tick(R(40)).action != "grow" and c.units == 3
+    clk.t = 6
+    c.tick(R(2))                                     # memory gone: shrink, and tell the broker
+    assert c.units < 3 and g.asked[-1] == pytest.approx(round((8 * GB + c.units * UNIT) / GB, 2))
+
+
+def test_no_growth_grant_keeps_base(monkeypatch):
+    from shutter.adapters.fasth3 import _NoGrowth
+    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=Clock(),
+                           grant=_NoGrowth(8 * GB), base_bytes=8 * GB)
+    assert c.start(R(40)).units == 0
+
+
+def test_hold_grant_fails_open_without_sbd(monkeypatch):
+    monkeypatch.setenv("SB_HOST", "http://127.0.0.1:1")      # nothing listens there
+    from shutter.adapters.fasth3 import _hold_grant
+    g = _hold_grant(40 * GB, 8 * GB)
+    assert g is not None and g.offline and g.resize(20) == 20
+    g.release()

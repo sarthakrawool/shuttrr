@@ -276,7 +276,7 @@ class AdaptiveController:
     def __init__(self, unit_bytes: int, slot_bytes: int, n_units: int, *, config: Optional[AdaptiveConfig] = None,
                  probe=None, pending_bytes: int = 0, protected: Optional[Callable[[], bool]] = None,
                  log_path: Optional[str] = None, on_decision: Optional[Callable[[dict], None]] = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, grant=None, base_bytes: int = 0):
         self.cfg = config or AdaptiveConfig()
         self.unit = max(1, int(unit_bytes))
         self.slot = max(1, int(slot_bytes))
@@ -305,6 +305,32 @@ class AdaptiveController:
         self._protected_cache = (-math.inf, False)
         self.last: Optional[Reading] = None
         self.min_headroom: Optional[int] = None
+        # a memory broker (Switchboard's sbgrant Grant: resize(want_gb) -> granted_gb) caps what pins may hold:
+        # base_bytes = the request without pins (its smallest step), the grant covers base + pins + extra slots
+        self.grant = grant
+        self.base = int(base_bytes)
+        self.granted_gb: Optional[float] = None
+
+    def _granted_units(self, units: int) -> int:
+        """Ask the broker for `units` pins; returns how many it grants (all of them without a broker)."""
+        if self.grant is None:
+            return units
+        want = self.base + units * self.unit + max(0, self.window - self.cfg.min_window) * self.slot
+        try:
+            got = float(self.grant.resize(round(want / GB, 2)))
+        except Exception:
+            return units                            # broker unreachable: fail open
+        self.granted_gb = got
+        room = int(got * GB) - self.base - max(0, self.window - self.cfg.min_window) * self.slot
+        return max(self.cfg.min_units, min(units, room // self.unit))
+
+    def _return_units(self) -> None:
+        if self.grant is not None:
+            try:
+                want = self.base + self.units * self.unit + max(0, self.window - self.cfg.min_window) * self.slot
+                self.granted_gb = float(self.grant.resize(round(want / GB, 2)))
+            except Exception:
+                pass
 
     # -- numbers
     def _is_protected(self, now: float) -> bool:
@@ -358,7 +384,7 @@ class AdaptiveController:
             n = int((room - self.cfg.grow_hysteresis_bytes - (self.window - self.cfg.min_window) * self.slot)
                     // self.unit)
         n = max(self.cfg.min_units, min(self.max_units, n))
-        self.units = n
+        self.units = self._granted_units(n) if n else n
         self._note_units()
         self._ok_since = None
         p = Plan(self.units, self.window, "start", f"room {room / GB:.1f} GB at start")
@@ -419,11 +445,16 @@ class AdaptiveController:
                     elif self.units < self.max_units and held >= self.units:
                         n = int((room - self.cfg.grow_hysteresis_bytes) // self.unit)
                         n = max(1, min(self.cfg.max_grow_units, n, self.max_units - self.units))
-                        self.units += n
-                        self.counts["grow"] += 1
-                        self._last_grow_t = now
-                        plan = Plan(self.units, self.window, "grow", f"room {room / GB:.1f} GB for "
-                                    f"{self.cfg.grow_hold_s:.0f} s")
+                        got = self._granted_units(self.units + n)
+                        if got > self.units:
+                            self.units = got
+                            self.counts["grow"] += 1
+                            self._last_grow_t = now
+                            plan = Plan(self.units, self.window, "grow", f"room {room / GB:.1f} GB for "
+                                        f"{self.cfg.grow_hold_s:.0f} s"
+                                        + (f", granted {self.granted_gb:.1f} GB" if self.grant is not None else ""))
+                        else:                       # the broker said no: wait like after a shrink
+                            self._cooldown_until = now + self.cfg.cooldown_s
                     self._ok_since = None if plan is not None else self._ok_since
             else:
                 self._ok_since = None
@@ -450,6 +481,7 @@ class AdaptiveController:
         else:
             self._cooldown = self.cfg.cooldown_s
         self._cooldown_until = now + self._cooldown
+        self._return_units()
         return Plan(self.units, self.window, "shrink", f"{why}: -{units} pinned" + (f", -{windows} slots" if windows
                                                                                    else ""))
 
