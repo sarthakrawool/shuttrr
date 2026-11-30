@@ -105,15 +105,22 @@ def safetensors_header(path) -> dict:
     return h
 
 
-def load_safetensors(model, path, dtype=None, strict: bool = True):
+def load_safetensors(model, path, dtype=None, strict: bool = True, subset: bool = False):
     """Lazy load: mx.load keeps tensors unmaterialised; each one is converted, cast and evaluated in turn, so peak
-    extra memory is about one tensor. Only the parts present on the model (encoder/decoder) are read."""
+    extra memory is about one tensor. Only the parts present on the model (encoder/decoder) are read.
+
+    subset=True: the model had some of its modules set to None before loading (a split decode that needs only part
+    of the decoder); only the tensors of the modules still present are read, every one of them must be found."""
     path = Path(path)
     header = safetensors_header(path)
-    plan(model, {k: v["shape"] for k, v in header.items()}, strict=strict)  # fail before reading data
+    shapes = {k: v["shape"] for k, v in header.items()}
+    if subset:
+        target = set(dict(tree_flatten(model.parameters())))
+        shapes = {k: v for k, v in shapes.items() if k in target}
+    plan(model, shapes, strict=strict)  # fail before reading data
     state = mx.load(str(path))
     prefixes = tuple(sorted({k.split(".", 1)[0] + "." for k in dict(tree_flatten(model.parameters()))}))
-    state = {k: v for k, v in state.items() if k.startswith(prefixes)}
+    state = {k: v for k, v in state.items() if k.startswith(prefixes) and k in shapes}
     return load_state_dict(model, state, dtype=dtype, strict=strict)
 
 

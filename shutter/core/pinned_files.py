@@ -443,6 +443,21 @@ KANDINSKY_ISR: dict[str, Any] = {"revision": '7b97cf49816622f60b1b5282dab0e1d24b
     {'path': 'vae/diffusion_pytorch_model.safetensors', 'size': 167666902, 'sha256': 'f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3'},
 ]}
 
+# Kandinsky 6.0 VSR 2.0, distilled 2 steps (kandinskylab, MIT), the official Diffusers bundle read as is. The repo's
+# assets/ folder (logos, promo video) is not part of the model and is not downloaded.
+KANDINSKY_VSR: dict[str, Any] = {"revision": '97dec7ebe8b617aecbaac1938d265c7b6cdb35a3', "files": [
+    {'path': '.gitattributes', 'size': 1878, 'sha256': None},
+    {'path': 'README.md', 'size': 8703, 'sha256': 'f13f2684fa0f0b4bf3a34a0ba82ef9dbd7dd65b871095266dd09785d7494969e'},
+    {'path': 'model_index.json', 'size': 359, 'sha256': '74ab5c1f007a9cb73d11745d1b0562b71ba44d02cb3c5f6f6724fd7168248d74'},
+    {'path': 'latent_upscaler/config.json', 'size': 2258, 'sha256': 'a459869598068c6f075c19b9fbb8ebaf62b24b8db848d49640949eaa3726f636'},
+    {'path': 'latent_upscaler/diffusion_pytorch_model.safetensors', 'size': 7308101968, 'sha256': 'ee43faf02cda418cf368a9c391e27f90045b440d16088ad0c3d1a04b763dcd91'},
+    {'path': 'scheduler/scheduler_config.json', 'size': 231, 'sha256': '87ee87edb6683c2044bca8776d40fd8d3ee55f03e4b5a347f01b0f79d05fb99f'},
+    {'path': 'transformer/config.json', 'size': 1214, 'sha256': '9771f94254e0772531d2dec4ce7eb5781a883733d0be79dc1f6e18ff2f8e9509'},
+    {'path': 'transformer/diffusion_pytorch_model.safetensors', 'size': 3187645192, 'sha256': 'e7213abb92ce6bfb9546dd6294465eece61eabaaa8df48883ceb3631662b739c'},
+    {'path': 'vae/config.json', 'size': 569, 'sha256': '48e9f4a5f8e911d6abf37126d46de0527e9b32c97df150b0eed046bbeb5d6f9c'},
+    {'path': 'vae/diffusion_pytorch_model.safetensors', 'size': 6955556660, 'sha256': '079413ec24542e5c20bd98e6a49a82c0a1f3e64add1c2fc12eff3fdfe6498bf8'},
+]}
+
 # FastH3 8-Step V2 (FastVideo's DMD2/VSA-H3 student of MiniMax H3), Shuttrr 4-bit low-memory package: the 4-bit
 # transformer (attention + FFN 4-bit, modulation / gate / text embedder 8-bit, group 64) as transformer/, MiniMax H3's
 # text encoder (as in the H3-Image package), vision tower, video + audio VAEs, the X2 Detail decoder. Hashes from the

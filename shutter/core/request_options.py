@@ -277,8 +277,105 @@ def _qwen_edit_options(cfg: Config, model_id: str, spec: dict[str, Any]) -> dict
             "skin_lora_installed": bool(skin), "estimate": None}
 
 
+def _vsr_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int) -> dict[str, Any]:
+    """Kandinsky VSR (clip upscaling): the clip, the factor and three expert choices (memory plan, decode order,
+    attention, precision). Nothing is editable in the Wan sense; the estimate follows the clip (POST .../estimate with
+    {video, upscale_factor, memory, decode, attention, precision})."""
+    from shutter.adapters.kandinsky_vsr import PLAN_LABELS, PLAN_ORDER
+    return {"model": model_id, "kind": "video", "editable": False, "defaults": {}, "mac_defaults": {},
+            "user_defaults": {}, "sizes": [], "limits": {}, "video_upscale": True,
+            "factors": [{"id": "2", "label": "x2"}, {"id": "2.25", "label": "x2.25 (480p to 1080p)"},
+                        {"id": "4", "label": "x4"}],
+            "memory_choices": [{"id": "auto", "label": "Automatic"}]
+                              + [{"id": p, "label": PLAN_LABELS[p]} for p in PLAN_ORDER],
+            "decode_choices": [{"id": "canvas", "label": "Fast"}, {"id": "tiles", "label": "Reference (slower)"}],
+            "attention_choices": [{"id": "dense", "label": "Full"},
+                                  {"id": "nabla", "label": "Sparse, as released (a little slower)"}],
+            "precision_choices": [{"id": "auto", "label": "Automatic"}, {"id": "bf16", "label": "Full"},
+                                  {"id": "8bit", "label": "8-bit (less memory, near identical)"},
+                                  {"id": "4bit", "label": "4-bit (least memory, slightly softer)"}],
+            "estimate": _vsr_estimate(cfg, model_id, {}, total)}
+
+
+def _vsr_estimate(cfg: Config, model_id: str, body: dict[str, Any], total: int) -> dict[str, Any]:
+    """Time, memory plan and fit for upscaling one clip (the clip given as `video`, or the 5 s 512x768 example)."""
+    from shutter.adapters.kandinsky_vsr import PLAN_LABELS, KandinskyVSRAdapter
+    from shutter.types import JobRequest
+    spec = _spec(cfg, model_id)
+    a = KandinskyVSRAdapter(model_id, Path(str(spec.get("dir") or "/nonexistent")).expanduser(),
+                            dict(spec.get("options") or {}))
+    params: dict[str, Any] = {}
+    for k in ("upscale_factor", "memory", "decode", "attention", "precision"):
+        v = (body or {}).get(k)
+        if v not in (None, "", "auto") or (k == "memory" and v):
+            params[k] = v
+    inputs: dict[str, Any] = {}
+    video = str((body or {}).get("video") or "").strip()
+    clip_known = False
+    if video and Path(video).expanduser().exists():
+        inputs["video"] = str(Path(video).expanduser())
+        clip_known = True
+    elif not video:
+        params.update(input_size="512x768", input_frames=121)
+    if total:
+        params.setdefault("total_bytes", total)
+    req = JobRequest(model=model_id, params=params, inputs=inputs)
+    empty = {"seconds": None, "label": "", "measured": False, "basis": "", "peak_bytes": 0,
+             "fit": {"level": "unknown", "reason": ""}, "warnings": [], "issues": []}
+    try:
+        s = a.settings_for(req)
+    except ValueError as ex:
+        return {**empty, "issues": [{"field": "video", "message": str(ex), "fix": None}]}
+    if video and not clip_known:
+        return {**empty, "issues": [{"field": "video", "message": "Clip not found.", "fix": None}]}
+    c = a.clip_facts(req)
+    try:
+        pick = a.choose_plan(req, s)
+    except ValueError as ex:
+        return {**empty, "fit": {"level": "no_fit", "reason": str(ex)}, "warnings": [str(ex)],
+                "clip": _clip_dict(a, req, s, c, None)}
+    plan = pick["plan"]
+    t = a.seconds_for(req, plan, s)
+    peak = pick["peaks"][plan]
+    warnings = []
+    if pick["why"] == "not enough free memory right now":
+        warnings.append("Not enough free memory right now even for the lowest memory plan: it waits until other "
+                        "apps free some, or close a big app.")
+    elif pick["why"]:
+        warnings.append(f"{PLAN_LABELS.get(s['memory'], s['memory'])} needs more memory than this Mac has: it runs "
+                        "with the least memory plan.")
+    if int(c.get("frames") or 0) > 121:
+        warnings.append("The model was trained on 5 s clips; longer clips take longer and use more memory.")
+    if plan == "tight" and not s["bits_given"]:
+        warnings.append("This Mac runs the least memory plan: the upscaler model in 8-bit (near identical).")
+    mins = max(1, round(t["seconds"] / 60))
+    label = f"About {mins} min on this Mac (estimate)"
+    fit = {"level": "recommended" if plan == "full" else "barely",
+           "reason": f"Peak about {peak / GB:.1f} GB: {PLAN_LABELS[plan].lower()} plan."}
+    return {"seconds": t["seconds"], "label": label, "measured": False,
+            "basis": "scaled from runs on a 64 GB Mac Studio M5 Max", "peak_bytes": int(peak), "fit": fit,
+            "warnings": warnings, "issues": [], "clip": _clip_dict(a, req, s, c, plan)}
+
+
+def _clip_dict(a: Any, req: Any, s: dict[str, Any], c: dict[str, Any], plan: Optional[str]) -> dict[str, Any]:
+    from shutter.adapters.kandinsky_vsr import MAX_FRAMES, PLAN_LABELS, fit_frames_count
+    F = min(MAX_FRAMES, fit_frames_count(int(c.get("frames") or 0)))
+    fps = float(c.get("fps") or 24.0)
+    sc = s["scale"]
+    h, w = int(c["height"]), int(c["width"])
+    if sc == 2.25:
+        oh, ow = round(h * 1.125 / 16) * 32, round(w * 1.125 / 16) * 32
+    else:
+        oh, ow = int(h * sc), int(w * sc)
+    return {"width": w, "height": h, "frames": int(c.get("frames") or 0), "frames_used": F,
+            "seconds": round(F / fps, 1) if fps else None, "fps": fps, "out_width": ow, "out_height": oh,
+            "plan": plan or "", "plan_label": PLAN_LABELS.get(plan or "", "")}
+
+
 def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:
     spec = _spec(cfg, model_id)
+    if spec.get("adapter") == "kandinsky-vsr":
+        return _vsr_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") == "qwen-image-edit":
         return _qwen_edit_options(cfg, model_id, spec)
     if _is_image(spec):
@@ -336,6 +433,8 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
                                _defaults)
     if spec.get("adapter") == "fasth3" and model_id in cat.CATALOG:
         return _fasth3_estimate(model_id, body or {}, cat.total_memory() if total_bytes is None else total_bytes)
+    if spec.get("adapter") == "kandinsky-vsr":
+        return _vsr_estimate(cfg, model_id, body or {}, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") != "wan":
         return {"seconds": None, "label": "", "measured": False, "basis": "", "peak_bytes": 0,
                 "fit": {"level": "unknown", "reason": ""}, "warnings": [], "issues": []}

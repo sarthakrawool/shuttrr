@@ -292,6 +292,46 @@ def test_load_safetensors_file(tmp_path):
     assert all(v.dtype == mx.bfloat16 for _, v in tree_flatten(b.parameters()))
 
 
+def test_load_safetensors_subset_for_split_decode(tmp_path):
+    """The split decode loads only the decoder parts it uses (modules set to None first): same low / high output
+    as a full load, and the pruned parts are never read."""
+    torch, mod, ref, m = _pair(seed=22)
+    from safetensors.torch import save_file
+
+    from shutter.families.kandinsky_vsr.kvae_weights import load_safetensors
+
+    path = tmp_path / "vae.safetensors"
+    save_file({k: v.contiguous() for k, v in ref.state_dict().items()}, str(path))
+    full = KVAE(SMALL, dtype=mx.float32, parts=("decoder",))
+    load_safetensors(full, path)
+    z = mx.array(np.random.default_rng(22).standard_normal((1, 2, 4, 4, 8)).astype(np.float32))
+    with mx.stream(mx.cpu):
+        want_low = mx.concatenate([y for _, y in full.decode_low(z, 1)], axis=1)
+        want_high = np.concatenate([np.array(y) for _, y in full.decode_high(z, lambda s, n: want_low[:, s:s + n], 1)],
+                                   axis=1)
+    low = KVAE(SMALL, dtype=mx.float32, parts=("decoder",))
+    top = len(low.decoder.up) - 1
+    for i in range(top):
+        low.decoder.up[i] = None
+    low.decoder.up[top].upsample = None
+    low.decoder.norm_out = low.decoder.conv_out = None
+    load_safetensors(low, path, subset=True)
+    hi = KVAE(SMALL, dtype=mx.float32, parts=("decoder",))
+    hi.decoder.mid = None
+    for i in range(len(hi.decoder.up[top].block)):
+        hi.decoder.up[top].block[i] = None
+    hi.decoder.conv_in = None
+    load_safetensors(hi, path, subset=True)
+    n_full = len(tree_flatten(full.parameters()))
+    assert len(tree_flatten(low.parameters())) < n_full and len(tree_flatten(hi.parameters())) < n_full
+    with mx.stream(mx.cpu):
+        got_low = mx.concatenate([y for _, y in low.decode_low(z, 1)], axis=1)
+        got_high = np.concatenate([np.array(y) for _, y in hi.decode_high(z, lambda s, n: got_low[:, s:s + n], 1)],
+                                  axis=1)
+    assert np.array_equal(np.array(got_low), np.array(want_low))
+    assert np.array_equal(got_high, want_high)
+
+
 # ---------------------------------------------------------------- split decode (low part once, high part in pieces)
 
 
