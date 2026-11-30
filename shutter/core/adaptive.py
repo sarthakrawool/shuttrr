@@ -229,6 +229,8 @@ class AdaptiveConfig:
     grow_hysteresis_bytes: int = int(1.5 * GB)   # high-water mark = one unit + this
     max_grow_units: int = 2                # units added per decision
     swap_step_bytes: int = 48 * MB         # swap growth (since the last reference) that sheds blocks
+    compress_hold_bytes: int = 2 * GB      # compressor growth since start that stops growth (we squeeze others)
+    compress_shed_bytes: int = 4 * GB      # ... that sheds blocks (macOS compresses other apps for us: not ours)
     cooldown_s: float = 15.0               # no growth after a shrink; doubles while shrinks keep following grows
     cooldown_max_s: float = 120.0
     min_window: int = 2
@@ -301,6 +303,7 @@ class AdaptiveController:
         self._last_grow_t: Optional[float] = None
         self._swap_ref: Optional[int] = None
         self._swap_base: Optional[int] = None
+        self._comp_ref: Optional[int] = None
         self._last_log = -math.inf
         self._protected_cache = (-math.inf, False)
         self.last: Optional[Reading] = None
@@ -378,6 +381,7 @@ class AdaptiveController:
         r = reading or self.read()
         now = self.clock()
         self._swap_ref = self._swap_base = r.swap_used
+        self._comp_ref = r.compressed
         room = self.room(r)
         n = 0
         if r.pressure == PRESSURE_NORMAL and room > 0:
@@ -399,6 +403,9 @@ class AdaptiveController:
         self.counts["ticks"] += 1
         if self._swap_ref is None:
             self._swap_ref = self._swap_base = r.swap_used
+        if self._comp_ref is None or r.compressed < self._comp_ref:
+            self._comp_ref = r.compressed           # compressor shrank: new floor
+        comp_grew = r.compressed - self._comp_ref
         if r.swap_used < self._swap_ref:
             self._swap_ref = r.swap_used          # macOS gave some back: that is the new floor
         h = self.headroom(r, now)
@@ -419,6 +426,10 @@ class AdaptiveController:
             plan = self._shrink(now, need, 0 if need < self.units else self.window - self.cfg.min_window,
                                 f"swap grew {swap_grew / MB:.0f} MB")
             self._swap_ref = r.swap_used
+        elif comp_grew > self.cfg.compress_shed_bytes and self.units > self.cfg.min_units:
+            need = max(1, math.ceil((comp_grew - self.cfg.compress_hold_bytes) / self.unit))
+            plan = self._shrink(now, need, 0, f"macOS compressed {comp_grew / GB:.1f} GB of other memory")
+            self._comp_ref = r.compressed - self.cfg.compress_hold_bytes    # count only further growth next
         elif r.pressure == PRESSURE_WARN and self.units > self.cfg.min_units:
             plan = self._shrink(now, 1, 0, "macOS reports memory pressure (warn)")
         elif room < 0 and (self.units > self.cfg.min_units or self.window > self.cfg.min_window):
@@ -432,7 +443,8 @@ class AdaptiveController:
         # ---- grow (after a hold, outside the cooldown, never with swap growth or pressure)
         if plan is None:
             high = self.unit + self.cfg.grow_hysteresis_bytes
-            calm = r.pressure == PRESSURE_NORMAL and swap_grew <= self.cfg.swap_step_bytes // 2
+            calm = (r.pressure == PRESSURE_NORMAL and swap_grew <= self.cfg.swap_step_bytes // 2
+                    and comp_grew <= self.cfg.compress_hold_bytes)
             if calm and room >= high and now >= self._cooldown_until:
                 if self._ok_since is None:
                     self._ok_since = now

@@ -380,3 +380,22 @@ def test_hold_grant_fails_open_without_sbd(monkeypatch):
     g = _hold_grant(40 * GB, 8 * GB)
     assert g is not None and g.offline and g.resize(20) == 20
     g.release()
+
+
+def test_compressor_growth_holds_then_sheds():
+    clk = Clock()
+    c = ctl(clk)
+    r0 = R(30)
+    r0.compressed = int(1 * GB)
+    c.start(r0)
+    u = c.units
+    def rc(gb):
+        r = R(30)
+        r.compressed = int(gb * GB)
+        return r
+    for t in range(1, 8):                            # +3 GB compressed: no growth despite room
+        clk.t = t
+        assert c.tick(rc(4)).action != "grow"
+    clk.t = 9
+    p = c.tick(rc(6.5))                              # +5.5 GB: shed
+    assert p.action == "shrink" and p.units < u
