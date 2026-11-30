@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from shutter.adapters.base import RunContext
 from shutter.adapters.h3image import H3ImageAdapter
@@ -55,6 +55,91 @@ def stage_needs(width: int, height: int, frames: int, keyframes: int = 0, x2: bo
     pixels = frames * height * width * up * up * 3
     decode = int(3.5 * GB + pixels * 4 * 2.5 + (0.9 * GB if x2 else 0))   # measured: 15.6-16.2 GB at 864x480x124 (stream_wide)
     return P.StageNeeds(encode=encode, denoise=denoise, decode=decode, carried=int(rows * 5376 * 2 * 3))
+
+
+PROTECTED_NAMES = ("omlx-server", "omlx", "tensorfold-native", "Splash")
+
+
+def _protected_running() -> bool:
+    """Whether a protected service (oMLX, a TensorFold server, Splash) has a process: Adaptive then keeps more free."""
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return False
+    names = [l.strip().rsplit("/", 1)[-1] for l in out.splitlines()]
+    return any(n.startswith(p) for n in names for p in PROTECTED_NAMES)
+
+
+class _Lease:
+    """`<shutter home>/leases/<family>.json` while a request of this family runs, from the start of `run` (loading)
+    through the decode: {pid, job_id, rung, started_at, heartbeat_at}, rewritten atomically every 5 s by a thread.
+    Deleted when the request ends (also on error or cancel, and at interpreter exit); after a crash the heartbeat stops,
+    and readers count a lease whose heartbeat is older than 15 s as inactive. Other tools read it (the guard that
+    keeps Inkling from loading while FastH3 runs); Shuttrr itself never blocks or unloads anything because of it."""
+
+    HEARTBEAT_S = 5.0
+    STALE_S = 15.0
+
+    def __init__(self, family: str, job_id: str, rung: str = ""):
+        import atexit
+        import os
+        import threading
+        home = Path(os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser()
+        self.path: Optional[Path] = home / "leases" / f"{family}.json"
+        self.data = {"family": family, "pid": os.getpid(), "job_id": job_id, "rung": rung,
+                     "started_at": time.time(), "heartbeat_at": time.time()}
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._write()
+        self._t = threading.Thread(target=self._beat, name="shutter-lease", daemon=True)
+        self._t.start()
+        atexit.register(self.release)
+
+    def _write(self) -> None:
+        import json
+        import os
+        with self._lock:
+            if self.path is None:
+                return
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.data["heartbeat_at"] = time.time()
+                tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(self.data))
+                os.replace(tmp, self.path)
+            except OSError:
+                pass
+
+    def set(self, **kw) -> None:
+        self.data.update(kw)
+        self._write()
+
+    def _beat(self) -> None:
+        while not self._stop.wait(self.HEARTBEAT_S):
+            self._write()
+
+    def release(self) -> None:
+        self._stop.set()
+        with self._lock:
+            if self.path is not None:
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+                self.path = None
+
+    @classmethod
+    def active(cls, family: str = "fasth3", home: Optional[str] = None) -> Optional[dict]:
+        """The live lease, or None (no file, unreadable, or heartbeat older than STALE_S)."""
+        import json
+        import os
+        p = Path(home or os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser() / "leases" / f"{family}.json"
+        try:
+            d = json.loads(p.read_text())
+        except (OSError, ValueError):
+            return None
+        return d if time.time() - float(d.get("heartbeat_at", 0)) <= cls.STALE_S else None
 
 
 class FastH3Adapter(H3ImageAdapter):
@@ -189,7 +274,35 @@ class FastH3Adapter(H3ImageAdapter):
                 out[rid].peak = out[prev].peak
                 out[rid].note += f" (capped at {prev})"
             prev = rid
+        # adaptive starts like stream_tight and only grows into memory that is free while it runs
+        t = out["stream_tight"]
+        out["adaptive"] = MemoryEstimate(peak=t.peak, steady=t.steady, disk_scratch=t.disk_scratch,
+                                         note=f"fasth3 adaptive: starts at ~{t.peak / GB:.1f} GB (stream_tight) and "
+                                              "pins blocks while memory is free")
         return out
+
+    def adaptive_default(self) -> bool:
+        """Fast mode runs as Adaptive on this model (option `adaptive_default`, on when the build has the bf16
+        stack: bf16 streaming is faster per step than the 8-bit resident stack, see REPORT.md)."""
+        v = self._opt("adaptive_default", None)
+        if v is not None:
+            return _truthy(v)
+        parts = self.parts()
+        return bool(parts.get("stream_block")) and parts.get("stream_block") != parts.get("dit_block")
+
+    def choose_rung(self, request: JobRequest, ctx: Optional[RunContext] = None, s=None) -> dict[str, Any]:
+        pick = super().choose_rung(request, ctx, s)
+        choice = pick["choice"]
+        want = choice.mode == "adaptive" or (choice.mode == "fast" and not choice.explicit_rung
+                                             and self.adaptive_default())
+        if choice.explicit_rung and choice.rung == "adaptive":
+            want = True
+        if want:
+            est = pick["estimates"]["adaptive"]
+            budget = pick["budget"]
+            pick.update(rung="adaptive", stepped_down_from=None,
+                        fits=budget is None or est.peak <= budget)
+        return pick
 
     def _own_pool_bytes(self, ctx: RunContext) -> int:
         prefix = f"fasth3/{self.model_id}/"
@@ -209,6 +322,17 @@ class FastH3Adapter(H3ImageAdapter):
         from shutter.families.zimage.pipeline import Meter
         req = job.request
         t0 = time.time()
+        lease = _Lease("fasth3", job.id)
+        try:
+            return self._run(job, ctx, req, t0, lease)
+        finally:
+            lease.release()
+
+    def _run(self, job: Job, ctx: RunContext, req, t0: float, lease: "_Lease") -> dict[str, Any]:
+        import mlx.core as mx
+
+        from shutter.families.fasth3.pipeline import FastH3Pipeline
+        from shutter.families.zimage.pipeline import Meter
         s = self.settings_for(req)
         work = Path(ctx.work_dir)
         work.mkdir(parents=True, exist_ok=True)
@@ -232,6 +356,18 @@ class FastH3Adapter(H3ImageAdapter):
         pipe = FastH3Pipeline(self.model_dir, self.model_id, pool=ctx.models if keep else None, report=ctx.report,
                               check_cancelled=ctx.check_cancelled, meter=meter)
         p = req.params or {}
+        if rid == "adaptive":
+            from shutter.core import adaptive as A
+            from shutter.core.memory import ProcessRssService
+            opts = dict(self._opt("adaptive", None) or {})
+            opts.update(p.get("adaptive") or {})
+            pipe.adaptive_config = A.AdaptiveConfig.from_options(opts)
+            pipe.adaptive_log = str(work / "adaptive.jsonl")
+            if p.get("adaptive_pin") is not None:
+                pipe.adaptive_fixed = int(p["adaptive_pin"])
+            needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2)
+            pipe.adaptive_pending = int(needs.denoise)
+            pipe.adaptive_protected = _protected_running
         sw = p.get("stream_window") or self._opt("stream_window", None)
         if sw:
             pipe.stream_window = max(1, min(16, int(sw)))
@@ -239,6 +375,7 @@ class FastH3Adapter(H3ImageAdapter):
             from shutter.families.fasth3 import lora as FL
             pipe.lora_hook = FL.hook(s.loras, pipe.cfg)
             s.notes.extend(pipe.lora_hook.notes)
+        lease.set(rung=rid)
         res = pipe.generate(s, rid, out_path)
         summ = meter.summary()
         ctx.report(1.0, "done")
@@ -257,6 +394,10 @@ class FastH3Adapter(H3ImageAdapter):
                   "step_s": steps, "per_step_s": round(sorted(steps)[len(steps) // 2], 2) if steps else None}
         if pipe.stream_stats:
             result["stream"] = pipe.stream_stats
+        if rid == "adaptive":
+            result["adaptive"] = pipe.adaptive_summary
+            result["step_pinned"] = res.get("step_pinned")
+            result["adaptive_log"] = pipe.adaptive_log
         if pick["stepped_down_from"]:
             result["stepped_down_from"] = pick["stepped_down_from"]
         return result

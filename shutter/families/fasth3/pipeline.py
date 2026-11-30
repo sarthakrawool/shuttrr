@@ -52,6 +52,9 @@ RUNGS: dict[str, dict[str, Any]] = {
     "staged": {"window": 0, "keep_dit": False},
     "stream_wide": {"window": 8, "keep_dit": False},
     "stream_tight": {"window": 2, "keep_dit": False},
+    # streams the bf16 stack like stream_tight and keeps as many blocks pinned as the Mac can spare, changing it
+    # between blocks (shutter.core.adaptive); same bytes and ops as stream_tight: the same clip
+    "adaptive": {"window": 2, "keep_dit": False, "adaptive": True},
 }
 #: blocks held while streaming the bf16 stack (1.37 GB each): window 8 pushed swap beside Inkling (22 GB) on 64 GB
 BF16_WINDOWS = {"stream_wide": 4, "stream_tight": 2}
@@ -317,6 +320,12 @@ class FastH3Pipeline:
         self.stream_stats: dict[str, Any] = {}
         self.stream_window: Optional[int] = None
         self.timings: dict[str, float] = {}
+        self.adaptive_config = None           # shutter.core.adaptive.AdaptiveConfig (adapter sets it)
+        self.adaptive_log: Optional[str] = None
+        self.adaptive_fixed: Optional[int] = None   # pin exactly this many blocks (knee measurements)
+        self.adaptive_protected = None        # callable -> bool: a protected service (oMLX, Inkling) runs
+        self.adaptive_pending = 0             # denoise working memory not yet allocated when the stack starts
+        self.adaptive_summary: dict[str, Any] = {}
 
     # ---- sizes
     def shell_bytes(self, comp=None) -> int:
@@ -384,6 +393,10 @@ class FastH3Pipeline:
             return self.pool.get(self._key(), lambda: self._load_dit(True), self.dit_c.total_bytes()), None, \
                 (lambda: None)
         shell_pooled = self.pool is not None and self._shell_key() in self.pool
+        if r.get("adaptive"):
+            dit = self.load_shell() if self.pool is not None else self._load_dit(False, self.stream_c)
+            stack = self._adaptive_blocks()
+            return dit, stack, stack.close
         window = (BF16_WINDOWS.get(rung) if self.stream_precision == "bf16" else None) or r["window"]
         if window:
             dit = self.load_shell() if self.pool is not None else self._load_dit(False, self.stream_c)
@@ -442,6 +455,79 @@ class FastH3Pipeline:
             def close(self):
                 pipe.stream_stats = streamer.stats()
                 streamer.close()
+                index.close()
+
+        return Blocks()
+
+    def _adaptive_blocks(self):
+        import mlx.core as mx
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten, tree_unflatten
+        from shutter.core import adaptive as A
+        from shutter.core.stream import group_names_by_block
+        from shutter.families.fasth3.model import Block
+        index = self.stream_c.tensor_index()
+        groups, _ = group_names_by_block(index.names(), pattern=r"^(transformer_blocks)\.(\d+)\.")
+        index.set_nocache(True)
+        unit = max(index.nbytes(g) for g in groups)
+        probe = A.default_fast_probe()
+        cfg = self.adaptive_config or A.AdaptiveConfig()
+        if not cfg.wired_limit_bytes:
+            cfg.wired_limit_bytes = A.wired_limit_bytes(probe if isinstance(probe, A.FastMacProbe) else None)
+        ctl = A.AdaptiveController(unit, unit, len(groups), config=cfg, probe=probe,
+                                   pending_bytes=self.adaptive_pending, protected=self.adaptive_protected,
+                                   log_path=self.adaptive_log)
+        empty = mx.zeros((0,), dtype=mx.float32)
+        pipe = self
+        holder: dict[str, Any] = {}
+        ctx: dict[str, Any] = {}
+
+        def shell_for(local):
+            sh = holder.get("shell")
+            if sh is None:
+                sh = Block(pipe.cfg)
+                nn.quantize(sh, class_predicate=lambda path, m: W.stored_quant(local, path, m))
+                holder["shell"] = sh
+                if pipe.lora_hook is not None:
+                    pipe.lora_hook(sh, None)
+            return sh
+
+        def run_block(i, tensors, x):
+            local = {_BLOCK.sub("", n, count=1): a for n, a in tensors.items()}
+            sh = shell_for(local)
+            if pipe.lora_hook is not None:
+                local = pipe.lora_hook(sh, i, local)
+            sh.update(tree_unflatten(list(local.items())), strict=False)
+            x = sh(x, ctx["temb"], ctx["segs"], ctx["rope"], ctx["route"])
+            mx.eval(x)
+            sh.update(tree_unflatten([(k, empty) for k, _ in tree_flatten(sh.parameters())
+                                      if not (".lora_" in k or k.endswith((".A", ".B")))]), strict=False)
+            return x
+
+        stack = A.AdaptiveStack(index, groups, run_block, ctl, check=self.check, fixed_units=self.adaptive_fixed)
+
+        class Blocks:
+            controller = ctl
+
+            def __call__(self, x, temb, segs, rope, route):
+                ctx.update(temb=temb, segs=segs, rope=rope, route=route)
+                return stack(x)
+
+            def room(self) -> int:
+                return ctl.room()
+
+            @property
+            def pinned(self) -> int:
+                return len(stack.pins)
+
+            def close(self):
+                if stack.closed:
+                    return
+                info = stack.close()
+                pipe.stream_stats = info.pop("stream", {})
+                pipe.adaptive_summary = info
+                ctx.clear()
+                holder.clear()
                 index.close()
 
         return Blocks()
@@ -545,6 +631,8 @@ class FastH3Pipeline:
                 audio = aus.step(k, a_out, audio)
                 mx.eval(video, audio)
                 step_s.append(time.time() - ts)
+                if hasattr(blocks, "controller"):
+                    self.timings.setdefault("step_pinned", []).append(blocks.pinned)
                 self.report(0.08 + 0.8 * (k + 1) / steps, f"step {k + 1} of {steps}")
         finally:
             release()

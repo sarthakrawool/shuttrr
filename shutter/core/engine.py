@@ -238,7 +238,7 @@ except Exception:  # pragma: no cover - only while modes.py is missing or broken
         {"at": 1.00, "id": "stream_tight", "label": "Lowest memory", "detail": "Reads the model from the SSD as it goes, keeping only 2 blocks in memory: lowest memory, slowest."},
     ]
 
-MODES = ("fast", "low_memory")
+MODES = ("fast", "adaptive", "low_memory")
 DEFAULT_MODE = "fast"
 DEFAULT_EFFICIENCY = 0.5
 
@@ -248,7 +248,8 @@ def normalize_mode(v: Any) -> Optional[str]:
     if not isinstance(v, str):
         return None
     k = v.strip().lower().replace("-", "_").replace(" ", "_")
-    return {"fast": "fast", "low_memory": "low_memory", "lowmemory": "low_memory", "low": "low_memory"}.get(k)
+    return {"fast": "fast", "low_memory": "low_memory", "lowmemory": "low_memory", "low": "low_memory",
+            "adaptive": "adaptive", "auto": "adaptive"}.get(k)
 
 
 def clamp_efficiency(v: Any) -> float:
@@ -262,6 +263,8 @@ def clamp_efficiency(v: Any) -> float:
 
 
 def rung_id(mode: str, efficiency: float) -> str:
+    if mode == "adaptive":
+        return "adaptive"
     if mode != "low_memory":
         return _LADDER[0]["id"]
     best = _LADDER[0]
@@ -555,7 +558,7 @@ class Engine:
         if params.get("mode") is None:
             params["mode"] = cur["mode"]
         elif normalize_mode(params["mode"]) is None:
-            raise SubmitError("mode must be one of: fast, low_memory")
+            raise SubmitError("mode must be one of: fast, adaptive, low_memory")
         else:
             params["mode"] = normalize_mode(params["mode"])
         if params.get("efficiency") is None:
@@ -926,6 +929,11 @@ class Engine:
             ladder, used = self._ladder_from_models(ladder)
         out["ladder"] = ladder
         out["measured_for"] = used
+        out["modes"] = [{"id": "fast", "label": "Fast"},
+                        {"id": "adaptive", "label": "Adaptive", "detail": "Uses more memory while the Mac has it "
+                         "free and gives it back when other apps need it, as it runs (FastH3; other models run as "
+                         "Fast)."},
+                        {"id": "low_memory", "label": "Low memory"}]
         return out
 
     def _ladder_from_models(self, ladder: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Optional[dict[str, str]]]:
@@ -959,7 +967,7 @@ class Engine:
         if mode is not None:
             m = normalize_mode(mode)
             if m is None:
-                raise SubmitError("mode must be one of: fast, low_memory")
+                raise SubmitError("mode must be one of: fast, adaptive, low_memory")
         e = None
         if efficiency is not None:
             try:

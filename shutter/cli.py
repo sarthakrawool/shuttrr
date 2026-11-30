@@ -162,8 +162,8 @@ def build_request(args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_mode(s: str) -> str:
     k = s.strip().lower().replace("-", "_").replace(" ", "_")
-    if k not in ("fast", "low_memory"):
-        raise argparse.ArgumentTypeError(f"must be fast or low_memory, got {s!r}")
+    if k not in ("fast", "adaptive", "low_memory"):
+        raise argparse.ArgumentTypeError(f"must be fast, adaptive or low_memory, got {s!r}")
     return k
 
 
@@ -699,7 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--priority", type=int, default=0)
     s.add_argument("--param", action="append", type=parse_param, default=[], metavar="K=V",
                    help="adapter option; value parsed as JSON when possible (repeatable)")
-    s.add_argument("--mode", type=parse_mode, help="fast or low_memory (default: the engine setting)")
+    s.add_argument("--mode", type=parse_mode, help="fast, adaptive or low_memory (default: the engine setting)")
     s.add_argument("--efficiency", type=parse_efficiency, metavar="X",
                    help="low memory efficiency 0..1 (default: the engine setting)")
     s.add_argument("--wait", action="store_true", help="wait for the job and show progress")
@@ -717,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_cancel)
 
     s = sub.add_parser("settings", help="show or change the default mode and efficiency")
-    s.add_argument("--mode", type=parse_mode, help="fast or low_memory")
+    s.add_argument("--mode", type=parse_mode, help="fast, adaptive or low_memory")
     s.add_argument("--efficiency", type=parse_efficiency, metavar="X", help="0..1, used in low memory mode")
     s.set_defaults(func=cmd_settings)
 
