@@ -18,6 +18,8 @@ static sliding-tile window of (wT, wH, wW) = (11, 7, 7) blocks around it. Three 
 * ``"nabla_mask"``  - the block mask expanded to a dense boolean token mask (only for small grids / parity tests);
 * ``"nabla_gather"`` - per chunk of query blocks, gather only the selected key/value blocks (padded to the chunk's
   largest count, padding masked out) and run SDPA on them. Same result, memory bounded by the chunk;
+* ``"nabla_flash"`` - a block-sparse flash kernel walking each query block's selected key blocks
+  (shutter/kernels/nabla_flash.py; NAX loop on M5, steel loop elsewhere): the fast exact path;
 * ``"dense"``  - plain full attention, no mask (the upstream "flash" entry; not what the checkpoint was trained with).
 
 Layout everywhere is channels-last ``(B, T, H, W, C)``, like diffusers' transformer input.
@@ -39,7 +41,7 @@ FRACTAL_BLOCK_SIZE = 8
 BLOCK_TOKENS = FRACTAL_BLOCK_SIZE * FRACTAL_BLOCK_SIZE
 # torch.nn.RMSNorm(eps=None) on a float32 input uses torch.finfo(float32).eps
 F32_EPS = float(np.finfo(np.float32).eps)
-ATTENTION_MODES = ("nabla_union", "nabla_gather", "nabla_mask", "dense")
+ATTENTION_MODES = ("nabla_flash", "nabla_union", "nabla_gather", "nabla_mask", "dense")
 
 
 # --------------------------------------------------------------------------------------------------------- config
@@ -422,7 +424,10 @@ class Attention(nn.Module):
             bm = nabla_block_mask(q, k, attn_ctx["sta"], attn_ctx["threshold"])
             if attn_ctx.get("record") is not None:
                 attn_ctx["record"].append(bm)
-            if mode == "nabla_mask":
+            if mode == "nabla_flash":
+                from shutter.kernels.nabla_flash import nabla_flash
+                o = nabla_flash(q, k, v, bm, scale)
+            elif mode == "nabla_mask":
                 o = nabla_attention_masked(q, k, v, bm, scale)
             else:
                 o = (nabla_attention_union(q, k, v, bm, scale, attn_ctx.get("union_blocks", 8)) if mode == "nabla_union"

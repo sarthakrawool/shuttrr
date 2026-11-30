@@ -9,8 +9,8 @@ Request: `inputs.video` (a clip on this Mac or an upload id). Params:
 
   upscale_factor   2, 2.25 or 4 (default 2). 2.25 = a 1.125x bilinear pre-upscale, then the x2 model
   attention        dense (default: every token pair, as diffusers runs it on CPU/MPS; 17 s per tile forward on an
-                   M5 Max) or nabla (the sparse attention of the released CUDA kernel, computed exactly; ~3.7x slower
-                   on Apple GPUs until a block-sparse kernel exists)
+                   M5 Max) or nabla (the sparse attention of the released CUDA kernel, computed exactly by a
+                   block-sparse flash kernel, shutter/kernels/nabla_flash.py; about dense speed at real NABLA density)
   overlap          minimum tile overlap, 0 up to 1 (default 0.2)
   tiles_batch      tiles per model call, 1..4 (default 1)
   encode_chunk / decode_chunk   latent frames per K-VAE chunk (defaults 4 / 1); the clip is the same for any value
@@ -123,7 +123,7 @@ class KandinskyVSRAdapter(Adapter):
         pa = int(pa) if pa else None
         if pa is not None and not 256 <= pa <= 1 << 20:
             raise ValueError("piece_area must be from 256 to 1048576 latent pixels")
-        return {"scale": scale, "attention": "nabla_union" if att == "nabla" else "dense", "overlap": ov,
+        return {"scale": scale, "attention": "nabla_flash" if att == "nabla" else "dense", "overlap": ov,
                 "tiles_batch": tb, "encode_chunk": ec, "decode_chunk": dc, "decode": dm, "piece_area": pa,
                 "seed": int(p.get("seed", request.seed or 0))}
 

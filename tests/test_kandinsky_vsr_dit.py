@@ -542,3 +542,20 @@ def test_dense_per_head_and_compiled_block_bit_identical():
     cos, sin = mx.cos(mx.arange(64 * 8).reshape(64, 8) * 0.1), mx.sin(mx.arange(64 * 8).reshape(64, 8) * 0.1)
     eager = TR.apply_rotary(mx.fast.rms_norm(t.astype(mx.float32), w, TR.F32_EPS).astype(t.dtype), cos, sin)
     assert mx.array_equal(TR.qk_norm_rope(t, w, cos, sin), eager).item()
+
+
+def test_nabla_flash_kernel_matches_masked_attention():
+    import mlx.core as mx
+    from shutter.families.kandinsky_vsr import transformer as TR
+    from shutter.kernels import nabla_flash as NF
+    if not mx.metal.is_available():
+        pytest.skip("needs a Metal GPU")
+    rng = np.random.default_rng(1)
+    B, H, nb, D = 1, 3, 12, 64
+    q, k, v = (mx.array(rng.standard_normal((B, H, nb * 64, D)).astype(np.float32)).astype(mx.bfloat16)
+               for _ in range(3))
+    m = mx.array(rng.random((B, H, nb, nb)) < 0.4) | mx.eye(nb, dtype=mx.bool_)[None, None]
+    ref = TR.nabla_attention_masked(q, k, v, m, 0.125).astype(mx.float32)
+    for impl in ("auto", "steel"):
+        o = NF.nabla_flash(q, k, v, m, 0.125, impl=impl).astype(mx.float32)
+        assert mx.abs(o - ref).max().item() <= 0.02 * mx.abs(ref).max().item(), impl
