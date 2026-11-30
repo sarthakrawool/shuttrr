@@ -191,6 +191,9 @@ Fun / control and camera models, speech-to-video and Animate models, fp8 and sca
 The engine listens on `http://127.0.0.1:8484` (local only by default).
 
 - **Shuttrr API:** submit requests, watch progress, load and unload models. See [docs/API.md](docs/API.md).
+- **AI agents (OpenCode, Claude Code, Claude Desktop, scripts):** `shutter mcp` gives an agent Shuttrr as tools
+  (list and load models, submit and follow requests, read logs, manage the queue), and
+  `GET /v1/openapi.json` describes every route. See [docs/AGENTS.md](docs/AGENTS.md).
 - **OpenAI-compatible images:** `POST /v1/images/generations` and `/v1/images/edits`.
 - **ComfyUI:** [ComfyUI-Shuttrr](https://github.com/sarthakrawool/ComfyUI-Shuttrr) adds Shuttrr Image and Shuttrr
   Video nodes. Clone it into `ComfyUI/custom_nodes`, keep the Shuttrr app open, and the results come back as normal
@@ -236,7 +239,7 @@ Press **Copy Diagnostics** on the app's Server tab and paste it into a
 
 ## Docs
 
-[Install guide](docs/INSTALL.md) · [API](docs/API.md) · [Modes](docs/MODES.md) ·
+[Install guide](docs/INSTALL.md) · [API](docs/API.md) · [Agents](docs/AGENTS.md) · [Modes](docs/MODES.md) ·
 [Integrations](docs/INTEGRATIONS.md) · [Architecture](docs/ARCHITECTURE.md) · [Developing](docs/DEVELOPING.md)
 
 ## License

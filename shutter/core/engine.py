@@ -36,6 +36,7 @@ from shutter.core.memory import (
 )
 from shutter.core import memory as _memory
 from shutter.core.pool import ModelPool
+from shutter.core.joblog import JobLog
 from shutter.core.queue import EventBus, JobStore
 from shutter.core.registry import AdapterUnavailable, Registry, UnknownModel
 from shutter.core import files as _files
@@ -412,6 +413,7 @@ class Engine:
 
         self.store = JobStore(self.config.db_path)
         self.bus = EventBus()
+        self.joblog = JobLog()   # per-request timeline for agents (GET /v1/jobs/{id}/log)
         self.headroom_auto = self.config.headroom_auto
         try:
             total = int(self.probe.sample().total)
@@ -734,6 +736,97 @@ class Engine:
                 self._publish("job.cancelled", job)
         self._wake.set()
         return job
+
+    # ------------------------------------------------------------------ agent control (docs/AGENTS.md)
+
+    def wait(self, job_id: str, timeout: float) -> Optional[Job]:
+        """Block until the request is done, failed or cancelled, or `timeout` seconds pass; returns it as it is then
+        (None when unknown). Listens on the event bus, with a slow poll as a safety net."""
+        job = self.get(job_id)
+        if job is None or job.state in FINISHED_STATES or timeout <= 0:
+            return job
+        deadline = time.monotonic() + timeout
+        sub = self.bus.subscribe(maxlen=200)
+        try:
+            job = self.get(job_id)
+            while job is not None and job.state not in FINISHED_STATES:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                ev = sub.get(min(left, 1.0))
+                if ev is None or ev.job_id == job_id:
+                    job = self.get(job_id)
+        finally:
+            sub.close()
+        return job
+
+    def queue_order(self) -> list[Job]:
+        """Queued and waiting requests in the order they will run (highest priority first, then oldest)."""
+        jobs = self.store.list([JobState.QUEUED, JobState.WAITING_MEMORY], limit=1000)
+        jobs.sort(key=lambda j: (-int(j.request.priority or 0), j.created_at))
+        for j in jobs:
+            j.expected_s = self._expected_seconds(j)
+        return jobs
+
+    def set_priority(self, job_id: str, priority: int) -> Optional[Job]:
+        """Change a queued request's priority (higher runs first). Raises SubmitError once it has started."""
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise SubmitError("priority must be an integer")
+        with self._lock:
+            if self._running is not None and self._running.id == job_id:
+                raise SubmitError("this request is already running; priority only changes the order of the queue")
+            job = self.store.get(job_id)
+            if job is None:
+                return None
+            if job.state not in (JobState.QUEUED, JobState.WAITING_MEMORY):
+                raise SubmitError(f"this request is {job.state.value}; only a queued request can change priority")
+            job.request.priority = priority
+            self.store.update(job)
+        self._publish("job.priority", job, priority=priority)
+        self._wake.set()
+        return job
+
+    def retry(self, job_id: str, changes: Optional[dict[str, Any]] = None,
+              client: Optional[str] = None) -> Optional[Job]:
+        """Queue a new request with the same settings as an earlier one (any finished or queued one), with
+        `changes` applied on top (e.g. a new seed or prompt; `params` entries merge). None when unknown."""
+        old = self.get(job_id)
+        if old is None:
+            return None
+        if is_load(old.request):
+            raise SubmitError("a model load cannot be retried; POST /v1/models/<id>/load again")
+        d = old.request.to_dict()
+        d["params"] = {k: v for k, v in (d.get("params") or {}).items() if not str(k).startswith("_")}
+        if d.get("output") and old.result.get("output") == d["output"] and not (changes or {}).get("output"):
+            d["output"] = None          # the old request's own output path: the retry gets a fresh one
+        for k, v in (changes or {}).items():
+            if k == "params" and isinstance(v, dict):
+                d["params"] = {**d["params"], **v}
+            elif k == "inputs" and isinstance(v, dict):
+                d["inputs"] = {**(d.get("inputs") or {}), **v}
+            else:
+                d[k] = v
+        job = self.submit(JobRequest.from_dict(d), client=client or old.client)
+        self._publish("job.retry_of", job, retry_of=job_id)
+        return job
+
+    def cancel_many(self, model: Optional[str] = None, client: Optional[str] = None,
+                    running: bool = False) -> list[str]:
+        """Cancel every queued/waiting request (optionally only one model's or one client's), and the running one
+        too when `running`. Returns the ids cancelled (or asked to stop)."""
+        def match(j: Job) -> bool:
+            return (model is None or j.request.model == model) and (client is None or j.client == client)
+        ids = [j.id for j in self.store.list([JobState.QUEUED, JobState.WAITING_MEMORY], limit=5000) if match(j)]
+        if running:
+            with self._lock:
+                r = self._running
+                if r is not None and match(r) and not r.cancel_requested:
+                    ids.append(r.id)
+        out = []
+        for jid in ids:
+            if self.cancel(jid) is not None:
+                out.append(jid)
+        return out
 
     def pause(self) -> None:
         self._paused = True
@@ -1145,7 +1238,10 @@ class Engine:
             data.setdefault("state", job.state.value)
             if job.message and "message" not in data:
                 data["message"] = job.message
-        self.bus.publish(Event(kind, job_id=job.id if job else None, data=data))
+        ev = Event(kind, job_id=job.id if job else None, data=data)
+        if job is not None:
+            self.joblog.record(ev)
+        self.bus.publish(ev)
 
     def _wait(self, seconds: float) -> None:
         """Interruptible sleep: returns early on submit/cancel/resume/stop."""

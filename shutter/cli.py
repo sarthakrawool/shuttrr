@@ -666,6 +666,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- parser
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Run the MCP server on stdin/stdout (docs/AGENTS.md). It talks to the running engine over HTTP."""
+    from shutter import mcp_server
+    return mcp_server.main(args.url)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="shutter", description="Shuttrr: runs big video and voice models in less memory")
     p.add_argument("--url", help="daemon URL (default from config, http://127.0.0.1:8484)")
@@ -754,6 +760,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--add", metavar="MODEL_ID", help="also add the build to ~/.shutter/config.json under this id")
     s.set_defaults(func=cmd_convert)
 
+    sub.add_parser("mcp", help="run an MCP server on stdio so agents (OpenCode, Claude) can use Shuttrr as tools"
+                   ).set_defaults(func=cmd_mcp)
     s = sub.add_parser("init", help="write a default ~/.shutter/config.json")
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_init)
