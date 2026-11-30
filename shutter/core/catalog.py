@@ -561,11 +561,10 @@ H3IMAGE_CHECKED = [
          mlx_peaks_gb={"stream_tight": 3.73}),
 ]
 CATALOG["minimax-h3-image-8bit"] = {
-    "name": "MiniMax-H3-Image (Beta)",
+    "name": "MiniMax-H3-Image",
     "summary": "Pictures from a text prompt in 6 steps, or edits of up to 3 of your own pictures (<Picture 1>): "
                "photos, illustrations, 3D animated looks and legible text. Licensed by MiniMax, not for use in the EU, "
                "the UK, South Korea or the USA.",
-    "beta": True,
     "kind": "image", "adapter": "h3-image", "family": "h3-image", "variant": "minimax-h3-image",
     "repo": "SarthakRawool/MiniMax-H3-Image-MLX-8bit-LowMem", "folder": "MiniMax-H3-Image-MLX-8bit-LowMem",
     "revision": H3IMAGE_Q8["revision"], "files": H3IMAGE_Q8["files"],
