@@ -236,11 +236,16 @@ SCHEMAS: dict[str, Any] = {
         "duration_s": {"type": "number"}, "fps": {"type": "number"}, "steps": {"type": "integer"},
         "guidance": {"type": "number"}, "seed": {"type": "integer"},
         "inputs": {"type": "object", "additionalProperties": {"type": "string"},
-                   "description": "role -> absolute path on this Mac or an upload id: image, audio, video, mask"},
+                   "description": "role -> absolute path on this Mac or an upload id: image, audio, video, mask. "
+                                  "Qwen-Image-Edit: image, image_2, image_3 (Picture 1-3; at most 3 with params.images)"},
         "output": {"type": ["string", "null"], "description": "Where to write the result (default outputs/)."},
         "priority": {"type": "integer", "description": "Higher runs first (default 0)."},
         "params": {"type": "object", "additionalProperties": True, "description":
-                   "Model-specific settings plus mode (fast|adaptive|low_memory), efficiency 0..1 and lease_s."},
+                   "Model-specific settings plus mode (fast|adaptive|low_memory), efficiency 0..1 and lease_s. "
+                   "Qwen-Image-Edit: images (list of picture paths, at most 3 pictures in all), preset "
+                   "(none|portrait: skin LoRA + preserve_face full), preserve_face (off|full|detail, true = full), "
+                   "skin_strength (0..1.5, default 0.6 with the portrait preset), skin_lora (false or a path), "
+                   "face_strength 0..1, speed (fast|full)."},
         "client": {"type": "string", "description": "Your agent's name, shown in the app."}}},
     "Job": {"type": "object", "properties": {
         "id": {"type": "string"},

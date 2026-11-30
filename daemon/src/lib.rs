@@ -13,6 +13,7 @@ pub mod locks;
 pub mod memory;
 pub mod modes;
 pub mod protocol;
+pub mod qwen;
 pub mod stats;
 pub mod store;
 pub mod util;

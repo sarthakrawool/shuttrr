@@ -159,6 +159,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/system", get(system))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}/load", post(load_model))
+        .route("/v1/models/{id}/request-options", get(request_options))
         .route("/v1/models/{id}/unload", post(unload_model))
         .route("/v1/catalog", get(catalog))
         .route("/v1/catalog/{id}/download", post(start_download).delete(stop_download))
@@ -195,6 +196,19 @@ async fn models(State(s): State<AppState>) -> Response {
 
 // ---- load / unload. The Python engine (`shutter serve`) loads a model ahead of a request through its queue and
 // memory guard; this daemon's worker protocol has no load step yet, so it says so instead of pretending.
+
+/// GET /v1/models/<id>/request-options: what the app's New request sheet offers. Only Qwen-Image-Edit has its
+/// options here (src/qwen.rs, same shape as the Python engine); other models answer 404, which the app reads as
+/// "no options" (its older behaviour).
+async fn request_options(State(s): State<AppState>, AxPath(id): AxPath<String>) -> Response {
+    let cfg = &s.engine.cfg;
+    match cfg.models.get(&id) {
+        Some(spec) if crate::qwen::is_qwen(&cfg.models, &id) => {
+            json_resp(200, &crate::qwen::request_options(&id, spec, &cfg.home))
+        }
+        _ => err(404, &format!("this engine has no request options for {id}")),
+    }
+}
 
 async fn load_model(AxPath(id): AxPath<String>) -> Response {
     err(501, &format!("{id} loads when a request needs it; this engine cannot load it ahead of time. \
