@@ -331,6 +331,8 @@ class FastH3Pipeline:
         self.adaptive_pending = 0             # denoise working memory not yet allocated when the stack starts
         self.adaptive_summary: dict[str, Any] = {}
         self.adaptive_grant = None            # Switchboard grant (resize(gb) -> gb) or None
+        self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
+        self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
         self.adaptive_base = 0                # bytes the request needs without pins (grant = base + pins)
 
     def use_stream_precision(self, which: str) -> None:
@@ -666,8 +668,11 @@ class FastH3Pipeline:
         x2 = self.x2_path() if s.x2 else None
         if s.x2 and x2 is None:
             raise RuntimeError("this FastH3 build has no 2x decoder (x2/ folder)")
-        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=4)
+        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=int(self.decode_batch or 4))
         lat = PK.unpatchify(video[held:], lf, lh, lw, self.cfg.in_channels, self.cfg.patch_size)
+        if self.save_latents:
+            mx.eval(lat, audio)
+            np.savez(self.save_latents, video=np.array(lat.astype(mx.float32)), audio=np.array(audio.astype(mx.float32)))
         self.check()
         frames = dec.frames(lat)
         del dec
