@@ -356,6 +356,9 @@ class FastH3Adapter(H3ImageAdapter):
         pipe = FastH3Pipeline(self.model_dir, self.model_id, pool=ctx.models if keep else None, report=ctx.report,
                               check_cancelled=ctx.check_cancelled, meter=meter)
         p = req.params or {}
+        if _truthy(self._opt("text_cache", True)) and not _truthy(p.get("no_text_cache", False)):
+            import os
+            pipe.text_cache_dir = Path(os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser() / "cache" / "fasth3-text"
         if rid == "adaptive":
             from shutter.core import adaptive as A
             from shutter.core.memory import ProcessRssService

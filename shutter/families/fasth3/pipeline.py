@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -557,9 +558,7 @@ class FastH3Pipeline:
         if kimgs and not (self.dir / "vision").is_dir():
             raise RuntimeError("this FastH3 build has no vision/ folder: a first or last frame needs the picture "
                                "reader of the MiniMax-H3-Image build")
-        text_side = _TextSide(self.dir, self.check, self.report)
-        text, truncated, tags = text_side.encode(s.prompt, kimgs or None)
-        del text_side
+        text, truncated, tags = self._encode_cached(s.prompt, kimgs)
         if truncated:
             s.notes.append("the prompt was longer than 1024 tokens: the end was cut off")
         condition = None
@@ -686,6 +685,45 @@ class FastH3Pipeline:
                 "width": int(frames.shape[2]), "height": int(frames.shape[1]), "rows": int(packed.rows),
                 "forwards": steps, "sparsity": sparse, "seconds_total": round(time.time() - t0, 1),
                 **self.timings}
+
+    text_cache_dir: Optional[Path] = None      # set to cache prompt encodings (adapter: <home>/cache/fasth3-text)
+
+    def _encode_cached(self, prompt: str, kimgs: list):
+        """The prompt encoder's output, from the cache when the same prompt (and keyframes) was read before: the
+        32B encoder takes ~3-10 s and ~0.4 GB per read and gives the same states every time."""
+        import hashlib
+        import mlx.core as mx
+        key = None
+        if self.text_cache_dir is not None:
+            h = hashlib.sha256(prompt.encode())
+            h.update(str(self.dir.resolve()).encode())
+            for im in kimgs:
+                h.update(np.ascontiguousarray(np.asarray(im)).tobytes())
+            key = Path(self.text_cache_dir) / f"{h.hexdigest()[:32]}.npz"
+            if key.exists():
+                try:
+                    z = np.load(key)
+                    states = mx.array(z["states"]).astype(getattr(mx, str(z["dtype"])))
+                    self.timings["text_cache"] = "hit"
+                    return states, bool(z["truncated"]), [int(t) for t in z["tags"]]
+                except Exception:
+                    pass
+        text_side = _TextSide(self.dir, self.check, self.report)
+        text, truncated, tags = text_side.encode(prompt, kimgs or None)
+        del text_side
+        if key is not None:
+            try:
+                key.parent.mkdir(parents=True, exist_ok=True)
+                tmp = key.with_suffix(".tmp.npz")
+                mx.eval(text)
+                np.savez(tmp, states=np.array(text.astype(mx.float32)), dtype=str(text.dtype).split(".")[-1],
+                         truncated=truncated,
+                         tags=np.asarray(tags if tags is not None else [], dtype=np.int32))
+                os.replace(tmp, key)
+                self.timings["text_cache"] = "miss"
+            except Exception:
+                pass
+        return text, truncated, tags
 
     def _unclipped(self, avae, latents):
         """The audio decoder's waveform without its hard clip at +-1, scaled down whole when it overshoots

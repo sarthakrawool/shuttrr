@@ -35,3 +35,27 @@ def test_hmajor_matches_reference(impl, sparsity):
     assert out.shape == ref.shape
     assert np.abs(out - ref).max() <= 8e-3          # one bf16 step; bit-equal to the gather path with NAX
     assert np.abs(out - ref).mean() <= 1e-4
+
+
+def test_text_cache_roundtrip(tmp_path, monkeypatch):
+    from shutter.families.fasth3 import pipeline as P
+    calls = []
+
+    class FakeText:
+        def __init__(self, *a):
+            pass
+
+        def encode(self, prompt, images=None):
+            calls.append(prompt)
+            return mx.arange(12, dtype=mx.float32).reshape(1, 3, 4).astype(mx.bfloat16) / 7, False, [1, 1, 0]
+
+    monkeypatch.setattr(P, "_TextSide", FakeText)
+    pipe = P.FastH3Pipeline.__new__(P.FastH3Pipeline)
+    pipe.dir, pipe.check, pipe.report, pipe.timings = tmp_path, (lambda: None), (lambda *a: None), {}
+    pipe.text_cache_dir = tmp_path / "cache"
+    a = pipe._encode_cached("hello", [])
+    b = pipe._encode_cached("hello", [])
+    assert calls == ["hello"] and pipe.timings["text_cache"] == "hit"
+    assert a[0].dtype == b[0].dtype == mx.bfloat16 and mx.array_equal(a[0], b[0]).item() and b[2] == [1, 1, 0]
+    pipe._encode_cached("other", [])
+    assert calls == ["hello", "other"]
