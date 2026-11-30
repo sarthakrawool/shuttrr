@@ -314,7 +314,7 @@ def test_vae_tiles_cover_the_image_with_overlap():
 def test_catalog_entry_pinned_with_licence_gate():
     from shutter.core import catalog as C
     e = C.CATALOG["minimax-h3-image-8bit"]
-    assert e["adapter"] == "h3-image" and e["kind"] == "image" and e["beta"] and e["revision"]
+    assert e["adapter"] == "h3-image" and e["kind"] == "image" and not e.get("beta") and e["revision"]
     assert "MiniMax-H3-Image" in e["name"]
     assert all(f["sha256"] for f in e["files"] if f["path"].endswith(".safetensors"))
     assert any("United States" in p for p in e["licence"]["points"])
