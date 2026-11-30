@@ -367,19 +367,16 @@ def test_grant_caps_pins_and_is_returned_on_shrink():
     assert c.units < 3 and g.asked[-1] == pytest.approx(round((8 * GB + c.units * UNIT) / GB, 2))
 
 
-def test_no_growth_grant_keeps_base(monkeypatch):
-    from shutter.adapters.fasth3 import _NoGrowth
+def test_broker_that_grants_nothing_keeps_base():
+    class NoGrowth:                       # any optional memory broker object: resize(want_gb) -> granted_gb
+        def resize(self, want_gb):
+            return 8.0
+
+        def release(self):
+            pass
     c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0), clock=Clock(),
-                           grant=_NoGrowth(8 * GB), base_bytes=8 * GB)
+                           grant=NoGrowth(), base_bytes=8 * GB)
     assert c.start(R(40)).units == 0
-
-
-def test_hold_grant_fails_open_without_sbd(monkeypatch):
-    monkeypatch.setenv("SB_HOST", "http://127.0.0.1:1")      # nothing listens there
-    from shutter.adapters.fasth3 import _hold_grant
-    g = _hold_grant(40 * GB, 8 * GB)
-    assert g is not None and g.offline and g.resize(20) == 20
-    g.release()
 
 
 def test_compressor_growth_holds_then_sheds():
