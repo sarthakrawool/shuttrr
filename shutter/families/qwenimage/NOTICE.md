@@ -35,7 +35,7 @@ Changes made for Shuttrr: one module per part; diffusers / transformers paramete
 can run as a streamed stack (shutter.core.stream / shutter.core.adaptive); the prompt reader runs one layer at a time;
 the VAE evaluates block by block; picture-only VAE (no temporal convolutions); switches between mflux's and
 diffusers' conventions (`pipeline.QwenEditPipeline.preproc / rope_mode / precision`). With mflux's conventions the
-output is bit-identical to mflux 0.24 for the same weights and seed (shutter-ref/sync/qwen-edit/REPORT.md).
+output is bit-identical to mflux 0.24 for the same weights and seed.
 
 The prompt template, picture sizes and schedule follow diffusers 0.43 `QwenImageEditPlusPipeline` (Apache 2.0,
 https://github.com/huggingface/diffusers).
