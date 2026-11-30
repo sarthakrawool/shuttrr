@@ -80,7 +80,10 @@ def quantize_tensor(name: str, t, bits: int = QUANT_BITS):
 
 def convert_transformer(src: Path, out: Path, log=print, bits: int = QUANT_BITS) -> dict:
     import mlx.core as mx
-    idx = json.loads((src / "diffusion_pytorch_model.safetensors.index.json").read_text())["weight_map"]
+    name = "diffusion_pytorch_model.safetensors.index.json"
+    if not (src / name).exists():
+        name = "model.safetensors.index.json"          # a build's transformer-bf16/ (hard links to the release)
+    idx = json.loads((src / name).read_text())["weight_map"]
     out.mkdir(parents=True, exist_ok=True)
     blocks: dict[int, list[str]] = {}
     shell: list[str] = []
