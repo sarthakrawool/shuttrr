@@ -428,6 +428,7 @@ class Worker:
         self._running_id = jid
         acquired: list[str] = []
         prev_limit = None
+        metal_info = None
         prog = {"last_sent": -1e9, "pending": None, "value": 0.0, "stage": ""}
 
         def flush_progress(force: bool = False) -> None:
@@ -518,9 +519,10 @@ class Worker:
                 # Hard cap: MLX may not grow past what macOS could give when the daemon admitted this job (plus
                 # what this worker already holds). The daemon's watchdog stops the worker if the Mac gets short.
                 try:
-                    from shutter.core.memory import admission_budget
+                    from shutter.core.memory import admission_budget, metal_clamp
                     active = int(getattr(mx, "get_active_memory", lambda: 0)())
                     cap = active + admission_budget(self.probe.sample(), self.guard.headroom_bytes)
+                    cap, metal_info = metal_clamp(int(cap))
                     prev_limit = mx.set_memory_limit(int(cap))
                 except Exception:
                     prev_limit = None
@@ -536,6 +538,8 @@ class Worker:
             if self._cancel.is_set():  # adapter swallowed the Cancelled
                 raise Cancelled("worker shutting down" if self._stop.is_set() else "cancelled")
             result = dict(result)
+            if metal_info is not None:
+                result.setdefault("metal_ceiling", metal_info)
             result.setdefault("output", request.output)
             result.setdefault("seconds", round(time.perf_counter() - t0, 3))
             result["peak_bytes"] = self._peak_bytes(adapter, result)

@@ -709,6 +709,31 @@ class Watchdog:
         return ACTION_RELIEVE, f"{why}; freeing caches"
 
 
+#: MLX memory limit never above this share of the Metal working-set ceiling (max_recommended_working_set_size)
+METAL_CEILING_SHARE = 0.95
+
+
+def metal_clamp(limit: int, ceiling: Optional[int] = None) -> tuple[int, dict[str, Any]]:
+    """Clamp an MLX memory limit to METAL_CEILING_SHARE x the Metal working-set ceiling, past which macOS starts
+    paging GPU memory. MLX's limit is a guideline, not a cap: above it MLX frees its buffer cache first and waits
+    for running work, then allocates anyway, so a lower limit means earlier cache frees, never a refused job.
+    Returns (limit, {"ceiling_bytes", "limit_bytes", "clamped"}); unchanged when the ceiling is unknown."""
+    if ceiling is None:
+        try:
+            from shutter.core.chip import chip_info
+            ceiling = chip_info().get("metal_ceiling_bytes")
+        except Exception:
+            ceiling = None
+    info: dict[str, Any] = {"ceiling_bytes": int(ceiling) if ceiling else None, "limit_bytes": int(limit),
+                            "clamped": False}
+    if ceiling:
+        top = int(METAL_CEILING_SHARE * int(ceiling))
+        if limit > top:
+            info.update(limit_bytes=top, clamped=True, unclamped_bytes=int(limit))
+            return top, info
+    return int(limit), info
+
+
 def admission_budget(sample: MemorySample, headroom_bytes: int = 0) -> int:
     """What a request may use right now: the memory macOS can hand over without swapping (free + inactive +
     purgeable + speculative, see parse_vm_stat), minus an optional user-set headroom (0 by default)."""
