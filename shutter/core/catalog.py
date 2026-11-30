@@ -590,7 +590,7 @@ CATALOG["minimax-h3-image-8bit"] = {
 # Both are planned Shuttrr repos (the upload needs the user's yes): until then they 404. FASTH3_PUBLISHED is the one
 # switch: False = listed as "Coming soon" (not downloadable, the Hub is not even asked); True = downloadable once the
 # Hub shows every pinned file (check_remote). 8-bit / fully resident stays out until the full-memory test passes.
-FASTH3_PUBLISHED = False
+FASTH3_PUBLISHED = True     # 4-bit repo live and verified 2026-11-30 (bf16 repo: not uploaded)
 FASTH3_LICENCE = {
     "name": "MiniMax H3 Community License Agreement",
     "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
@@ -633,7 +633,7 @@ CATALOG["fasth3-8step-4bit"] = {
                         gen_peak_gb=6.2, note="4-bit stream_tight, 22.6 s/step")],
 }
 CATALOG["fasth3-8step-bf16"] = {
-    **_FASTH3_COMMON, "name": "FastH3 (MiniMax H3) (Beta)", "variant_label": "bf16, streamed (released precision)",
+    **_FASTH3_COMMON, "coming_soon": True,          # its repo is not uploaded (separate approval) "name": "FastH3 (MiniMax H3) (Beta)", "variant_label": "bf16, streamed (released precision)",
     "repo": "SarthakRawool/FastH3-8-Step-V2-MLX-bf16-LowMem", "folder": "FastH3-8-Step-V2-MLX-bf16-LowMem",
     "revision": FASTH3_BF16["revision"], "files": FASTH3_BF16["files"],
     "size_gb": round(sum(f["size"] for f in FASTH3_BF16["files"]) / GB, 1), "min_memory_gb": 48, "min_total_gb": 48,
@@ -728,8 +728,11 @@ def remote_ready(model_id: str, files_of: Optional[Callable[[str], list[dict[str
         return hit[1]
     try:
         have = {f["path"]: f for f in (files_of or _hf_files)(e["repo"])}
+        # the Hub gives sha256 only for LFS files; small files (configs, LICENSE) are compared by size here and by
+        # sha256 after the download (verify_files)
         ok = all(f["path"] in have and have[f["path"]].get("size") == f["size"]
-                 and (not f.get("sha256") or have[f["path"]].get("sha256") == f["sha256"])
+                 and (not f.get("sha256") or not have[f["path"]].get("sha256")
+                      or have[f["path"]].get("sha256") == f["sha256"])
                  for f in e.get("files") or [])
     except Exception:
         ok = hit[1] if hit else False

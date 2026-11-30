@@ -504,11 +504,25 @@ def test_single_models_are_their_own_group():
     assert rows[0]["group"] == "z-image-turbo-8bit" and not rows[0]["variant_pick"]
 
 
-def test_fasth3_coming_soon_until_published(monkeypatch):
+def test_fasth3_coming_soon_switch(monkeypatch):
     from shutter.core import catalog as C
-    assert C.FASTH3_PUBLISHED is False
+    assert C.FASTH3_PUBLISHED is True               # 4-bit repo live
+    assert not C.CATALOG["fasth3-8step-4bit"]["coming_soon"]
+    assert C.CATALOG["fasth3-8step-bf16"]["coming_soon"]   # its repo is not uploaded
     asked = []
-    for mid in ("fasth3-8step-4bit", "fasth3-8step-bf16"):
-        assert C.CATALOG[mid]["coming_soon"]
-        assert C.remote_ready(mid, files_of=lambda repo: asked.append(repo) or []) is False
-    assert asked == []                    # the Hub is not even asked while the flag is off
+    assert C.remote_ready("fasth3-8step-bf16", files_of=lambda repo: asked.append(repo) or []) is False
+    assert asked == []                    # the Hub is not even asked while a package is Coming soon
+
+
+def test_remote_ready_small_files_without_hub_sha(monkeypatch):
+    from shutter.core import catalog as C
+    mid = "fasth3-8step-4bit"
+    monkeypatch.setitem(C.CATALOG[mid], "coming_soon", False)
+    C._remote_cache.pop(mid, None)
+    hub = [{"path": f["path"], "size": f["size"],
+            "sha256": f["sha256"] if f["size"] > 10 * 2**20 else None} for f in C.CATALOG[mid]["files"]]
+    assert C.remote_ready(mid, files_of=lambda repo: hub)
+    C._remote_cache.pop(mid, None)
+    hub[0] = dict(hub[0], size=hub[0]["size"] + 1)
+    assert not C.remote_ready(mid, files_of=lambda repo: hub)
+    C._remote_cache.pop(mid, None)
