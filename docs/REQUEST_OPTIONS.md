@@ -59,3 +59,12 @@ starting values back. Both answer with the new request-options. Takes effect for
 
 POST /v1/jobs already takes `width`, `height`, `frames` (or `duration_s`), `steps`, `guidance`, `seed`, `mode`;
 `shift` and `vae_tile` go in `params`.
+
+## Qwen-Image-Edit
+
+`kind: image`, `editable: false` (no size, steps or guidance fields: the edit keeps the first picture's shape at
+1 MP and the speed preset sets the steps), `references: 3` with `references_required: true`, `lora: true`, and the
+portrait controls: `portrait` (offer the Portrait switch), `portrait_default`, `preserve_face_choices`
+(off / full / detail), `preserve_face_default` ("off"), `portrait_preserve_face` (what the switch picks, "full"),
+`skin_strength_default` (0.6), `skin_strength_min` / `skin_strength_max`, `skin_lora_installed`. The app sends
+`params.preset` ("portrait" / "none"), `params.preserve_face` and, with the preset on, `params.skin_strength`.

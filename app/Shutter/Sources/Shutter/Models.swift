@@ -1182,11 +1182,29 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     var downloadStarted: Bool = false
     /// The memory mode the model recommends ("adaptive" for FastH3); "" = none, the engine setting applies.
     var recommendedMode: String = ""
+    /// Qwen-Image-Edit: the pictures are what gets edited, so at least one is required.
+    var referencesRequired: Bool = false
+    /// Qwen-Image-Edit: the Portrait preset (skin LoRA + Preserve face), whether it starts on, the Preserve face
+    /// choices (off / full / detail), the one the preset picks, and the skin LoRA strength slider.
+    var portrait: Bool = false
+    var portraitDefault: Bool = false
+    var preserveFaceChoices: [StylePreset] = []
+    var preserveFaceDefault: String = "off"
+    var portraitPreserveFace: String = "full"
+    var skinStrengthDefault: Double = 0.6
+    var skinStrengthMin: Double = 0
+    var skinStrengthMax: Double = 1.5
+    var skinLoraInstalled: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case model, kind, styles, lora, references, editable, textureFix = "texture_fix", textureFixDefault = "texture_fix_default", defaults, macDefaults = "mac_defaults", userDefaults = "user_defaults"
         case sizes, limits, estimate, vae, downloadStarted = "download_started"
         case recommendedMode = "recommended_mode"
+        case referencesRequired = "references_required", portrait, portraitDefault = "portrait_default"
+        case preserveFaceChoices = "preserve_face_choices", preserveFaceDefault = "preserve_face_default"
+        case portraitPreserveFace = "portrait_preserve_face", skinStrengthDefault = "skin_strength_default"
+        case skinStrengthMin = "skin_strength_min", skinStrengthMax = "skin_strength_max"
+        case skinLoraInstalled = "skin_lora_installed"
     }
 
     var isImage: Bool { kind == "image" }
@@ -1210,6 +1228,16 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         vae = c.optional(.vae)
         downloadStarted = c.value(.downloadStarted, false)
         recommendedMode = c.value(.recommendedMode, "")
+        referencesRequired = c.value(.referencesRequired, false)
+        portrait = c.value(.portrait, false)
+        portraitDefault = c.value(.portraitDefault, false)
+        preserveFaceChoices = c.value(.preserveFaceChoices, [])
+        preserveFaceDefault = c.value(.preserveFaceDefault, "off")
+        portraitPreserveFace = c.value(.portraitPreserveFace, "full")
+        skinStrengthDefault = c.value(.skinStrengthDefault, 0.6)
+        skinStrengthMin = c.value(.skinStrengthMin, 0)
+        skinStrengthMax = c.value(.skinStrengthMax, 1.5)
+        skinLoraInstalled = c.value(.skinLoraInstalled, true)
     }
 }
 

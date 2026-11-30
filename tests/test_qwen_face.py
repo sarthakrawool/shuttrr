@@ -31,7 +31,8 @@ def test_mask_soft_and_centred():
 @pytest.mark.parametrize("mode", ["full", "detail"])
 def test_preserve_identity_when_same_picture(monkeypatch, mode):
     pytest.importorskip("PIL")
-    img = (np.random.default_rng(1).uniform(0, 255, (400, 300, 3))).astype(np.uint8)
+    yy, xx = np.mgrid[0:400, 0:300]
+    img = np.stack([xx * 0.8, yy * 0.6, (xx + yy) * 0.35], -1).astype(np.uint8)  # smooth: detail adds ~nothing
     pts = _pts(76) * 0.5
     monkeypatch.setattr(F, "detect", lambda ims: [[{"box": [0, 0, 1, 1], "points": pts}]] * 2)
     out, note = F.preserve(img, img, mode)
@@ -132,3 +133,22 @@ def test_portrait_without_skin_file_notes_it(tmp_path, monkeypatch):
 def test_bad_preset(tmp_path):
     with pytest.raises(ValueError):
         _adapter(tmp_path).settings_for(_req(preset="anime"))
+
+
+def test_request_options_for_qwen_edit(tmp_path, monkeypatch):
+    from shutter.core import request_options as RO
+    from shutter.core.config import Config
+    monkeypatch.setenv("SHUTTER_HOME", str(tmp_path / "home"))
+    a = _adapter(tmp_path)
+    cfg = Config(home=str(tmp_path / "home"))
+    cfg.models = {"qwen-test": {"adapter": "qwen-image-edit", "dir": str(a.model_dir), "options": {}}}
+    o = RO.request_options(cfg, "qwen-test", total_bytes=64 * 1024**3)
+    assert o["kind"] == "image" and o["editable"] is False and o["defaults"] == {}   # no size: keeps the shape
+    assert o["references"] == 3 and o["references_required"] is True
+    assert o["portrait"] is True and o["portrait_default"] is False
+    assert [c["id"] for c in o["preserve_face_choices"]] == ["off", "full", "detail"]
+    assert o["skin_strength_default"] == PORTRAIT_SKIN_STRENGTH and o["skin_lora_installed"] is True
+    cfg.models["qwen-test"]["options"] = {"default_preset": "portrait", "skin_strength": 0.8}
+    o = RO.request_options(cfg, "qwen-test", total_bytes=64 * 1024**3)
+    assert o["portrait_default"] is True and o["skin_strength_default"] == 0.8
+    assert RO.estimate(cfg, "qwen-test", {})["seconds"] is None

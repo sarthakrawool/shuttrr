@@ -850,6 +850,10 @@ QWEN_EDIT_Q6_SRC: dict[str, Any] = {"repo": "mflux-community/qwen-image-edit-251
     {'path': 'README.md', 'size': 3073, 'sha256': None},
     {'path': 'manifest.json', 'size': 78, 'sha256': None},
 ]}
+# The skin LoRA for the qwen-image-edit "portrait" preset (tlennon-ie/qwen-edit-skin v1.1, Apache 2.0); pinned 2026-12-01.
+QWEN_EDIT_SKIN: dict[str, Any] = {"repo": "tlennon-ie/qwen-edit-skin", "revision": "60fb653d46045074449f45068d91ce27f11eb1ca", "files": [
+    {'path': 'qwen-edit-skin_1.1_000002750.safetensors', 'size': 295146184, 'sha256': 'b21181e7efc54b695ea579cc4d212d940018832a4366eb10b1feba1a89b882ed'},
+]}
 QWEN_EDIT_LIGHTNING: dict[str, Any] = {"repo": "lightx2v/Qwen-Image-Edit-2511-Lightning", "revision": "107d238d68b8387e32843d0b4a2e24ceb0d3ad86", "files": [
     {'path': 'Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors', 'size': 849608296, 'sha256': 'a9e81a58a78f260f67b337a6f615e8fa4cd3bc79847c77b7d61a581b789b1ba8'},
 ]}

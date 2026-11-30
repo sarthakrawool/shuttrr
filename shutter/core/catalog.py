@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING
+from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -694,14 +694,18 @@ CATALOG["qwen-image-edit-2511"] = {
     "source_revision": QWEN_EDIT_Q6_SRC["revision"], "source_files": QWEN_EDIT_Q6_SRC["files"],
     "lora_repo": QWEN_EDIT_LIGHTNING["repo"], "lora_revision": QWEN_EDIT_LIGHTNING["revision"],
     "lora_files": QWEN_EDIT_LIGHTNING["files"],
+    # optional extra LoRAs in lora/: the skin LoRA for the "portrait" preset (adapter falls back without it)
+    "extra_loras": [QWEN_EDIT_SKIN],
     "size_gb": round((sum(f["size"] for f in QWEN_EDIT_Q6_SRC["files"])
-                      + sum(f["size"] for f in QWEN_EDIT_LIGHTNING["files"])) / GB, 1),
+                      + sum(f["size"] for f in QWEN_EDIT_LIGHTNING["files"])
+                      + sum(f["size"] for f in QWEN_EDIT_SKIN["files"])) / GB, 1),
     "built_size_gb": 38.0, "min_memory_gb": 16, "min_total_gb": 16,
     "needs": ["mlx>=0.31", "tokenizers>=0.20", "Pillow"],
     "check_files": ["qwenimage.json", "transformer", "text_encoder", "vision", "vae", "tokenizer/tokenizer.json"],
     "checked_on": QWEN_EDIT_CHECKED,
     "image_default_size": (1024, 1024), "image_default_steps": 8,
-    "licence_note": "Apache 2.0 (Qwen-Image-Edit-2511 by Alibaba Qwen; Lightning LoRA by lightx2v / ModelTC)",
+    "licence_note": "Apache 2.0 (Qwen-Image-Edit-2511 by Alibaba Qwen; Lightning LoRA by lightx2v / ModelTC; skin LoRA "
+                    "by tlennon-ie)",
     "hidden": True,
 }
 
@@ -2040,6 +2044,8 @@ def _download_and_convert_qwen(model_id: str, cfg: Config, e: dict[str, Any], de
                 shutil.copyfile(lora_dir / f["path"], dest / "lora" / f["path"])
         _run_with_progress(cfg, model_id, dict(base0, total_bytes=built_total), "converting", dest, built_total,
                            run_convert, on_progress, poll_s, stage=stage)
+    extra = _qwen_extra_loras(cfg, model_id, e, dest, lora_dir, base0, get=fetch, on_progress=on_progress,
+                              poll_s=poll_s) if is_complete(dest, e) else []
     if not is_complete(dest, e):
         msg = "the conversion finished but the build is incomplete. Start it again to redo the conversion"
         _write_state(cfg, model_id, state="failed", done_bytes=folder_bytes(dest), error=msg,
@@ -2047,7 +2053,7 @@ def _download_and_convert_qwen(model_id: str, cfg: Config, e: dict[str, Any], de
         raise DownloadError(msg)
     register(cfg, model_id, dest)
     notes = [f"Converted to Shuttrr's streaming build in {dest} (6-bit transformer as published, prompt reader in "
-             "bf16 and 8-bit, Lightning 8-step LoRA)."]
+             "bf16 and 8-bit, Lightning 8-step LoRA)."] + extra
     if src_dir.exists():
         notes.append(f"The original download is in {src_dir} ({folder_bytes(src_dir) / GB:.0f} GB). Shuttrr does "
                      "not need it any more; delete it to free the space.")
@@ -2057,6 +2063,37 @@ def _download_and_convert_qwen(model_id: str, cfg: Config, e: dict[str, Any], de
     if on_progress:
         on_progress(done)
     return done
+
+
+def _qwen_extra_loras(cfg: Config, model_id: str, e: dict[str, Any], dest: Path, lora_dir: Path,
+                      base0: dict[str, Any], *, get: Optional[Callable[..., None]],
+                      on_progress: Optional[Callable[[dict[str, Any]], None]], poll_s: float) -> list[str]:
+    """Put each pinned extra LoRA (the portrait preset's skin LoRA) in <build>/lora/: skipped when the file is already
+    there with the right size and sha256; else fetched, checked and copied. A failure here never fails the model (the
+    adapter runs the preset without it): it becomes a note."""
+    notes: list[str] = []
+    for pin in e.get("extra_loras") or []:
+        files = pin["files"]
+        if not verify_files(dest / "lora", files)[0]:
+            continue
+        try:
+            fetch_one = get or (lambda repo, folder, revision, only: _hf_download(repo, folder, revision=revision,
+                                                                                    only=only))
+            lora_dir.mkdir(parents=True, exist_ok=True)
+            total = sum(int(f["size"]) for f in files)
+            _run_with_progress(cfg, model_id, dict(base0, total_bytes=total), "downloading", lora_dir, total,
+                               lambda: fetch_one(pin["repo"], lora_dir, pin["revision"], [f["path"] for f in files]),
+                               on_progress, poll_s)
+            bad = verify_files(lora_dir, files)[0]
+            if bad:
+                raise DownloadError(f"{', '.join(bad)} does not match the pinned sha256")
+            (dest / "lora").mkdir(exist_ok=True)
+            for f in files:
+                shutil.copyfile(lora_dir / f["path"], dest / "lora" / f["path"])
+            notes.append(f"Added {pin['repo']} to lora/ (for the portrait preset).")
+        except Exception as ex:  # noqa: BLE001 - optional part
+            notes.append(f"Could not add {pin['repo']} ({ex}); the portrait preset runs with preserve_face only.")
+    return notes
 
 
 def _run_with_progress(cfg: Config, model_id: str, base: dict[str, Any], state: str, watch_dir: Path, total: int,

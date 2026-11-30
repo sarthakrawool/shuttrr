@@ -251,8 +251,36 @@ def request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = Non
     return out
 
 
+def _qwen_edit_options(cfg: Config, model_id: str, spec: dict[str, Any]) -> dict[str, Any]:
+    """Qwen-Image-Edit: 1-3 pictures to edit (required), the portrait preset, preserve_face and the skin LoRA strength.
+    Size, steps and guidance are not offered: the output keeps the first picture's shape (1 MP) and the speed preset
+    sets the steps, so nothing is sent unless the person changes these controls."""
+    from shutter.adapters.qwenimage import PORTRAIT_SKIN_STRENGTH, QwenImageEditAdapter
+    opts = dict(spec.get("options") or {})
+    skin = None
+    try:
+        skin = QwenImageEditAdapter(model_id, Path(str(spec.get("dir") or ".")).expanduser(), opts).skin_path({})
+    except Exception:  # noqa: BLE001 - the controls still show; the run notes say what is missing
+        pass
+    return {"model": model_id, "kind": "image", "editable": False, "defaults": {}, "mac_defaults": {},
+            "user_defaults": {}, "sizes": [], "limits": dict(LIMITS_IMAGE, count_max=4), "styles": [],
+            "lora": True, "references": 3, "references_required": True, "texture_fix": False,
+            "texture_fix_default": False, "vae": None,
+            # portrait preset (adapter param preset): skin LoRA + preserve_face full; both can be changed
+            "portrait": True,
+            "portrait_default": str(opts.get("default_preset") or "none").lower() == "portrait",
+            "preserve_face_choices": [{"id": "off", "label": "Off"}, {"id": "full", "label": "Full"},
+                                      {"id": "detail", "label": "Detail"}],
+            "preserve_face_default": "off", "portrait_preserve_face": "full",
+            "skin_strength_default": float(opts.get("skin_strength", PORTRAIT_SKIN_STRENGTH)),
+            "skin_strength_min": 0.0, "skin_strength_max": 1.5,
+            "skin_lora_installed": bool(skin), "estimate": None}
+
+
 def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:
     spec = _spec(cfg, model_id)
+    if spec.get("adapter") == "qwen-image-edit":
+        return _qwen_edit_options(cfg, model_id, spec)
     if _is_image(spec):
         return _image_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") != "wan":

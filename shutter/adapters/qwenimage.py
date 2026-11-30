@@ -56,7 +56,7 @@ MAX_COUNT = 4
 #: portrait preset: skin LoRA 0.6 + preserve_face full won batch 5 on the Studio (C20; 1.0 and 1.25 left the old
 #: sweater pattern on the cuff, i.e. the edit did not fully land; REPORT.md section 9)
 PORTRAIT_SKIN_STRENGTH = 0.6
-SKIN_LORA_NAME = "qwen-edit-skin_1.1.safetensors"
+SKIN_LORA_NAME = "qwen-edit-skin_1.1_000002750.safetensors"  # as published (catalog pin QWEN_EDIT_SKIN)
 SKIN_TRIGGER = "make the subjects skin details more prominent and natural"
 PRESETS = ("none", "portrait")
 FACE_OFF = (False, None, "", "false", "off", "none", 0)

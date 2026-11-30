@@ -247,8 +247,10 @@ def test_catalog_download_checks_pins_converts_and_registers(tmp_path, monkeypat
     blobs = {"transformer/0.safetensors": b"t" * 100, "text_encoder/0.safetensors": b"e" * 50,
              "vae/0.safetensors": b"v" * 30, "tokenizer/tokenizer.json": b"{}"}
     lora = {"L.safetensors": b"l" * 20}
+    skin = {"skin.safetensors": b"s" * 12}
     pin = lambda d: [{"path": k, "size": len(v), "sha256": hashlib.sha256(v).hexdigest()} for k, v in d.items()]
-    e = dict(CAT.CATALOG["qwen-image-edit-2511"], source_files=pin(blobs), lora_files=pin(lora), built_size_gb=0.0)
+    e = dict(CAT.CATALOG["qwen-image-edit-2511"], source_files=pin(blobs), lora_files=pin(lora), built_size_gb=0.0,
+             extra_loras=[{"repo": "skin/repo", "revision": "r1", "files": pin(skin)}])
     monkeypatch.setitem(CAT.CATALOG, "qwen-image-edit-2511", e)
     cfg = Config(home=str(tmp_path / "home"))
     cfg.ensure_dirs()
@@ -256,7 +258,7 @@ def test_catalog_download_checks_pins_converts_and_registers(tmp_path, monkeypat
 
     def fetch(repo, folder, revision, only):
         calls.append((repo, revision))
-        src = lora if repo == e["lora_repo"] else blobs
+        src = lora if repo == e["lora_repo"] else skin if repo == "skin/repo" else blobs
         for k in only:
             (folder / k).parent.mkdir(parents=True, exist_ok=True)
             (folder / k).write_bytes(src[k])
@@ -272,8 +274,26 @@ def test_catalog_download_checks_pins_converts_and_registers(tmp_path, monkeypat
     done = CAT._download_and_convert_qwen("qwen-image-edit-2511", cfg, e, dest, on_progress=None, fetch=fetch,
                                           poll_s=0.05)
     assert done["state"] == "done" and (dest / "lora" / "L.safetensors").read_bytes() == b"l" * 20
-    assert calls == [(e["repo"], e["source_revision"]), (e["lora_repo"], e["lora_revision"])]
+    assert calls == [(e["repo"], e["source_revision"]), (e["lora_repo"], e["lora_revision"]), ("skin/repo", "r1")]
+    assert (dest / "lora" / "skin.safetensors").read_bytes() == b"s" * 12
+    assert any("skin/repo" in n for n in done["notes"])
     assert Config.load(cfg.path).models["qwen-image-edit-2511"]["adapter"] == "qwen-image-edit"
+    # run again: everything is there and checked, nothing is fetched
+    calls.clear()
+    CAT._download_and_convert_qwen("qwen-image-edit-2511", cfg, e, dest, on_progress=None, fetch=fetch, poll_s=0.05)
+    assert calls == []
+    # an existing build without the skin LoRA gets just that file; a bad one is a note, not a failure
+    (dest / "lora" / "skin.safetensors").unlink()
+    CAT._download_and_convert_qwen("qwen-image-edit-2511", cfg, e, dest, on_progress=None, fetch=fetch, poll_s=0.05)
+    assert calls == [("skin/repo", "r1")] and (dest / "lora" / "skin.safetensors").exists()
+    (dest / "lora" / "skin.safetensors").unlink()
+    eb = dict(e, extra_loras=[{"repo": "skin/repo", "revision": "r1",
+                               "files": [dict(pin(skin)[0], sha256="0" * 64)]}])
+    shutil_rm = __import__("shutil").rmtree
+    shutil_rm(CAT.models_home(cfg) / e["source_folder"] / "_lora", ignore_errors=True)
+    d3 = CAT._download_and_convert_qwen("qwen-image-edit-2511", cfg, eb, dest, on_progress=None, fetch=fetch,
+                                        poll_s=0.05)
+    assert d3["state"] == "done" and any("preserve_face only" in n for n in d3["notes"])
     # a corrupted file is refused
     bad = dict(blobs, **{"vae/0.safetensors": b"x" * 30})
     e2 = dict(e, source_files=pin(blobs))
