@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Design tokens for the personal-brand look (the same as the website in Agency/website/light-hero):
+/// Design tokens for the personal-brand look (the same as the Shuttrr website):
 /// playful type on warm paper, flat and clean. The web dashboard uses the same values.
 ///
 /// - Fraunces for headlines and the one big number, DM Sans for text, JetBrains Mono for numbers and labels.

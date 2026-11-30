@@ -111,7 +111,7 @@ submits with `params.lease_s` (5..3600 seconds) and keeps the lease alive:
   stopped checking on it for N s (its lease ran out), so Shuttrr stopped it".
 - After an engine restart, unfinished leased requests get one fresh full lease.
 - `GET /v1/system` lists `"leases": {job_id: seconds_left}`.
-- Requests without `lease_s` behave as before. Python server only (0.3.8 branch `imagination-studio-bridge`);
+- Requests without `lease_s` behave as before. Python server only;
   the Rust daemon ignores `lease_s` for now.
 
 ### `GET /v1/jobs/{id}/output`: download the result

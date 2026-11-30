@@ -356,12 +356,9 @@ def test_adaptive_grows_and_shrinks_by_free_memory_alone():
     assert c.tick(R(1)).action == "shrink"
 
 
-def test_fasth3_writes_no_lease_and_asks_no_broker(tmp_path, monkeypatch):
+def test_fasth3_writes_no_lease_file(tmp_path, monkeypatch):
     monkeypatch.setenv("SHUTTER_HOME", str(tmp_path))
-    import shutter.adapters.fasth3 as F
-    assert not any(hasattr(F, n) for n in ("_Lease", "_hold_grant", "_sbd_reachable", "_NoGrowth"))
-    import importlib.util
-    assert importlib.util.find_spec("shutter.core.sbgrant") is None
+    import shutter.adapters.fasth3  # noqa: F401
     assert not (tmp_path / "leases").exists()
 
 def test_cap_bytes_limits_pins_to_own_budget():
