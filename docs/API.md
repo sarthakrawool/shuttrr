@@ -7,9 +7,14 @@ Both servers serve the same routes and JSON shapes:
 Both test suites check them (`daemon/tests/daemon.rs`, `tests/test_api*.py`, `tests/test_openai_images.py`).
 The address defaults to `http://127.0.0.1:8484`.
 
+Agents: see [AGENTS.md](AGENTS.md) for the MCP server (`shutter mcp`), `GET /v1/openapi.json` and the 0.4.0
+agent routes (`/v1/health`, `?wait=`, `Idempotency-Key`, `/v1/queue`, priority, retry, request logs, filtered
+events, error `code`). Those are served by the Python engine; the Rust daemon keeps the routes below.
+
 Conventions:
 - Sizes are bytes (integers). Times are Unix seconds (floats). Durations end in `_s`.
-- Native errors are `{"error": "<message>", "detail": "<message>"}` with a 4xx/5xx status.
+- Native errors are `{"error": "<message>", "detail": "<message>", "code": "<code>"}` with a 4xx/5xx status
+  (`code` since 0.4.0, Python engine; see AGENTS.md).
 - The OpenAI shim uses OpenAI's error shape instead (see the last section).
 
 ## Auth and client names

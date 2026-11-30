@@ -57,8 +57,27 @@ def check_bind(host: str, api_key: Optional[str]) -> None:
             f"config.json to listen on other interfaces (clients then send Authorization: Bearer).")
 
 
-def _err(status: int, msg: str) -> JSONResponse:
-    return JSONResponse({"error": msg, "detail": msg}, status_code=status)
+#: the machine-readable `code` every native error carries (0.4.0), when the route gives no more specific one
+ERROR_CODES = {400: "bad_request", 401: "unauthorized", 404: "not_found", 409: "conflict", 413: "too_large",
+               500: "server_error", 504: "timeout"}
+#: the longest a request may block in ?wait= (seconds)
+MAX_WAIT_S = 600.0
+
+
+def _err(status: int, msg: str, code: Optional[str] = None, **extra: Any) -> JSONResponse:
+    return JSONResponse({"error": msg, "detail": msg, "code": code or ERROR_CODES.get(status, "error"), **extra},
+                        status_code=status)
+
+
+def _wait_seconds(request: Request) -> Optional[float]:
+    """?wait=<seconds> (0..600). None when absent; raises ValueError on a bad value."""
+    raw = request.query_params.get("wait")
+    if raw in (None, ""):
+        return None
+    v = float(raw)
+    if v != v or v < 0:
+        raise ValueError("wait must be a number of seconds from 0 to 600")
+    return min(v, MAX_WAIT_S)
 
 
 _INT_FIELDS = ("seed", "priority")
@@ -105,6 +124,34 @@ def _job_json(job: Any) -> dict[str, Any]:
     return job.to_dict()
 
 
+class _IdempotencyKeys:
+    """Idempotency-Key header on POST /v1/jobs: an agent that retries a submit (a timeout, a dropped connection)
+    gets the request it already queued back instead of a second one. In memory, 24 hours, 5000 keys."""
+
+    def __init__(self, ttl_s: float = 86400.0, max_keys: int = 5000):
+        import collections
+        import threading
+        self.ttl_s, self.max_keys = ttl_s, max_keys
+        self._keys: "collections.OrderedDict[str, tuple[str, float]]" = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> Optional[str]:
+        now = time.time()
+        with self._lock:
+            v = self._keys.get(key)
+            if v is None or now - v[1] > self.ttl_s:
+                self._keys.pop(key, None)
+                return None
+            return v[0]
+
+    def put(self, key: str, job_id: str) -> None:
+        with self._lock:
+            self._keys[key] = (job_id, time.time())
+            self._keys.move_to_end(key)
+            while len(self._keys) > self.max_keys:
+                self._keys.popitem(last=False)
+
+
 class _AuthMiddleware:
     """Pure ASGI (keeps SSE streaming and disconnect detection intact)."""
 
@@ -122,7 +169,7 @@ class _AuthMiddleware:
                 token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
                 token = token or request.query_params.get("key", "")
                 if not hmac.compare_digest(token.encode(), self.api_key.encode()):
-                    resp = _err(401, "missing or wrong API key (Authorization: Bearer ...)")
+                    resp = _err(401, "missing or wrong API key (Authorization: Bearer ...)", "unauthorized")
                     await resp(scope, receive, send)
                     return
         if self.seen is not None and scope["type"] == "http":
@@ -139,12 +186,60 @@ class _AuthMiddleware:
 def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
     if api_key is None:
         api_key = getattr(engine.config, "api_key", None)
+    idem = _IdempotencyKeys()
 
     async def system(request: Request) -> Response:
         return JSONResponse(await asyncio.to_thread(engine.system))
 
+    async def _await_job(job_id: str, wait: float) -> Any:
+        """?wait=: like engine.wait, but holds a worker thread for at most a second at a time, so many agents
+        long-polling at once never starve the other routes of threads."""
+        job = await asyncio.to_thread(engine.get, job_id)
+        if job is None or job.state.value in ("done", "failed", "cancelled") or wait <= 0:
+            return job
+        deadline = time.monotonic() + wait
+        sub = engine.bus.subscribe(maxlen=200)
+        try:
+            job = await asyncio.to_thread(engine.get, job_id)
+            while job is not None and job.state.value not in ("done", "failed", "cancelled"):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                ev = await asyncio.to_thread(sub.get, min(left, 1.0))
+                if ev is None or ev.job_id == job_id:
+                    job = await asyncio.to_thread(engine.get, job_id)
+        finally:
+            sub.close()
+        return job
+
+    def _models() -> list[dict[str, Any]]:
+        """GET /v1/models rows plus, for agents, which package (quant) of a model each row is: `group` (the model
+        a row is a package of, e.g. "fasth3") and `variant_label` (e.g. "4-bit"), from the catalog."""
+        from shutter.core import catalog as cat
+        rows = engine.models()
+        for r in rows:
+            e = cat.CATALOG.get(r["id"]) or {}
+            r.setdefault("group", e.get("group") or r["id"])
+            r.setdefault("variant_label", e.get("variant_label") or "")
+        return rows
+
     async def models(request: Request) -> Response:
-        return JSONResponse({"models": await asyncio.to_thread(engine.models)})
+        rows = await asyncio.to_thread(_models)
+        q = request.query_params
+        if q.get("state"):
+            want = {x.strip() for x in q["state"].split(",") if x.strip()}
+            rows = [r for r in rows if r.get("state") in want]
+        if q.get("kind"):
+            rows = [r for r in rows if r.get("kind") == q["kind"]]
+        return JSONResponse({"models": rows})
+
+    async def get_model(request: Request) -> Response:
+        mid = request.path_params["model_id"]
+        rows = await asyncio.to_thread(_models)
+        row = next((r for r in rows if r["id"] == mid), None)
+        if row is None:
+            return _err(404, f"unknown model '{mid}' (GET /v1/models lists them)")
+        return JSONResponse(row)
 
     async def load_model(request: Request) -> Response:
         mid = request.path_params["model_id"]
@@ -160,11 +255,12 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         try:
             job = await asyncio.to_thread(engine.load_model, mid, _client_of(request), wait)
         except LoadUnsupported as e:
-            return _err(409, str(e))
+            return _err(409, str(e), "load_unsupported")
         except SubmitError as e:
             return _err(404, str(e))
         except LoadRefused as e:
-            return JSONResponse({"error": str(e), "refused": e.info}, status_code=409)
+            return JSONResponse({"error": str(e), "detail": str(e), "code": "load_refused", "refused": e.info},
+                                status_code=409)
         rows = await asyncio.to_thread(engine.models)
         row = next((r for r in rows if r["id"] == mid), None)
         return JSONResponse({"model": row, "request": job.to_dict()}, status_code=202)
@@ -176,7 +272,7 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         except SubmitError as e:
             return _err(404, str(e))
         except UnloadRefused as e:
-            return _err(409, str(e))
+            return _err(409, str(e), "unload_refused")
         rows = await asyncio.to_thread(engine.models)
         row = next((r for r in rows if r["id"] == mid), None)
         return JSONResponse({"model": row, "released": released})
@@ -194,7 +290,19 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         bad = validate_submit(data)
         if bad:
             return _err(400, bad)
+        try:
+            wait = _wait_seconds(request)
+        except ValueError:
+            return _err(400, "wait must be a number of seconds from 0 to 600")
         client = _client_of(request, data.pop("client", None))
+        key = (request.headers.get("idempotency-key") or "").strip()[:200]
+        replay = idem.get(key) if key else None
+        if replay is not None:
+            job = await asyncio.to_thread(engine.get, replay)
+            if job is not None:
+                if wait:
+                    job = await _await_job(job.id, wait) or job
+                return JSONResponse(_job_json(job), status_code=200, headers={"Idempotent-Replay": "true"})
         try:
             req = JobRequest.from_dict(data)
             job = await asyncio.to_thread(engine.submit, req, client)
@@ -202,6 +310,10 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
             return _err(400, str(e))
         except (TypeError, ValueError) as e:
             return _err(400, f"bad job request: {e}")
+        if key:
+            idem.put(key, job.id)
+        if wait:
+            job = await _await_job(job.id, wait) or job
         return JSONResponse(_job_json(job), status_code=201)
 
     async def job_output(request: Request) -> Response:
@@ -266,7 +378,15 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
     async def get_job(request: Request) -> Response:
         jid = request.path_params["job_id"]
         engine.renew_lease(jid)   # a client that polls its request keeps its lease alive
-        job = await asyncio.to_thread(engine.get, jid)
+        try:
+            wait = _wait_seconds(request)
+        except ValueError:
+            return _err(400, "wait must be a number of seconds from 0 to 600")
+        if wait:
+            job = await _await_job(jid, wait)
+            engine.renew_lease(jid)
+        else:
+            job = await asyncio.to_thread(engine.get, jid)
         if job is None:
             return _err(404, f"no job {request.path_params['job_id']}")
         return JSONResponse(_job_json(job))
@@ -380,8 +500,19 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
             recent_n = int(request.query_params.get("recent", str(RECENT_EVENTS)))
         except ValueError:
             return _err(400, "max_events and recent must be integers")
+        only_job = request.query_params.get("job") or None
+        kinds = {k.strip() for k in (request.query_params.get("kinds") or "").split(",") if k.strip()}
+
+        def wanted(ev: Any) -> bool:
+            if only_job is not None and ev.job_id != only_job:
+                return False
+            if kinds and ev.kind not in kinds and not any(k.endswith(".*") and ev.kind.startswith(k[:-1])
+                                                          for k in kinds):
+                return False
+            return True
+
         sub = engine.bus.subscribe(maxlen=500)
-        recent = engine.bus.recent(recent_n)
+        recent = [e for e in engine.bus.recent(recent_n) if wanted(e)]
         seen = {id(e) for e in recent}
 
         async def stream():
@@ -402,6 +533,9 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
                         if id(ev) in seen:
                             seen.discard(id(ev))
                             continue
+                        if not wanted(ev):
+                            ev = None
+                    if ev is not None:
                         yield f"data: {json.dumps(ev.to_dict())}\n\n"
                         sent += 1
                         if max_events and sent >= max_events:
@@ -604,6 +738,94 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         code, val = await asyncio.to_thread(_ro_call, ro.request_options, mid)
         return JSONResponse(val) if code == 200 else _err(code, val)
 
+
+    # ---- agent control (0.4.0, docs/AGENTS.md): health, OpenAPI, queue order, priority, retry, logs
+
+    async def health(request: Request) -> Response:
+        from shutter.core.engine import version
+        counts = await asyncio.to_thread(engine.store.counts)
+        running = engine._running
+        return JSONResponse({"ok": True, "version": version(), "engine_running": engine.running,
+                             "paused": engine.paused, "current": running.id if running is not None else None,
+                             "queued": counts.get("queued", 0) + counts.get("waiting_memory", 0)})
+
+    async def openapi_json(request: Request) -> Response:
+        from shutter.core.engine import version
+        from shutter.server.openapi import spec
+        base = str(request.base_url).rstrip("/")
+        return JSONResponse(spec(version(), base))
+
+    async def get_queue(request: Request) -> Response:
+        jobs = await asyncio.to_thread(engine.queue_order)
+        running = await asyncio.to_thread(lambda: engine.get(engine._running.id) if engine._running else None)
+        counts = await asyncio.to_thread(engine.store.counts)
+        return JSONResponse({"paused": engine.paused, "running": _job_json(running) if running else None,
+                             "queued": [_job_json(j) for j in jobs], "counts": counts})
+
+    async def clear_queue(request: Request) -> Response:
+        q = request.query_params
+        running = q.get("running") in ("1", "true")
+        ids = await asyncio.to_thread(engine.cancel_many, q.get("model") or None, q.get("client") or None, running)
+        return JSONResponse({"cancelled": ids})
+
+    async def patch_job(request: Request) -> Response:
+        jid = request.path_params["job_id"]
+        try:
+            data = await _json_body(request)
+        except ValueError:
+            return _err(400, "body must be JSON")
+        if not isinstance(data, dict) or set(data) - {"priority"} or "priority" not in data:
+            return _err(400, 'body must be {"priority": <integer>} (only the priority of a queued request changes)')
+        try:
+            job = await asyncio.to_thread(engine.set_priority, jid, data["priority"])
+        except SubmitError as e:
+            code = 400 if "integer" in str(e) else 409
+            return _err(code, str(e), None if code == 400 else "not_queued")
+        if job is None:
+            return _err(404, f"no job {jid}")
+        return JSONResponse(_job_json(job))
+
+    async def retry_job(request: Request) -> Response:
+        jid = request.path_params["job_id"]
+        try:
+            data = await _json_body(request)
+        except ValueError:
+            return _err(400, "body must be JSON")
+        if not isinstance(data, dict):
+            return _err(400, "body must be a JSON object of fields to change, e.g. {\"seed\": 7}")
+        if "model" in data:
+            return _err(400, "a retry keeps the model; submit a new request (POST /v1/jobs) for another model")
+        if data:
+            bad = validate_submit({"model": "x", **data})
+            if bad:
+                return _err(400, bad)
+        client = _client_of(request, data.pop("client", None))
+        try:
+            job = await asyncio.to_thread(engine.retry, jid, data, client)
+        except SubmitError as e:
+            return _err(400, str(e))
+        except (TypeError, ValueError) as e:
+            return _err(400, f"bad job request: {e}")
+        if job is None:
+            return _err(404, f"no job {jid}")
+        return JSONResponse(_job_json(job), status_code=201)
+
+    async def job_log(request: Request) -> Response:
+        jid = request.path_params["job_id"]
+        job = await asyncio.to_thread(engine.get, jid)
+        if job is None:
+            return _err(404, f"no job {jid}")
+        since = request.query_params.get("since")
+        try:
+            since_f = float(since) if since else None
+        except ValueError:
+            return _err(400, "since must be a Unix time in seconds")
+        lines = engine.joblog.lines(jid, since_f)
+        res = job.result or {}
+        return JSONResponse({"id": jid, "state": job.state.value, "message": job.message,
+                             "error_detail": res.get("error_detail"), "lines": lines,
+                             "complete": bool(lines) or job.state.value in ("queued", "waiting_memory")})
+
     async def dashboard(request: Request) -> Response:
         try:
             return HTMLResponse(DASHBOARD.read_text(encoding="utf-8"))
@@ -612,8 +834,11 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
 
     routes = [
         Route("/", dashboard),
+        Route("/v1/health", health, methods=["GET"]),
+        Route("/v1/openapi.json", openapi_json, methods=["GET"]),
         Route("/v1/system", system),
         Route("/v1/models", models),
+        Route("/v1/models/{model_id}", get_model, methods=["GET"]),
         Route("/v1/models/{model_id}/load", load_model, methods=["POST"]),
         Route("/v1/models/{model_id}/unload", unload_model, methods=["POST"]),
         Route("/v1/models/{model_id}/request-options", get_request_options, methods=["GET"]),
@@ -633,12 +858,17 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         Route("/v1/jobs", submit, methods=["POST"]),
         Route("/v1/jobs/{job_id}", get_job, methods=["GET"]),
         Route("/v1/jobs/{job_id}", cancel_job, methods=["DELETE"]),
+        Route("/v1/jobs/{job_id}", patch_job, methods=["PATCH"]),
+        Route("/v1/jobs/{job_id}/retry", retry_job, methods=["POST"]),
+        Route("/v1/jobs/{job_id}/log", job_log, methods=["GET"]),
         Route("/v1/jobs/{job_id}/heartbeat", heartbeat, methods=["POST"]),
         Route("/v1/jobs/{job_id}/output", job_output, methods=["GET"]),
         Route("/v1/files", upload, methods=["POST"]),
         Route("/v1/memory", memory, methods=["GET"]),
         Route("/v1/clients", clients, methods=["GET"]),
         *openai_images.routes(engine),
+        Route("/v1/queue", get_queue, methods=["GET"]),
+        Route("/v1/queue", clear_queue, methods=["DELETE"]),
         Route("/v1/queue/pause", pause, methods=["POST"]),
         Route("/v1/queue/resume", resume, methods=["POST"]),
         Route("/v1/pool/release", release, methods=["POST"]),
