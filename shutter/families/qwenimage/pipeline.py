@@ -100,9 +100,7 @@ class QwenEditPipeline:
         self.info = json.loads((self.dir / "qwenimage.json").read_text()) if (self.dir / "qwenimage.json").exists() else {}
         self.dit_c = W.Component(self.dir / "transformer")
         self.te_variant = "bf16"
-        self.te_c = W.Component(self.dir / "text_encoder")
-        self.vis_c = W.Component(self.dir / "vision")
-        self.vae_c = W.Component(self.dir / "vae")
+        self._te_c = self._vis_c = self._vae_c = None
         from shutter.families.qwenimage.model import DIT_CONFIG, TE_CONFIG, VISION_CONFIG
         over = self.info.get("config_overrides") or {}
         self.dit_cfg = {**DIT_CONFIG, **(over.get("dit") or {})}
@@ -131,6 +129,29 @@ class QwenEditPipeline:
         self.adaptive_pending = 0
         self.adaptive_grant = None
         self.adaptive_base = 0
+
+    # components open on first use (a test build may have only the transformer)
+    @property
+    def te_c(self):
+        if self._te_c is None:
+            self._te_c = W.Component(self.dir / "text_encoder")
+        return self._te_c
+
+    @te_c.setter
+    def te_c(self, v):
+        self._te_c = v
+
+    @property
+    def vis_c(self):
+        if self._vis_c is None:
+            self._vis_c = W.Component(self.dir / "vision")
+        return self._vis_c
+
+    @property
+    def vae_c(self):
+        if self._vae_c is None:
+            self._vae_c = W.Component(self.dir / "vae")
+        return self._vae_c
 
     def set_precision(self, mode: str) -> None:
         import mlx.core as mx
