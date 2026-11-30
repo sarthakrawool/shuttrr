@@ -173,3 +173,10 @@ def test_empty_batch_is_an_invalid_request(mcp):
     mcp.serve(io.StringIO("[]\n"), out)
     reply = json.loads(out.getvalue())
     assert reply["error"]["code"] == -32600 and reply["id"] is None
+
+
+def test_queue_unknown_action_is_an_error(mcp):
+    r = rpc(mcp, "tools/call", {"name": "queue", "arguments": {"action": "explode"}})["result"]
+    assert r["isError"] is True and "unknown queue action" in r["content"][0]["text"]
+    r = rpc(mcp, "tools/call", {"name": "queue", "arguments": {}})["result"]
+    assert r["isError"] is False

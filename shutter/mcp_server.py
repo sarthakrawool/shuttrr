@@ -263,6 +263,8 @@ def _tool_impls(api: Api) -> dict[str, Callable[[dict[str, Any]], Any]]:
         if action == "clear":
             return api.call("DELETE", "/v1/queue", query={"model": a.get("model"), "client": a.get("client"),
                                                           "running": "1" if a.get("include_running") else None})
+        if action != "show":
+            raise ValueError(f"unknown queue action {action!r}: use show, pause, resume or clear")
         q = api.call("GET", "/v1/queue")
         return {"paused": q["paused"], "running": _job_brief(q["running"]) if q.get("running") else None,
                 "queued": [_job_brief(j) for j in q["queued"]], "counts": q["counts"]}
@@ -340,6 +342,8 @@ class McpServer:
             body = e.body if isinstance(e.body, dict) else {"error": str(e.body)}
             return _text({"status": e.status, **body}, error=True)
         except ConnectionError as e:
+            return _text(str(e), error=True)
+        except ValueError as e:
             return _text(str(e), error=True)
         except Exception as e:  # never kill the server over one call
             return _text(f"{type(e).__name__}: {e}", error=True)
