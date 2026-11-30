@@ -124,6 +124,8 @@ def load_kernels(kdir: Path | None):
                 m = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(m)
                 mods[k] = m
+                if hasattr(m, "keep_fp32_exact"):     # real fp32 for the parity numbers (no longer set on import)
+                    m.keep_fp32_exact()
             return mods, str(d)
     return {}, None
 

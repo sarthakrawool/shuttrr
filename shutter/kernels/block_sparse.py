@@ -44,20 +44,17 @@ __all__ = ["block_sparse_attention", "dense_reference", "chunk_layout", "keep_co
            "make_inputs", "pattern", "quality", "quality_table", "selftest", "UPSTREAM_SPARSITY", "UPSTREAM_CHUNK"]
 
 
-def _keep_fp32_exact():
+def keep_fp32_exact() -> None:
     """MLX 0.32 on GPUs with neural accelerators (Apple M5, `nax` kernels) runs float32 matmul and float32
     mx.fast.scaled_dot_product_attention as TF32 by default (MLX_ENABLE_TF32 defaults to 1): ~1e-3 relative
-    error, e.g. a 64x128 @ 128x64 fp32 matmul off by ~0.03 at |y| ~ 40. Every fp32 reference / exactness claim
-    here assumes real fp32, so turn TF32 off process-wide unless the user set MLX_ENABLE_TF32 themselves.
-    It has to be the process-wide setting: the value is read when a graph is evaluated (not built), and an
-    mx.compile'd function is evaluated outside any scope we could open. bf16 / fp16 work is unaffected."""
+    error. The fp32 reference / exactness checks here (selftest, tests) assume real fp32, so they call this first.
+    It is NOT called on import any more: importing this module used to switch TF32 off for the whole process, so
+    every later job (Wan's fp32 VAE decode, ~20 % slower) ran differently depending on whether a LongCat job had
+    been submitted before. Jobs that want real fp32 set it for themselves (shutter.core.tf32.fp32_exact)."""
     cfg = getattr(mx, "config", None)
     if cfg is not None and hasattr(cfg, "update") and "MLX_ENABLE_TF32" not in os.environ:
         cfg.update("MLX_ENABLE_TF32", 0)
 
-
-if mx is not None:
-    _keep_fp32_exact()
 
 
 UPSTREAM_SPARSITY = 0.9375          # LongCat-Video dit/config.json bsa_params
@@ -363,6 +360,7 @@ def quality_table(rows) -> str:
 
 def selftest() -> dict[str, Any]:
     """Sparsity 0 equals dense exactly; the forced gather path with everything kept matches dense to fp32 level."""
+    keep_fp32_exact()
     q, k, v = make_inputs((4, 6, 10), 2, 32, "random", 1, prefix_frames=1)
     ref = dense_reference(q, k, v)
     ex = block_sparse_attention(q, k, v, (4, 6, 10), sparsity=0.0, k_prefix=60)
