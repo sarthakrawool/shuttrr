@@ -11,6 +11,16 @@ from shutter.families.fasth3 import vsa_fast as F  # noqa: E402
 from shutter.families.fasth3.vendor import fastvideo_vsa as V  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _gpu():
+    """Other test modules leave MLX on the CPU (mx.set_default_device(mx.cpu)); these kernels and their reference
+    are GPU paths."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    yield
+    mx.set_default_device(prev)
+
+
 def _case(seed=0, heads=4, segs=(40, 30), shape=(5, 7, 9)):
     g = V.build_h3_tile_geometry(segs, shape, 64)
     rows = g.total_seq_length
