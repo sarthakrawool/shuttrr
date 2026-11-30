@@ -484,17 +484,32 @@ def test_variants_pick_by_mac_size():
         C.resolve_variants(rows, gb * C.GB, chip={"tier": "max"})
         return {r["id"]: r for r in rows}
 
-    for gb, want in ((24, "fasth3-8step-4bit"), (32, "fasth3-8step-4bit"), (48, "fasth3-8step-4bit"),
+    for gb, want in ((16, "fasth3-8step-4bit"), (24, "fasth3-8step-4bit"), (32, "fasth3-8step-4bit"), (48, "fasth3-8step-4bit"),
                      (64, "fasth3-8step-bf16"), (128, "fasth3-8step-bf16")):
         r = rows_for(gb)
         assert r[want]["variant_pick"], (gb, want)
         assert sum(x["variant_pick"] for x in r.values()) == 1
         assert r[want]["variant_reason"].startswith(f"Best for your {gb} GB Mac")
         assert all(x["group"] == "fasth3" for x in r.values())
-    r = rows_for(16)                      # nothing fits: no badge, each package says why
+    r = rows_for(8)                       # nothing fits: no badge, each package says why
     assert not any(x["variant_pick"] for x in r.values())
-    assert "24 GB" in r["fasth3-8step-4bit"]["variant_reason"]
+    assert "16 GB" in r["fasth3-8step-4bit"]["variant_reason"]
     assert "48 GB" in r["fasth3-8step-bf16"]["variant_reason"]
+
+
+def test_fasth3_16gb_profile_fit_and_time(monkeypatch):
+    from shutter.core import catalog as C
+    monkeypatch.setattr(C, "chip_info", lambda: {"name": "Apple M5 Max", "gpu_cores": 40, "tier": "max"})
+    f16 = C.classify_fit("fasth3-8step-4bit", 16 * C.GB, baseline=3 * C.GB)
+    assert f16["level"] == "barely" and f16["measured"]          # the 16 GB profile measurement (10.5 GB)
+    assert abs(f16["peak_bytes"] - 10.5 * C.GB) < 0.1 * C.GB
+    assert C._default_tiled(C.CATALOG["fasth3-8step-4bit"], 16 * C.GB)
+    assert not C._default_tiled(C.CATALOG["fasth3-8step-4bit"], 32 * C.GB)
+    t = C.expected_time("fasth3-8step-4bit", 16 * C.GB)          # same chip, same request: the measured 100 s
+    assert t["measured"] and t["seconds"] == 100
+    monkeypatch.setattr(C, "chip_info", lambda: {"name": "Apple M5", "gpu_cores": 10, "tier": "base"})
+    t = C.expected_time("fasth3-8step-4bit", 16 * C.GB)
+    assert not t["measured"] and t["seconds"] == 400 and t["label"].endswith("(estimate)")
 
 
 def test_single_models_are_their_own_group():

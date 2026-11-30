@@ -607,7 +607,7 @@ FASTH3_LICENCE = {
     ],
 }
 _FASTH3_STUDIO = {"date": "2026-11-30", "mac": "Mac Studio M5 Max (Mac17,14)", "memory_gb": 64, "mlx": "0.32",
-                  "chip": "Apple M5 Max", "frames": 124, "steps": 8, "identical": True}
+                  "chip": "Apple M5 Max", "gpu_cores": 40, "frames": 124, "steps": 8, "identical": True}
 _FASTH3_COMMON = {
     "kind": "video", "adapter": "fasth3", "family": "fasth3", "variant": "fasth3-8-step-v2", "group": "fasth3",
     "beta": True, "check_remote": True, "coming_soon": not FASTH3_PUBLISHED, "licence": FASTH3_LICENCE,
@@ -622,15 +622,24 @@ CATALOG["fasth3-8step-4bit"] = {
     **_FASTH3_COMMON, "name": "FastH3 (MiniMax H3) (Beta)", "variant_label": "4-bit, low memory",
     "repo": "SarthakRawool/FastH3-8-Step-V2-MLX-4bit-LowMem", "folder": "FastH3-8-Step-V2-MLX-4bit-LowMem",
     "revision": FASTH3_Q4["revision"], "files": FASTH3_Q4["files"],
-    "size_gb": round(sum(f["size"] for f in FASTH3_Q4["files"]) / GB, 1), "min_memory_gb": 24, "min_total_gb": 24,
+    "size_gb": round(sum(f["size"] for f in FASTH3_Q4["files"]) / GB, 1), "min_memory_gb": 16, "min_total_gb": 16,
     # the variant for Macs under 64 GB (and the fallback anywhere the bf16 one does not fit comfortably)
     "recommend": {"max_ram_gb": 64},
+    # Macs under 24 GB get the 16 GB profile (adapters/fasth3.py _small_mac): 640x352 without the 2x decoder,
+    # stream_tight window 2, the video decoder in bfloat16 and clip by clip. `vae_tile` marks that decode here so
+    # the fit and the time come from the 16 GB measurement below.
+    "small_mac_options": {"vae_tile": True},
     # the default request's peak is the 2x decode (16.1 GB measured with the bf16 package at batch 4; the 4-bit
     # transformer needs less while generating, 6.2 GB at 864x480): to be re-measured with this package
     "checked_on": [dict(_FASTH3_STUDIO, size="352x640", peaks_gb={"stream_tight": 16.1}, seconds={"stream_tight": 110},
                         gen_peak_gb=6.0, note="decode-bound; 4-bit generation + x2 decode"),
                    dict(_FASTH3_STUDIO, size="480x864", peaks_gb={"stream_tight": 13.6}, seconds={"stream_tight": 218},
-                        gen_peak_gb=6.2, note="4-bit stream_tight, 22.6 s/step")],
+                        gen_peak_gb=6.2, note="4-bit stream_tight, 22.6 s/step"),
+                   # the 16 GB profile under a 16 GB-like cap (MLX limit 10.5 GB): byte-identical to the uncapped run,
+                   # swap flat; measured with the float32 decoder (the bfloat16 one the profile uses holds 4.5 GB less)
+                   dict(_FASTH3_STUDIO, size="352x640", vae_tile=True, peaks_gb={"stream_tight": 10.5},
+                        seconds={"stream_tight": 100}, gen_peak_gb=4.2,
+                        note="16 GB profile: 640x352, no x2, 4-bit stream_tight window 2, 10.35 s/step")],
 }
 CATALOG["fasth3-8step-bf16"] = {
     **_FASTH3_COMMON, "coming_soon": True,          # its repo is not uploaded (separate approval)
@@ -1036,6 +1045,8 @@ def expected_time(model_id: str, total_bytes: int, h: Optional[int] = None, w: O
     e = CATALOG[model_id]
     none = {"seconds": None, "label": "", "measured": False, "basis": ""}
     image = e.get("kind") == "image"
+    if e.get("adapter") == "fasth3":
+        return _fasth3_time(e, total_bytes, h, w, f, tiled)
     if not image and (e.get("adapter") != "wan" or not e.get("shape")):
         return none
     if h is None:
@@ -1092,6 +1103,46 @@ def expected_time(model_id: str, total_bytes: int, h: Optional[int] = None, w: O
     label = (f"About {_seconds(seconds) if image else _minutes(seconds)} on this Mac"
              + ("" if measured else " (estimate)"))
     return {"seconds": round(seconds), "label": label, "measured": measured, "basis": basis}
+
+
+def _fasth3_time(e: dict[str, Any], total_bytes: int, h: Optional[int], w: Optional[int], f: Optional[int],
+                 tiled: Optional[bool]) -> dict[str, Any]:
+    """FastH3 (always 8 forwards): the closest measured run of this package (same size, frames and decode first),
+    scaled by token count and by this Mac's GPU cores and generation. Streaming is partly an SSD read, so a smaller
+    chip is not slower in full proportion: the core scaling is an upper bound, labelled as an estimate."""
+    from shutter.core.chip import gen_speed
+    none = {"seconds": None, "label": "", "measured": False, "basis": ""}
+    if h is None:
+        h, w, f = e.get("default_request") or (352, 640, 124)
+    tiled = _default_tiled(e, total_bytes) if tiled is None else bool(tiled)
+    me = chip_info()
+    cores = me.get("gpu_cores") or 0
+    runs = []
+    for c in e.get("checked_on") or []:
+        secs = c.get("seconds") or {}
+        if not secs:
+            continue
+        ch, cw = (int(x) for x in str(c.get("size", "0x0")).split("x"))
+        exact = (ch, cw, int(c.get("frames", 0)), bool(c.get("vae_tile"))) == (h, w, f, tiled)
+        same_chip = bool(me.get("name")) and c.get("chip") == me.get("name") and (not cores or c.get("gpu_cores") == cores)
+        runs.append(((0 if exact else 1, 0 if same_chip else 1, abs(ch * cw * int(c.get("frames", 0)) - h * w * f)),
+                     c, float(min(secs.values())), ch * cw * int(c.get("frames", 0))))
+    if not runs:
+        return none
+    runs.sort(key=lambda r: r[0])
+    rank, c, seconds, toks = runs[0]
+    seconds *= (h * w * f) / max(1, toks)
+    if cores and c.get("gpu_cores"):
+        seconds *= float(c["gpu_cores"]) / cores
+    g_run, g_me = gen_speed(str(c.get("chip") or "")), gen_speed(str(me.get("name") or ""))
+    if g_run and g_me:
+        seconds *= g_run / g_me
+    measured = rank[0] == 0 and rank[1] == 0
+    gb = f"{c['memory_gb']} GB " if c.get("memory_gb") else ""
+    mac = str(c.get("mac") or "").split(" (")[0]
+    basis = (f"measured on a {gb}{mac}" if measured else f"scaled from a run on a {gb}{mac}") if mac else ""
+    return {"seconds": round(seconds), "label": f"About {_minutes(seconds)} on this Mac" + ("" if measured else " (estimate)"),
+            "measured": measured, "basis": basis}
 
 
 def request_peak(model_id: str, total_bytes: int, h: int, w: int, f: int,
