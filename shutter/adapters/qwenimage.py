@@ -96,11 +96,14 @@ def stage_needs(w: int, h: int, refs: list[tuple[int, int]], cfg: bool, f32: boo
     seq = tgt + cond + txt
     # one block: FF hidden (4 x 3072) for the image + text streams, q/k/v/out, and the attention in tiles
     denoise = int(seq * 3072 * act * 14 * (2 if cfg else 1)) + int(256e6)
-    vae_px = max([w * h] + [calculate_dimensions(VAE_IMAGE_SIZE, rw / rh)[0] *
-                            calculate_dimensions(VAE_IMAGE_SIZE, rw / rh)[1] for rw, rh in refs])
-    decode = int(vae_px * 96 * act * 6) + int((vae_px // 64) ** 2 * 4 * 2)   # widest layers + mid-block attention
-    encode = int((txt + 600) * 3584 * 4 * 16) + int(1.4e9)                    # f32 layer activations + embed lookup
-    return P.StageNeeds(encode=encode, image=decode, denoise=denoise, decode=decode,
+    ref_px = max([calculate_dimensions(VAE_IMAGE_SIZE, rw / rh)[0] *
+                  calculate_dimensions(VAE_IMAGE_SIZE, rw / rh)[1] for rw, rh in refs] or [w * h])
+    # low-memory VAE (default), measured on the Studio at 768x1376 (1.06 MP): decode 5.3 GB, encode 4.3 GB peak,
+    # activations float32 in both precisions (the latent mean / std are float32)
+    decode = int(w * h * 4800)
+    image = int(ref_px * 3900)
+    encode = int((txt + 600) * 3584 * act * 16) + int(1.4e9)                  # layer activations + embed lookup
+    return P.StageNeeds(encode=encode, image=image, denoise=denoise, decode=decode,
                         carried=int((txt * 3584 * 2 * (2 if cfg else 1)) + (tgt + cond) * 64 * 8))
 
 

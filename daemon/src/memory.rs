@@ -23,17 +23,19 @@ pub struct MemorySample {
     pub swap_used: u64,
     pub pressure: String,
     pub ts: f64,
-    /// What macOS can hand over without touching a running app's mapped files or swap: free + speculative +
-    /// purgeable + half of inactive (capped at `available`); None when the platform gives no breakdown.
+    /// What macOS can hand over while a protected app runs: free + speculative + purgeable + inactive + half of the
+    /// active file cache (careful_from_vm); None when the platform gives no breakdown.
     pub careful: Option<u64>,
 }
 
-/// The careful part of a vm_stat reading (see MemorySample::careful).
+/// The careful part of a vm_stat reading (see MemorySample::careful): free + speculative + purgeable + inactive, plus
+/// half of the active file cache that `available` counts (a server mapping its model from the SSD keeps it there).
 pub fn careful_from_vm(vm: &HashMap<String, u64>) -> Option<u64> {
     let free = *vm.get("free")?;
     let g = |k: &str| vm.get(k).copied().unwrap_or(0);
-    let c = free + g("speculative") + g("purgeable") + g("inactive") / 2;
-    Some(c.min(g("available")))
+    let avail = g("available");
+    let nonfile = (free + g("speculative") + g("purgeable") + g("inactive")).min(avail);
+    Some(nonfile + (avail - nonfile) / 2)
 }
 
 impl MemorySample {
@@ -865,7 +867,8 @@ impl MemoryGuard {
     /// Admission. Refuses when (in this order): `protected_refuse` is on and a protected service is busy; pressure
     /// is critical ("warn" is fine); `max_fraction` is exceeded; need > budget. The budget is available - headroom
     /// (available = free + inactive + purgeable + speculative + active file cache; headroom 0 unless set), or, while
-    /// a protected app is running, the careful budget: free + speculative + purgeable + half of inactive, minus the
+    /// a protected app is running, the careful budget: free + speculative + purgeable + inactive + half of the active
+    /// file cache, minus the
     /// headroom and `protected_margin_bytes`, so a job never pushes the running app or anything else into swap.
     pub fn check(&self, need: u64, what: &str) -> Decision {
         let label = if what.is_empty() { "this job" } else { what };
@@ -947,8 +950,9 @@ impl MemoryGuard {
         self.protected
             .iter()
             .map(|p| {
-                let running = p.busy();
-                let busy = if self.protected_refuse { running.clone() } else { None };
+                let reason = p.busy();
+                let busy = if self.protected_refuse { reason.clone() } else { None };
+                let running = reason.map(|r| r.split("; Shuttrr waits").next().unwrap_or("").to_string());
                 json!({"name": p.name(), "busy": busy, "running": running, "last_error": p.last_error()})
             })
             .collect()
@@ -1067,10 +1071,10 @@ Swapouts:                                     0.
         let mut g = guard(p, vec![]);
         g.headroom_bytes = 0;
         assert!(g.check(30 * GB, "x").ok);
-        // careful_from_vm: free + speculative + purgeable + inactive / 2, capped at available
+        // careful_from_vm: free + speculative + purgeable + inactive + half of the rest of `available`
         let vm: HashMap<String, u64> = [("free", 4u64), ("speculative", 1), ("purgeable", 1), ("inactive", 6),
-                                        ("available", 100)].iter().map(|(k, v)| (k.to_string(), v * GB)).collect();
-        assert_eq!(careful_from_vm(&vm), Some(9 * GB));
+                                        ("available", 20)].iter().map(|(k, v)| (k.to_string(), v * GB)).collect();
+        assert_eq!(careful_from_vm(&vm), Some(16 * GB));
     }
 
     #[test]

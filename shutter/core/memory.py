@@ -741,18 +741,20 @@ def admission_budget(sample: MemorySample, headroom_bytes: int = 0) -> int:
 
 
 def careful_budget(sample: MemorySample, headroom_bytes: int = 0, margin_bytes: int = 0,
-                   inactive_share: float = 0.5) -> int:
-    """What a request may use while a protected app (a local LLM server) is running: only memory macOS can hand over
-    without touching that app or swap: free + speculative + purgeable + half of the inactive pages. Active file-backed
-    pages are not counted (a server that maps its model from the SSD would have to read it back), nor the other half of
-    inactive (it is often the server's own recently used memory). Minus the user's headroom and `margin_bytes` (room
-    for the app to grow, e.g. its KV cache). Falls back to `available` when the platform gives no breakdown."""
+                   file_share: float = 0.5) -> int:
+    """What a request may use while a protected app (a local LLM server) is running: free + speculative + purgeable +
+    inactive pages, plus only `file_share` of the active file cache that `available` also counts (a server that maps
+    its model from the SSD keeps it there; dropping it would make the server read it back), minus the user's headroom
+    and `margin_bytes` (room for the app to grow, e.g. its KV cache). Falls back to `available` when the platform gives
+    no breakdown. The watchdog still stops a request whose own memory pushes swap up."""
+    avail = int(sample.available)
     if sample.free is None:
-        base = int(sample.available)
+        base = avail
     else:
-        base = (int(sample.free) + int(sample.speculative or 0) + int(sample.purgeable or 0)
-                + int(inactive_share * int(sample.inactive or 0)))
-        base = min(base, int(sample.available))
+        nonfile = (int(sample.free) + int(sample.speculative or 0) + int(sample.purgeable or 0)
+                   + int(sample.inactive or 0))
+        nonfile = min(nonfile, avail)
+        base = nonfile + int(file_share * (avail - nonfile))
     return max(0, base - max(0, int(headroom_bytes or 0)) - max(0, int(margin_bytes or 0)))
 
 
@@ -764,7 +766,7 @@ class MemoryGuard:
     2. macOS reports *critical* memory pressure ("warn" is fine: a busy Mac sits there often);
     3. `max_fraction` is set and need > max_fraction * total;
     4. need > the budget: `available` (free + reclaimable) minus the user's headroom; while a protected service is
-       running, the careful budget instead (careful_budget: no file cache, half of inactive, minus
+       running, the careful budget instead (careful_budget: half of the active file cache, minus
        `protected_margin_bytes`), so a job never pushes the running server, or anything else, into swap.
        There is no fixed reserve: `headroom_bytes` is 0 unless the user sets `headroom_gb` themselves.
 
@@ -912,7 +914,7 @@ class MemoryGuard:
                 "name": getattr(svc, "name", type(svc).__name__),
                 # "busy" blocks jobs only with protected_refuse; otherwise the app is just "running" (careful budget)
                 "busy": reason if self.protected_refuse else None,
-                "running": reason,
+                "running": reason.split("; Shuttrr waits")[0] if reason else None,
                 "last_error": getattr(svc, "last_error", None),
             })
         return {

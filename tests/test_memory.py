@@ -303,17 +303,17 @@ def test_guard_refuses_protected_service_first_with_opt_in_rule():
 
 def test_running_protected_app_uses_careful_budget():
     """0.4.0: a running protected app (a local LLM server) no longer blocks; admission counts only memory macOS can
-    give without touching it: free + speculative + purgeable + half of inactive, minus a 2 GB margin."""
+    give without touching it: free + speculative + purgeable + inactive + half of the active file cache, minus 2 GB."""
     from shutter.core.memory import careful_budget
     svc = StubService("splash is using 29.0 GB of memory (more than 20.0 GB); Shuttrr waits so it does not compete "
                       "with it.")
-    probe = FakeProbe(available=40 * GB)
-    probe.set(free=8 * GB, speculative=1 * GB, purgeable=1 * GB, inactive=8 * GB)     # careful = 14 GB
+    probe = FakeProbe(available=30 * GB)
+    probe.set(free=4 * GB, speculative=1 * GB, purgeable=1 * GB, inactive=4 * GB)     # 10 GB + half of 20 GB file
     g = MemoryGuard(probe, protected=[svc])
-    assert careful_budget(probe.sample(), 0, 2 * GB) == 12 * GB
+    assert careful_budget(probe.sample(), 0, 2 * GB) == 18 * GB
     d = g.check(6 * GB, "qwen")
-    assert d.ok and "12.0 GB free" in d.reason and "splash is not using" in d.reason, d.reason
-    assert not g.check(13 * GB, "big").ok             # `available` (40 GB) would have let it in
+    assert d.ok and "18.0 GB free" in d.reason and "splash is not using" in d.reason, d.reason
+    assert not g.check(19 * GB, "big").ok             # `available` (30 GB) would have let it in
     assert g.snapshot()["protected"][0]["busy"] is None
     assert g.snapshot()["protected"][0]["running"].startswith("splash is using")
     # no running app: the plain budget
@@ -321,7 +321,7 @@ def test_running_protected_app_uses_careful_budget():
     assert g2.check(30 * GB).ok
     # headroom still counts on top of the margin
     g3 = MemoryGuard(probe, protected=[svc], headroom_bytes=4 * GB)
-    assert not g3.check(9 * GB).ok and g3.check(8 * GB).ok
+    assert not g3.check(15 * GB).ok and g3.check(14 * GB).ok
 
 
 def test_guard_broken_service_is_ignored():
