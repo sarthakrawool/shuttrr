@@ -668,7 +668,16 @@ class FastH3Pipeline:
         x2 = self.x2_path() if s.x2 else None
         if s.x2 and x2 is None:
             raise RuntimeError("this FastH3 build has no 2x decoder (x2/ folder)")
-        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=int(self.decode_batch or 4))
+        batch = self.decode_batch
+        if not batch:   # by Mac size, not live memory, so a Mac always gives the same frames: batch 1 saves 1.1 GB
+            try:        # (native) / 4.7 GB (x2) at 864x480x124 and differs from batch 4 by at most 1/255
+                import os as _os
+                ram = _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")
+            except (ValueError, OSError, AttributeError):
+                ram = 0
+            batch = 1 if 0 < ram < 40 * GB else 4
+        self.timings["decode_batch"] = batch
+        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=int(batch))
         lat = PK.unpatchify(video[held:], lf, lh, lw, self.cfg.in_channels, self.cfg.patch_size)
         if self.save_latents:
             mx.eval(lat, audio)
