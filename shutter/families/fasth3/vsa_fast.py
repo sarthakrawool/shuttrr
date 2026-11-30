@@ -473,3 +473,187 @@ def h3_vsa_attention_hmajor(q, k, v, gate, geometry, *, sparsity: float, impl: s
         out = out + (comp[:, :, None, :] * gt.reshape(heads, nt, te, dim)).reshape(heads, nt * te, dim).astype(out.dtype)
     out = out[:, g.untile_index]                                                   # [H, S, D]
     return out.transpose(1, 0, 2).reshape(1, rows, heads * dim)
+
+
+# ------------------------------------------------------------------------------------------------ TensorFold port
+# The routed-attention kernel of TensorFold's MiniMax H3 / FastH3 Metal engine (Apache-2.0, TensorFold commit 9af0a64,
+# zig/kernels/metal/h3/h3_attention.metal), as an MLX custom kernel. Changes: the head count and slot count are runtime
+# values (TensorFold compiles them in), names of the buffers follow mx.fast.metal_kernel. One threadgroup of 256 threads
+# = one (head, 64-row query tile); both products on the tensor units through MetalPerformancePrimitives' matmul2d over
+# 8 SIMD-groups, 64 keys per step, fp32 sums, online softmax; rows are written straight to their packed position.
+
+_TF_HEADER = """
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+#define H3_UNROLL _Pragma("clang loop unroll(full)")
+"""
+
+_TF_SOURCE = """
+  using namespace mpp::tensor_ops;
+  constexpr int D = 128, TQ = 64, KEYS = 64;
+  constexpr int TPR = 256 / TQ;
+  constexpr int C1 = TQ * KEYS / 256, C2 = TQ * D / 256;
+  const uint tid = thread_index_in_threadgroup;
+  const uint3 tg = threadgroup_position_in_grid;
+  const int NQ = P[0], KSEL = P[1], H = P[4], TS = P[5];
+  const int head = int(tg.y), r0 = (P[2] + int(tg.x)) * TQ;
+  const long hb = long(head) * TS;
+  const device int32_t* list = IDX + (long(head) * NQ + tg.x) * KSEL;
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> q((device bfloat*)Q + hb * D, dextents<int32_t, 2>(D, TS));
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> k((device bfloat*)K + hb * D, dextents<int32_t, 2>(D, TS));
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> v((device bfloat*)V + hb * D, dextents<int32_t, 2>(D, TS));
+  threadgroup float st[TQ * KEYS];
+  threadgroup bfloat pt[TQ * KEYS];
+  threadgroup float tops[256];
+  threadgroup float fac[TQ];
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> p((threadgroup bfloat*)pt, dextents<int32_t, 2>(KEYS, TQ));
+  constexpr auto d1 = matmul2d_descriptor(TQ, KEYS, D, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto d2 = matmul2d_descriptor(TQ, D, KEYS, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d1, execution_simdgroups<8>> op1;
+  matmul2d<d2, execution_simdgroups<8>> op2;
+  auto a = q.slice<D, TQ>(0, r0);
+  auto b0 = k.slice<D, KEYS>(0, 0);
+  auto v0 = v.slice<D, KEYS>(0, 0);
+  auto acc = op1.template get_destination_cooperative_tensor<decltype(a), decltype(b0), float>();
+  auto out = op2.template get_destination_cooperative_tensor<decltype(p), decltype(v0), float>();
+  short srow[C1], scol[C1], orow[C2], ocol[C2];
+  H3_UNROLL
+  for (ushort i = 0; i < C1; i++) {
+    auto ids = acc.get_multidimensional_index(i);
+    scol[i] = ids[0];
+    srow[i] = ids[1];
+  }
+  H3_UNROLL
+  for (ushort i = 0; i < C2; i++) {
+    auto ids = out.get_multidimensional_index(i);
+    ocol[i] = ids[0];
+    orow[i] = ids[1];
+    out[i] = 0.0f;
+  }
+  const float scale = SC[0];
+  const int row = int(tid) / TPR, first = (int(tid) % TPR) * C1;
+  const int mine = row * KEYS + first;
+  float top = -INFINITY, total = 0.0f;
+  float s[C1];
+  for (int sel = 0; sel < KSEL; sel++) {
+    const int tile = list[sel];
+    const int k0 = tile * KEYS, size = SIZES[tile];
+    H3_UNROLL
+    for (ushort i = 0; i < C1; i++) acc[i] = 0.0f;
+    auto b = k.slice<D, KEYS>(0, k0);
+    op1.run(a, b, acc);
+    H3_UNROLL
+    for (ushort i = 0; i < C1; i++) st[srow[i] * KEYS + scol[i]] = scol[i] < size ? acc[i] * scale : -INFINITY;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float local = -INFINITY;
+    H3_UNROLL
+    for (ushort j = 0; j < C1; j++) {
+      s[j] = st[mine + j];
+      local = max(local, s[j]);
+    }
+    tops[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float next = top;
+    H3_UNROLL
+    for (ushort j = 0; j < TPR; j++) next = max(next, tops[row * TPR + j]);
+    const float shrink = next == -INFINITY ? 1.0f : exp(top - next);
+    if (tid % TPR == 0) fac[row] = shrink;
+    total *= shrink;
+    top = next;
+    H3_UNROLL
+    for (ushort j = 0; j < C1; j++) {
+      const float weight = next == -INFINITY ? 0.0f : exp(s[j] - next);
+      total += weight;
+      pt[mine + j] = bfloat(weight);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    H3_UNROLL
+    for (ushort i = 0; i < C2; i++) out[i] *= fac[orow[i]];
+    auto vb = v.slice<D, KEYS>(0, k0);
+    op2.run(p, vb, out);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  tops[tid] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid % TPR == 0) {
+    float sum = 0.0f;
+    H3_UNROLL
+    for (ushort j = 0; j < TPR; j++) sum += tops[tid + j];
+    fac[row] = 1.0f / sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  H3_UNROLL
+  for (ushort i = 0; i < C2; i++) {
+    const int to = ROWOF[r0 + orow[i]];
+    if (to >= 0) Y[(long(to) * H + head) * D + ocol[i]] = bfloat(out[i] * fac[orow[i]]);
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _tf_kernel():
+    import mlx.core as mx
+    try:
+        return mx.fast.metal_kernel(name="fasth3_vsa_tf", input_names=["Q", "K", "V", "IDX", "SIZES", "ROWOF", "P", "SC"],
+                                    output_names=["Y"], source=_TF_SOURCE, header=_TF_HEADER)
+    except Exception:
+        return None
+
+
+_ROWOF: dict = {}
+
+
+def _rowof(g):
+    """Tiled slot -> packed row (-1 for padding), cached per geometry."""
+    import mlx.core as mx
+    if _ROWOF.get("g") is not g:
+        r = np.full(g.padded_length, -1, dtype=np.int32)
+        r[np.asarray(g.untile_combined_index)] = np.arange(g.total_seq_length, dtype=np.int32)
+        _ROWOF.clear()
+        _ROWOF.update(g=g, rowof=mx.array(r),
+                      tile_of_row=mx.array((np.asarray(g.untile_combined_index) // g.tile_elems).astype(np.int32)))
+    return _ROWOF
+
+
+def h3_vsa_attention_tf(q, k, v, gate, geometry, *, sparsity: float):
+    """Routed attention with TensorFold's kernel: q, k, v ``[1, H, S, D]`` (after QK norms and rope), gate
+    ``[S, H, D]``; returns ``[1, S, H * D]``. Same tile choice as FastVideo (pooled scores, exempt prefix, top-k);
+    prefix queries through fused SDPA; the compressed branch added per row."""
+    import mlx.core as mx
+    from shutter.families.fasth3.vendor import fastvideo_vsa as V
+
+    _, heads, rows, dim = q.shape
+    g = geometry
+    cache = _rowof(g)
+    gi = g.tile_gather_index
+    zero = mx.zeros((heads, 1, dim), dtype=q.dtype)
+
+    def tiles(x):
+        return mx.concatenate([x, zero], axis=1)[:, gi]
+
+    qh, kh, vh = tiles(q[0]), tiles(k[0]), tiles(v[0])
+    nt, te = g.num_tiles, g.tile_elems
+    _vbs(g)
+    sizes_f = _VBS[id(g)][2][None, :, None]
+
+    def pool(x):
+        return x.astype(mx.float32).reshape(heads, nt, te, dim).sum(axis=2) / sizes_f
+
+    qp, kp, vp = pool(qh), pool(kh), pool(vh)
+    scores = (qp @ kp.transpose(0, 2, 1)) / (dim ** 0.5)
+    block_idx, _ = V._block_indices_from_scores(scores, g.num_prefix_tiles, g.num_video_tiles, sparsity, True)
+    nq, ksel = g.num_video_tiles, int(block_idx.shape[-1])
+    P = mx.array([nq, ksel, g.num_prefix_tiles, 1, heads, g.padded_length], dtype=mx.int32)
+    y = _tf_kernel()(inputs=[qh, kh, vh, block_idx.astype(mx.int32), _vbs(g), cache["rowof"], P,
+                             mx.array([dim ** -0.5], dtype=mx.float32)],
+                     grid=(256 * nq, heads, 1), threadgroup=(256, 1, 1), output_shapes=[(rows, heads, dim)],
+                     output_dtypes=[q.dtype], init_value=0)[0]                       # video rows; prefix rows zero
+    if g.prefix_length:
+        # the prefix segments (text, keyframes, audio) are the first prefix_length packed rows
+        pre = mx.fast.scaled_dot_product_attention(q[:, :, :g.prefix_length], k, v, scale=dim ** -0.5)[0]
+        y = mx.concatenate([pre.transpose(1, 0, 2), y[g.prefix_length:]], axis=0)
+    if gate is not None:
+        comp = (mx.softmax(scores, axis=-1) @ vp).transpose(1, 0, 2)                 # [n_tiles, H, D]
+        y = y + (comp[cache["tile_of_row"]] * gate).astype(y.dtype)
+    return y.reshape(1, rows, heads * dim)
