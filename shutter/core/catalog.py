@@ -1506,7 +1506,11 @@ def resolve_variants(rows: list[dict[str, Any]], total_bytes: int, chip: Optiona
             continue
         fits = [r for r in members if r["fit"]["level"] != "no_fit"]
         ruled = [r for r in fits if _rule_matches(CATALOG[r["id"]].get("recommend") or {}, total_bytes, chip)]
-        pool = sorted(ruled or fits or members, key=lambda r: (rank.get(r["fit"]["level"], 1), r["size_bytes"]))
+        if not fits:                      # nothing fits this Mac: no badge, each package says why
+            for r in members:
+                r["variant_reason"] = r["fit"]["reason"]
+            continue
+        pool = sorted(ruled or fits, key=lambda r: (rank.get(r["fit"]["level"], 1), r["size_bytes"]))
         pick = pool[0]
         pick["variant_pick"] = True
         e = CATALOG[pick["id"]]
