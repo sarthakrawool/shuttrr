@@ -211,7 +211,14 @@ class FastH3Adapter(H3ImageAdapter):
         from shutter.families.fasth3.pipeline import MAX_FRAMES, Settings, align
         p = request.params or {}
         ins = request.inputs or {}
-        dw, dh = (self._opt("default_size", None) or (480, 864))[::-1]
+        # default (no size asked): generate at 640x352 and let the 2x detail decoder draw 1280x704 when the build has
+        # it (measured: 3.4x faster per step than 864x480 with a larger, sharp output); option `default_size` /
+        # `default_x2` change it
+        sized = bool(request.width or p.get("width") or request.height or p.get("height")
+                     or p.get("output_width") or p.get("output_height"))
+        has_x2 = (self.model_dir / "x2").is_dir() and any((self.model_dir / "x2").glob("*.safetensors"))
+        lowres = not sized and "x2" not in p and has_x2 and _truthy(self._opt("default_x2", True))
+        dw, dh = (self._opt("default_size", None) or ((352, 640) if lowres else (480, 864)))[::-1]
         w = int(request.width or p.get("width") or dw)
         h = int(request.height or p.get("height") or dh)
         frames = int(request.frames or p.get("frames") or self._opt("default_frames", 124))
@@ -236,7 +243,7 @@ class FastH3Adapter(H3ImageAdapter):
                 crop = (cw, ch)
             except ValueError:
                 raise ValueError(f"crop must look like 2560x1440, got {p['crop']!r}")
-        x2 = _truthy(p.get("x2", False))
+        x2 = _truthy(p.get("x2", lowres))
         if x2 and p.get("output_width") and p.get("output_height") and not (request.width or p.get("width")):
             w, h = int(p["output_width"]) // 2, int(p["output_height"]) // 2
         loras = []
