@@ -633,7 +633,8 @@ CATALOG["fasth3-8step-4bit"] = {
                         gen_peak_gb=6.2, note="4-bit stream_tight, 22.6 s/step")],
 }
 CATALOG["fasth3-8step-bf16"] = {
-    **_FASTH3_COMMON, "coming_soon": True,          # its repo is not uploaded (separate approval) "name": "FastH3 (MiniMax H3) (Beta)", "variant_label": "bf16, streamed (released precision)",
+    **_FASTH3_COMMON, "coming_soon": True,          # its repo is not uploaded (separate approval)
+    "name": "FastH3 (MiniMax H3) (Beta)", "variant_label": "bf16, streamed (released precision)",
     "repo": "SarthakRawool/FastH3-8-Step-V2-MLX-bf16-LowMem", "folder": "FastH3-8-Step-V2-MLX-bf16-LowMem",
     "revision": FASTH3_BF16["revision"], "files": FASTH3_BF16["files"],
     "size_gb": round(sum(f["size"] for f in FASTH3_BF16["files"]) / GB, 1), "min_memory_gb": 48, "min_total_gb": 48,
