@@ -353,6 +353,15 @@ class Router:
             return attn.dense(q, k, v)
         heads, dim = attn.heads, attn.head_dim
         compress = lin(attn.to_gate_compress, x[0]).astype(x.dtype).reshape(rows, heads, dim)
+        if self.impl in ("flash", "auto") and dim == 128 and self.tile == 64:
+            from shutter.families.fasth3.vsa_fast import h3_vsa_attention_hmajor
+            return h3_vsa_attention_hmajor(q, k, v, compress, g, sparsity=self.sparsity)
+        if self.impl in ("flash_rowmajor", "nax", "classic") and dim == 128 and self.tile == 64:
+            from shutter.families.fasth3.vsa_fast import h3_vsa_attention_flash
+            out = h3_vsa_attention_flash(q[0].transpose(1, 0, 2), k[0].transpose(1, 0, 2), v[0].transpose(1, 0, 2), g,
+                                         sparsity=self.sparsity, gate_compress=compress,
+                                         impl="auto" if self.impl == "flash_rowmajor" else self.impl)
+            return out.reshape(1, rows, heads * dim)
         out = vsa.h3_vsa_attention(q[0].transpose(1, 0, 2), k[0].transpose(1, 0, 2), v[0].transpose(1, 0, 2), g,
                                    sparsity=self.sparsity, exempt=True, gate_compress=compress, impl=self.impl)
         return out.reshape(1, rows, heads * dim)

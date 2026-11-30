@@ -90,7 +90,7 @@ class Settings:
     crop: Optional[tuple[int, int]] = None
     loras: list = field(default_factory=list)            # [(path, strength)]
     dense: bool = False
-    vsa_impl: str = "simd"
+    vsa_impl: str = "flash"
     notes: list[str] = field(default_factory=list)
 
     @property

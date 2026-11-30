@@ -222,7 +222,7 @@ class FastH3Adapter(H3ImageAdapter):
         s = Settings(prompt=request.prompt or "", width=w, height=h, frames=frames, seed=int(request.seed),
                      steps=steps, first_frame=str(Path(first).expanduser()) if first else None,
                      last_frame=str(Path(last).expanduser()) if last else None, x2=x2, crop=crop, loras=loras,
-                     dense=_truthy(p.get("dense", False)), vsa_impl=str(p.get("vsa_impl") or "simd"))
+                     dense=_truthy(p.get("dense", False)), vsa_impl=str(p.get("vsa_impl") or self._opt("vsa_impl", None) or "flash"))
         gs = request.guidance if request.guidance is not None else p.get("guidance")
         if gs and float(gs) > 1.0:
             s.notes.append("FastH3 runs without guidance: guidance setting not used")
