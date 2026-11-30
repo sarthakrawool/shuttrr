@@ -450,7 +450,7 @@ class FastH3Adapter(H3ImageAdapter):
                   "steps": res["forwards"], "guidance": 0.0, "seed": s.seed,
                   "seconds": round(time.time() - t0, 1), "peak_memory_bytes": summ["peak_bytes"],
                   "peak_bytes": summ["peak_bytes"], "mode": pick["choice"].mode,
-                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": True, "precision": pipe.stream_precision if rid.startswith("stream") else "8-bit",
+                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": True, "precision": pipe.stream_precision if rid.startswith("stream") or rid == "adaptive" else "8-bit",
                   "estimate_peak_bytes": pick["estimates"][rid].peak, "budget_bytes": pick["budget"],
                   "stages": meter.records, **summ, "size_key": f"{s.height}x{s.width}x{s.frames}",
                   "variant": "fasth3-8-step-v2", "notes": s.notes, "x2": s.x2,
