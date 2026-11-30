@@ -59,9 +59,10 @@ def resize(im, w: int, h: int):
     return im.resize((int(w), int(h)), resample=Image.LANCZOS)
 
 
-def vae_input(im) -> tuple[np.ndarray, tuple[int, int]]:
-    """A reference picture for the VAE encoder: 1 MP by area, multiples of 32, [-1, 1], [1, 3, 1, H, W] float32."""
-    w, h = calculate_dimensions(VAE_IMAGE_SIZE, im.size[0] / im.size[1])
+def vae_input(im, size: Optional[tuple[int, int]] = None) -> tuple[np.ndarray, tuple[int, int]]:
+    """A reference picture for the VAE encoder: 1 MP by area, multiples of 32 (diffusers), or `size` (w, h) (mflux
+    encodes it at the output size), Lanczos, [-1, 1], [1, 3, 1, H, W] float32."""
+    w, h = size or calculate_dimensions(VAE_IMAGE_SIZE, im.size[0] / im.size[1])
     a = np.asarray(resize(im, w, h), dtype=np.float32) / 255.0
     a = a * 2.0 - 1.0
     return a.transpose(2, 0, 1)[None, :, None], (w, h)
@@ -83,13 +84,16 @@ def smart_resize(h: int, w: int, factor: int = PATCH * MERGE, min_pixels: int = 
     return hb, wb
 
 
-def vl_input(im) -> tuple[np.ndarray, tuple[int, int, int]]:
+def vl_input(im, first_resample: str = "lanczos") -> tuple[np.ndarray, tuple[int, int, int]]:
     """A reference picture for the picture reader: ~384x384 by area (Lanczos, diffusers), then the Qwen2-VL processor
     (smart resize to multiples of 28, bicubic; rescale, CLIP normalize; 2 identical frames; 14x14 patches in 2x2
     merge order). Returns (patches [N, 3*2*14*14] float32, grid (t, h, w) in patches)."""
     from PIL import Image
     cw, ch = calculate_dimensions(CONDITION_IMAGE_SIZE, im.size[0] / im.size[1])
-    im = resize(im, cw, ch)
+    if first_resample == "bicubic":           # mflux's tokenizer
+        im = im.resize((cw, ch), resample=Image.BICUBIC)
+    else:                                     # diffusers' VaeImageProcessor.resize
+        im = resize(im, cw, ch)
     rh, rw = smart_resize(im.size[1], im.size[0])
     if (rw, rh) != im.size:
         im = im.resize((rw, rh), resample=Image.BICUBIC)
@@ -111,9 +115,11 @@ class Tokenizer:
         from tokenizers import Tokenizer as HF
         self.tok = HF.from_file(str(Path(folder) / "tokenizer.json"))
 
-    def prompt_ids(self, prompt: str, grids: Sequence[tuple[int, int, int]]) -> list[int]:
-        """The edit prompt with one "Picture i:" per reference picture, each image pad expanded to its token count."""
-        pics = "".join(IMG_PROMPT.format(i + 1) for i in range(len(grids)))
+    def prompt_ids(self, prompt: str, grids: Sequence[tuple[int, int, int]], picture_prefix: bool = True) -> list[int]:
+        """The edit prompt with one "Picture i:" per reference picture (diffusers EditPlus; mflux 0.24's edit tokenizer
+        leaves the prefix out), each image pad expanded to its token count."""
+        tmpl = IMG_PROMPT if picture_prefix else "<|vision_start|><|image_pad|><|vision_end|>"
+        pics = "".join(tmpl.format(i + 1) for i in range(len(grids)))
         text = PROMPT_TEMPLATE.format(pics + prompt)
         for t, h, w in grids:
             text = text.replace(IMAGE_PAD, "<|placeholder|>" * (t * h * w // (MERGE * MERGE)), 1)

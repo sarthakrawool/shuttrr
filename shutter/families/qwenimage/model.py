@@ -199,6 +199,25 @@ class TransformerBlock(nn.Module):
         return img, txt
 
 
+class RMSNormD(nn.Module):
+    """diffusers RMSNorm (= mflux QwenTransformerRMSNorm): float32 variance, the input times rsqrt, cast to the
+    weight's dtype when that is half precision, times the weight, back to the input dtype."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = mx.ones((dim,))
+        self.eps = eps
+
+    def __call__(self, x):
+        dt = x.dtype
+        var = mx.power(x.astype(mx.float32), 2).mean(axis=-1, keepdims=True)
+        h = x * mx.rsqrt(var + self.eps)
+        if self.weight.dtype in (mx.bfloat16, mx.float16):
+            h = h.astype(self.weight.dtype)
+        h = h * self.weight
+        return h.astype(dt) if h.dtype != dt else h
+
+
 class AdaNormOut(nn.Module):
     """diffusers AdaLayerNormContinuous(dim, dim, elementwise_affine=False, eps=1e-6): scale first, then shift."""
 
@@ -207,7 +226,8 @@ class AdaNormOut(nn.Module):
         self.linear = nn.Linear(dim, 2 * dim)
 
     def __call__(self, x, temb):
-        emb = self.linear(nn.silu(temb).astype(x.dtype))
+        # diffusers casts to x's dtype; mflux to the model precision (bf16) whatever x is
+        emb = self.linear(nn.silu(temb).astype(DTYPE if NUMERICS == "mflux" else x.dtype))
         scale, shift = mx.split(emb, 2, axis=-1)
         return _layer_norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
 
@@ -223,7 +243,7 @@ class QwenImageTransformer(nn.Module):
         dim = c["num_attention_heads"] * c["attention_head_dim"]
         self.dim = dim
         self.img_in = nn.Linear(c["in_channels"], dim)
-        self.txt_norm = nn.RMSNorm(c["joint_attention_dim"], eps=1e-6)
+        self.txt_norm = RMSNormD(c["joint_attention_dim"], eps=1e-6)
         self.txt_in = nn.Linear(c["joint_attention_dim"], dim)
         self.time_text_embed = TimeTextEmbed(dim)
         if build_blocks:
@@ -239,10 +259,12 @@ class QwenImageTransformer(nn.Module):
         txt = self.txt_in(self.txt_norm(txt))
         t = timestep.astype(img.dtype)
         cond_tok = None
-        if self.cfg["zero_cond_t"] and hidden.shape[1] > n_target:
-            t = mx.concatenate([t, t * 0])
-            cond_tok = (mx.arange(hidden.shape[1]) >= n_target)[None, :, None]
         temb = self.time_text_embed(t, img.dtype)
+        if self.cfg["zero_cond_t"] and hidden.shape[1] > n_target:
+            # the reference pictures' embedding of timestep 0, computed on its own row (a 2-row quantized matmul
+            # rounds differently; mflux embeds the two separately)
+            temb = mx.concatenate([temb, self.time_text_embed(mx.zeros_like(t), img.dtype)])
+            cond_tok = (mx.arange(hidden.shape[1]) >= n_target)[None, :, None]
         return img, txt, temb, cond_tok
 
     def finish(self, img, temb):

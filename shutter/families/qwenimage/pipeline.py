@@ -121,6 +121,8 @@ class QwenEditPipeline:
         self.sigmas_override = None            # np.ndarray of steps + 1 sigmas (parity tests: mflux's schedule)
         self.rope_mode = "official"            # "official": Qwen2.5-VL mrope for picture tokens; "sequential": mflux
         self.always_cfg = False                # mflux runs the negative pass even at guidance 1
+        self.preproc = "diffusers"             # "mflux": bicubic picture-reader resize, no "Picture 1:" prefix,
+                                               # references VAE-encoded at the output size, default size = picture's
         # adaptive memory (set by the adapter)
         self.adaptive_config = None
         self.adaptive_log: Optional[str] = None
@@ -170,15 +172,15 @@ class QwenEditPipeline:
 
     def encode_prompt(self, prompt: str, refs: list, ref_digests: list[str]):
         import mlx.core as mx
-        key = self._cache_key("prompt", self.te_variant, self.rope_mode, self.precision, prompt, *ref_digests)
+        key = self._cache_key("prompt", self.te_variant, self.rope_mode, self.precision, self.preproc, prompt, *ref_digests)
         if key is not None and key.exists():
             self.cache_hit = True
             return mx.load(str(key))["embeds"]
         from shutter.families.qwenimage import model as M
-        vl = [PR.vl_input(im) for im in refs]
+        vl = [PR.vl_input(im, "bicubic" if self.preproc == "mflux" else "lanczos") for im in refs]
         grids = [g for _, g in vl]
         tok = PR.Tokenizer(self.dir / "tokenizer")
-        ids = tok.prompt_ids(prompt, grids)
+        ids = tok.prompt_ids(prompt, grids, picture_prefix=self.preproc != "mflux")
         # vision tower, whole (1.3 GB), then freed
         vis = M.VisionTower(**self.vis_cfg)
         W.load_into(vis, self.vis_c.load(list(self.vis_c.weight_map), nocache=True))
@@ -237,12 +239,12 @@ class QwenEditPipeline:
         names = [n for n in self.vae_c.weight_map if encoder or not (n.startswith("encoder.") or n.startswith("quant_conv."))]
         return build(self.vae_c.load(names, nocache=True), encoder=encoder)
 
-    def encode_refs(self, refs: list, ref_digests: list[str]):
+    def encode_refs(self, refs: list, ref_digests: list[str], out_wh: Optional[tuple[int, int]] = None):
         """(packed latents [1, sum n_i, 64] bf16, [(1, h_i/16, w_i/16)])."""
         import mlx.core as mx
         lats, shapes, todo = [], [], []
         for im, dg in zip(refs, ref_digests):
-                key = self._cache_key("vae", self.precision, dg)
+            key = self._cache_key("vae", self.precision, self.preproc, str(out_wh), dg)
             if key is not None and key.exists():
                 lats.append(mx.load(str(key))["latents"])
             else:
@@ -250,7 +252,7 @@ class QwenEditPipeline:
                 todo.append(len(lats) - 1)
         vae = self._load_vae(encoder=True) if todo else None
         for i, (im, dg) in enumerate(zip(refs, ref_digests)):
-            a, (w, h) = PR.vae_input(im)
+            a, (w, h) = PR.vae_input(im, out_wh if self.preproc == "mflux" else None)
             shapes.append((1, h // 16, w // 16))
             if lats[i] is not None:
                 continue
@@ -259,7 +261,7 @@ class QwenEditPipeline:
             z = PR.pack(z.astype(self.dtype), h // 8, w // 8)
             mx.eval(z)
             lats[i] = z
-            key = self._cache_key("vae", self.precision, dg)
+            key = self._cache_key("vae", self.precision, self.preproc, str(out_wh), dg)
             if key is not None:
                 try:
                     key.parent.mkdir(parents=True, exist_ok=True)
@@ -451,19 +453,23 @@ class QwenEditPipeline:
             raise ValueError(f"at most {MAX_REFS} reference pictures")
         refs = [PR.load_rgb(p) for p in s.images]
         digests = [file_digest(p) for p in s.images]
-        width, height = PR.output_size(refs[-1].size, s.width, s.height)
+        if self.preproc == "mflux":            # mflux: the first picture's size, floored to multiples of 16
+            width = int(s.width or refs[0].size[0]) // 16 * 16
+            height = int(s.height or refs[0].size[1]) // 16 * 16
+        else:
+            width, height = PR.output_size(refs[-1].size, s.width, s.height)
         s.width, s.height = width, height
         self.meter.mark("read")
         self.report(0.0, "reading the pictures and the prompt")
         pos = self.encode_prompt(s.prompt, refs, digests)
         use_neg = s.cfg or self.always_cfg
-        neg = self.encode_prompt(s.negative_prompt or " ", refs, digests) if use_neg else None
+        neg = self.encode_prompt(s.negative_prompt, refs, digests) if use_neg else None
         if not s.cfg and s.negative_prompt.strip():
             s.notes.append("negative prompt not used: guidance is 1 (raise guidance above 1 to use it)")
         self.check()
         self.meter.mark("encode")
         self.report(0.05, "encoding the pictures")
-        cond, cond_shapes = self.encode_refs(refs, digests)
+        cond, cond_shapes = self.encode_refs(refs, digests, (width, height))
         h_tok, w_tok = height // 16, width // 16
         n_target = h_tok * w_tok
         shapes = [(1, h_tok, w_tok)] + cond_shapes
@@ -502,8 +508,9 @@ class QwenEditPipeline:
                         g = float(s.guidance)
                         comb = preds[1] + g * (preds[0] - preds[1])
                         eps = 1e-12 if self.precision == "mflux" else 0.0
-                        cn = mx.sqrt(mx.sum(preds[0].astype(mx.float32) ** 2, axis=-1, keepdims=True) + eps)
-                        nn_ = mx.sqrt(mx.sum(comb.astype(mx.float32) ** 2, axis=-1, keepdims=True) + eps)
+                        p0, cb = preds[0].astype(mx.float32), comb.astype(mx.float32)
+                        cn = mx.sqrt(mx.sum(p0 * p0, axis=-1, keepdims=True) + eps)
+                        nn_ = mx.sqrt(mx.sum(cb * cb, axis=-1, keepdims=True) + eps)
                         v = (comb * (cn / nn_)).astype(preds[0].dtype)
                     if self.precision == "mflux":      # mflux LinearScheduler.step: dt in the latents' dtype
                         dt = mx.array(np.float32(sig[t + 1]) - np.float32(sig[t])).astype(lat.dtype)
