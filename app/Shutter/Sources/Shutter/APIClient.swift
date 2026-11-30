@@ -170,6 +170,12 @@ struct APIClient: Sendable {
         return try await orNil404 { try await send("POST", "/v1/models/\(escape(model))/estimate", body: body) }
     }
 
+    /// POST /v1/models/<id>/estimate with any fields (a clip upscaler takes the clip and its choices).
+    func estimate(model: String, body: [String: String]) async throws -> RequestEstimate? {
+        let data = try JSONEncoder().encode(body)
+        return try await orNil404 { try await send("POST", "/v1/models/\(escape(model))/estimate", body: data) }
+    }
+
     /// PUT /v1/models/<id>/defaults: save the person's own starting values for this model.
     func saveDefaults(model: String, values: RequestValues) async throws -> RequestOptions {
         let body = try JSONEncoder().encode(values)

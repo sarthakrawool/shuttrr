@@ -45,6 +45,11 @@ struct NewJobSheet: View {
     @State private var upscaleFactor = 2
     @State private var videoPath = ""
     @State private var videoFactor = "2"
+    /// Kandinsky VSR expert choices (Advanced): memory plan, decode order, attention, precision ("auto" = the engine's)
+    @State private var vsrMemory = "auto"
+    @State private var vsrDecode = "canvas"
+    @State private var vsrAttention = "dense"
+    @State private var vsrPrecision = "auto"
     @State private var creativity = -1
     /// Optional Upscale step after a picture or clip (params.upscale; the engine queues the upscaler afterwards).
     @State private var afterUpscale = "off"
@@ -64,8 +69,8 @@ struct NewJobSheet: View {
     @State private var modeTouched = false
 
     private var editable: Bool { options?.editable == true }
-    private var showsMemoryStep: Bool { options != nil && store.settings != nil }
-    private var showsAdvanced: Bool { editable || showsMemoryStep }
+    private var showsMemoryStep: Bool { options != nil && store.settings != nil && options?.videoUpscale != true }
+    private var showsAdvanced: Bool { editable || showsMemoryStep || options?.videoUpscale == true }
 
     private struct EstimateKey: Equatable {
         var model: String
@@ -205,6 +210,7 @@ struct NewJobSheet: View {
         }
         .task(id: model) { await loadOptions() }
         .task(id: EstimateKey(model: model, values: draft.values)) { await refreshEstimate() }
+        .task(id: vsrBody) { await refreshVideoEstimate() }
     }
 
     // MARK: Voice (Fish Audio Drama 3)
@@ -470,22 +476,149 @@ struct NewJobSheet: View {
 
     private var videoUpscaleFields: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s4) {
-            Text("Takes one clip and returns it bigger and sharper (its sound is kept). No prompt.")
+            Text("Takes one clip and returns it bigger and sharper. Its sound is kept. No prompt.")
                 .font(Theme.Fonts.meta)
                 .foregroundStyle(Theme.Palette.muted)
             LabeledField("Clip") {
                 PathField(path: $videoPath, placeholder: "~/Movies/clip.mp4", types: [.movie], title: "clip")
             }
-            LabeledField("Factor") {
-                Picker("Factor", selection: $videoFactor) {
-                    Text("x2").tag("2")
-                    Text("x2.25").tag("2.25")
-                    Text("x4").tag("4")
+            LabeledField("Size") {
+                KitSegmented(options: videoFactorOptions, selection: $videoFactor)
+            }
+            clipCard
+        }
+    }
+
+    private var videoFactorOptions: [KitOption<String>] {
+        let f = options?.factors ?? []
+        if f.isEmpty {
+            return [KitOption(value: "2", label: "x2"), KitOption(value: "2.25", label: "x2.25"),
+                    KitOption(value: "4", label: "x4")]
+        }
+        return f.map { KitOption(value: $0.id, label: $0.id == "2.25" ? "x2.25" : $0.label) }
+    }
+
+    /// What the clip is, what it becomes, and how long and how much memory that takes on this Mac.
+    @ViewBuilder
+    private var clipCard: some View {
+        if let e = estimate, options?.videoUpscale == true {
+            VStack(alignment: .leading, spacing: Theme.Space.s2) {
+                if let c = e.clip, c.width > 0 {
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) {
+                        Text(videoPath.isEmpty ? "Example 5 s clip" : (videoPath as NSString).lastPathComponent)
+                            .font(Theme.Fonts.rowMedium)
+                            .foregroundStyle(Theme.Palette.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: Theme.Space.s2)
+                        Text("\(c.width)×\(c.height) → \(c.outWidth)×\(c.outHeight)")
+                            .font(Theme.Fonts.meta.monospacedDigit())
+                            .foregroundStyle(Theme.Palette.ink2)
+                    }
+                    Text(clipLine(c))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.Palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
-                .help("The clip comes back that many times its size (x2.25 takes 480p to 1080p)")
+                if !e.label.isEmpty || e.peakBytes != nil {
+                    Text(memoryLine(e))
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(e.fitLevel == "no_fit" ? Theme.Palette.warn : Theme.Palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(e.basis.isEmpty ? "" : "Time \(e.basis).")
+                }
+                ForEach(e.issues, id: \.message) { issue in
+                    Text(issue.message).font(Theme.Fonts.meta).foregroundStyle(Theme.Palette.danger)
+                }
+                WarningLines(estimate: e)
+            }
+            .padding(Theme.Space.s3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Theme.Palette.ink.opacity(0.04)))
+            .contentTransition(.opacity)
+        }
+    }
+
+    private func clipLine(_ c: ClipFacts) -> String {
+        var parts: [String] = []
+        if let secs = c.seconds { parts.append(String(format: "%.1f s", secs)) }
+        parts.append("\(c.framesUsed) frames")
+        var line = parts.joined(separator: ", ")
+        if c.frames > c.framesUsed {
+            line += c.framesUsed >= 361 ? " (the first 15 s are upscaled)"
+                : " (the last \(c.frames - c.framesUsed) frame\(c.frames - c.framesUsed == 1 ? "" : "s") are left out: the model takes 1 + 4n)"
+        }
+        return line
+    }
+
+    private func memoryLine(_ e: RequestEstimate) -> String {
+        if e.fitLevel == "no_fit" { return e.fitReason }
+        var bits: [String] = []
+        if !e.label.isEmpty { bits.append(e.label) }
+        if let p = e.peakBytes, p > 0 {
+            let gb = Double(p) / 1_073_741_824
+            let plan = e.clip?.planLabel ?? ""
+            bits.append(String(format: "uses about %.1f GB at its peak", gb) + (plan.isEmpty ? "" : " (\(plan.lowercased()))"))
+        }
+        return bits.joined(separator: ", ") + "."
+    }
+
+    /// The fields the clip estimate depends on (re-asked 300 ms after the last change).
+    private var vsrBody: [String: String] {
+        guard isVideoUpscale else { return [:] }
+        var b = ["upscale_factor": videoFactor, "memory": vsrMemory, "decode": vsrDecode, "attention": vsrAttention,
+                 "precision": vsrPrecision]
+        let v = videoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !v.isEmpty { b["video"] = (v as NSString).expandingTildeInPath }
+        return b
+    }
+
+    private func refreshVideoEstimate() async {
+        guard isVideoUpscale, options?.videoUpscale == true else { return }
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled else { return }
+        if let e = try? await APIClient.current().estimate(model: model, body: vsrBody), !Task.isCancelled {
+            estimate = e
+        }
+    }
+
+    /// Kandinsky VSR's expert choices: hidden under Advanced, every one starts on what the engine picks.
+    @ViewBuilder
+    private var videoUpscaleAdvanced: some View {
+        if let o = options, o.videoUpscale {
+            VStack(alignment: .leading, spacing: Theme.Space.s4) {
+                LabeledField("Memory use") {
+                    KitSegmented(options: o.memoryChoices.map { KitOption(value: $0.id, label: $0.label) },
+                                 selection: $vsrMemory)
+                    Text(vsrMemory == "auto"
+                         ? "Picks the fastest plan that fits what this Mac has free when the clip starts."
+                         : "Smaller plans decode in smaller pieces (the same clip, a little slower); the least memory plan also keeps the model in 8-bit.")
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.Palette.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(alignment: .top, spacing: Theme.Space.s4) {
+                    LabeledField("Decoding") {
+                        Picker("Decoding", selection: $vsrDecode) {
+                            ForEach(o.decodeChoices) { Text($0.label).tag($0.id) }
+                        }
+                        .labelsHidden().pickerStyle(.menu)
+                        .help("Reference decodes every tile on its own, as the original code does: about 1.7x slower")
+                    }
+                    LabeledField("Attention") {
+                        Picker("Attention", selection: $vsrAttention) {
+                            ForEach(o.attentionChoices) { Text($0.label).tag($0.id) }
+                        }
+                        .labelsHidden().pickerStyle(.menu)
+                        .help("Sparse is what the released model computes on NVIDIA GPUs")
+                    }
+                }
+                LabeledField("Model precision") {
+                    Picker("Model precision", selection: $vsrPrecision) {
+                        ForEach(o.precisionChoices) { Text($0.label).tag($0.id) }
+                    }
+                    .labelsHidden().pickerStyle(.menu)
+                    .help("8-bit and 4-bit use less memory; they are not faster")
+                }
             }
         }
     }
@@ -511,9 +644,9 @@ struct NewJobSheet: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(advancedOpen ? "Hide advanced settings" : "Show advanced settings")
                 Spacer(minLength: Theme.Space.s3)
-                if editable || estimate != nil { EstimateLine(estimate: estimate) }
+                if (editable || estimate != nil) && !isVideoUpscale { EstimateLine(estimate: estimate) }
             }
-            if editable || estimate != nil { WarningLines(estimate: estimate) }
+            if (editable || estimate != nil) && !isVideoUpscale { WarningLines(estimate: estimate) }
 
             if advancedOpen {
                 VStack(alignment: .leading, spacing: Theme.Space.s4) {
@@ -521,7 +654,8 @@ struct NewJobSheet: View {
                         RequestValueFields(draft: $draft, options: options, estimate: estimate)
                     }
                     loraFields
-                    if offersUpscale { upscaleAfter }
+                    if isVideoUpscale { videoUpscaleAdvanced }
+                    if offersUpscale || videoUpscaleMissing { upscaleAfter }
                     if showsMemoryStep { memoryStep }
                     if editable, let options {
                         HStack {
@@ -545,17 +679,36 @@ struct NewJobSheet: View {
         return !want.isEmpty && store.models.contains { $0.task == want }
     }
 
+    /// A video model while no clip upscaler is installed: the row says where to get one.
+    private var videoUpscaleMissing: Bool {
+        guard !isVideoUpscale, !isVoice, let m = store.models.first(where: { $0.id == model }), m.kind == "video"
+        else { return false }
+        return !store.models.contains { $0.task == "video-upscale" }
+    }
+
     private static let upscaleChoices = [KitOption(value: "off", label: "Off"),
                                          KitOption(value: "2x", label: "2x"),
                                          KitOption(value: "4x", label: "4x")]
 
+    private var makesClips: Bool { (store.models.first { $0.id == model }?.kind ?? "") == "video" }
+
     private var upscaleAfter: some View {
         LabeledField("Upscale after") {
-            KitSegmented(options: Self.upscaleChoices, selection: $afterUpscale)
-            Text(afterUpscale == "off" ? "The result as the model makes it."
-                 : "A second request upscales the result \(afterUpscale) with Kandinsky SR once it is done.")
-                .font(Theme.Fonts.meta)
-                .foregroundStyle(Theme.Palette.ink2)
+            if videoUpscaleMissing {
+                Text("Download Kandinsky VSR 2.0 from Download a Model to make clips bigger and sharper after they are made.")
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                KitSegmented(options: Self.upscaleChoices, selection: $afterUpscale)
+                Text(afterUpscale == "off" ? "The result as the model makes it."
+                     : makesClips
+                     ? "When the clip is done, Kandinsky VSR makes it \(afterUpscale) bigger in a second request. It waits for free memory on its own and can take longer than the clip itself."
+                     : "A second request upscales the result \(afterUpscale) with Kandinsky ImageSR once it is done.")
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.Palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -632,6 +785,7 @@ struct NewJobSheet: View {
         // Portrait preset on, SHUTTER_TEST_SUBMIT=<seconds> presses Start after that many seconds (screenshot first).
         if let t = env["SHUTTER_TEST_PROMPT"] { prompt = t }
         if let pic = env["SHUTTER_TEST_PICTURE"] { refPaths[0] = pic }
+        if let clip = env["SHUTTER_TEST_CLIP"], loaded.videoUpscale { videoPath = clip }
         if env["SHUTTER_TEST_PORTRAIT"] != nil, loaded.portrait {
             portrait = true
             preserveFace = loaded.portraitPreserveFace
@@ -750,6 +904,10 @@ struct NewJobSheet: View {
             req.durationS = nil
             req.inputs = ["video": (videoPath as NSString).expandingTildeInPath]
             params["upscale_factor"] = .number(Double(videoFactor) ?? 2)
+            if vsrMemory != "auto" { params["memory"] = .string(vsrMemory) }
+            if vsrDecode != "canvas" { params["decode"] = .string(vsrDecode) }
+            if vsrAttention != "dense" { params["attention"] = .string(vsrAttention) }
+            if vsrPrecision != "auto" { params["precision"] = .string(vsrPrecision) }
         } else if isUpscale {
             req.audio = nil
             req.durationS = nil

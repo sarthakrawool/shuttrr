@@ -1113,8 +1113,10 @@ struct RequestEstimate: Decodable, Equatable, Sendable {
     var fitReason: String = ""
     var warnings: [String] = []
     var issues: [RequestIssue] = []
+    /// Clip upscaling (Kandinsky VSR): the clip read from disk and the memory plan this Mac runs; nil otherwise.
+    var clip: ClipFacts?
 
-    enum CodingKeys: String, CodingKey { case seconds, label, measured, basis, peakBytes = "peak_bytes", fit, warnings, issues }
+    enum CodingKeys: String, CodingKey { case seconds, label, measured, basis, peakBytes = "peak_bytes", fit, warnings, issues, clip }
     private struct Fit: Decodable {
         var level: String?
         var reason: String?
@@ -1132,9 +1134,41 @@ struct RequestEstimate: Decodable, Equatable, Sendable {
         fitReason = fit?.reason ?? ""
         warnings = c.value(.warnings, [])
         issues = c.value(.issues, [])
+        clip = c.optional(.clip)
     }
 
     func issues(for fields: String...) -> [RequestIssue] { issues.filter { fields.contains($0.field) } }
+}
+
+/// A clip as the engine reads it for upscaling, and what it becomes (POST .../estimate of Kandinsky VSR).
+struct ClipFacts: Decodable, Equatable, Sendable {
+    var width: Int = 0
+    var height: Int = 0
+    var frames: Int = 0
+    var framesUsed: Int = 0
+    var seconds: Double?
+    var outWidth: Int = 0
+    var outHeight: Int = 0
+    var plan: String = ""
+    var planLabel: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case width, height, frames, framesUsed = "frames_used", seconds, outWidth = "out_width",
+             outHeight = "out_height", plan, planLabel = "plan_label"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        width = c.value(.width, 0)
+        height = c.value(.height, 0)
+        frames = c.value(.frames, 0)
+        framesUsed = c.value(.framesUsed, 0)
+        seconds = c.optional(.seconds)
+        outWidth = c.value(.outWidth, 0)
+        outHeight = c.value(.outHeight, 0)
+        plan = c.value(.plan, "")
+        planLabel = c.value(.planLabel, "")
+    }
 }
 
 /// GET /v1/models/{id}/request-options (also the answer of PUT and DELETE .../defaults).
@@ -1195,8 +1229,18 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     var skinStrengthMin: Double = 0
     var skinStrengthMax: Double = 1.5
     var skinLoraInstalled: Bool = true
+    /// Kandinsky VSR: clip upscaling, its factors and the expert choices shown under Advanced.
+    var videoUpscale: Bool = false
+    var factors: [StylePreset] = []
+    var memoryChoices: [StylePreset] = []
+    var decodeChoices: [StylePreset] = []
+    var attentionChoices: [StylePreset] = []
+    var precisionChoices: [StylePreset] = []
 
     enum CodingKeys: String, CodingKey {
+        case videoUpscale = "video_upscale", factors, memoryChoices = "memory_choices",
+             decodeChoices = "decode_choices", attentionChoices = "attention_choices",
+             precisionChoices = "precision_choices"
         case model, kind, styles, lora, references, editable, textureFix = "texture_fix", textureFixDefault = "texture_fix_default", defaults, macDefaults = "mac_defaults", userDefaults = "user_defaults"
         case sizes, limits, estimate, vae, downloadStarted = "download_started"
         case recommendedMode = "recommended_mode"
@@ -1238,6 +1282,12 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         skinStrengthMin = c.value(.skinStrengthMin, 0)
         skinStrengthMax = c.value(.skinStrengthMax, 1.5)
         skinLoraInstalled = c.value(.skinLoraInstalled, true)
+        videoUpscale = c.value(.videoUpscale, false)
+        factors = c.value(.factors, [])
+        memoryChoices = c.value(.memoryChoices, [])
+        decodeChoices = c.value(.decodeChoices, [])
+        attentionChoices = c.value(.attentionChoices, [])
+        precisionChoices = c.value(.precisionChoices, [])
     }
 }
 
