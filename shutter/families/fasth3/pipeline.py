@@ -331,7 +331,9 @@ class FastH3Pipeline:
         self.adaptive_pending = 0             # denoise working memory not yet allocated when the stack starts
         self.adaptive_summary: dict[str, Any] = {}
         self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
+        self.chunked_decode: Optional[bool] = None  # None = default (clip by clip); False = the whole clip at once
         self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
+        self.decoder_bf16: bool = False           # load the video decoder in bfloat16 (4.5 GB instead of 9.0; 16 GB profile)
 
     @staticmethod
     def _stack_precision(folder: Path) -> str:
@@ -686,13 +688,18 @@ class FastH3Pipeline:
                 ram = 0
             batch = 1 if 0 < ram < 40 * GB else 4
         self.timings["decode_batch"] = batch
-        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=int(batch))
+        self.timings["decoder_dtype"] = "bf16" if self.decoder_bf16 else "fp32"
+        dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=int(batch),
+                                 dtype=mx.bfloat16 if self.decoder_bf16 else None)
         lat = PK.unpatchify(video[held:], lf, lh, lw, self.cfg.in_channels, self.cfg.patch_size)
         if self.save_latents:
             mx.eval(lat, audio)
             np.savez(self.save_latents, video=np.array(lat.astype(mx.float32)), audio=np.array(audio.astype(mx.float32)))
         self.check()
-        frames = dec.frames(lat)
+        # clip by clip (same frames, bit for bit): the decode never holds the whole clip's float32 pixels at once
+        chunked = self.chunked_decode if self.chunked_decode is not None else True
+        self.timings["decode_chunked"] = bool(chunked)
+        frames = dec.frames_chunked(lat) if chunked else dec.frames(lat)
         del dec
         gc.collect()
         mx.clear_cache()

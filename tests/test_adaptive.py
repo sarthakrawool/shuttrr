@@ -363,3 +363,13 @@ def test_fasth3_writes_no_lease_and_asks_no_broker(tmp_path, monkeypatch):
     import importlib.util
     assert importlib.util.find_spec("shutter.core.sbgrant") is None
     assert not (tmp_path / "leases").exists()
+
+def test_cap_bytes_limits_pins_to_own_budget():
+    own = {"b": 6 * GB}
+    c = AdaptiveController(UNIT, UNIT, 50, config=AdaptiveConfig(wired_limit_bytes=0, cap_bytes=10 * GB),
+                           clock=Clock(), own_bytes=lambda: own["b"])
+    p = c.start(R(40))                              # lots free on the Mac, but the request may use 10 GB in all
+    assert p.units == int((10 - 6 - 1.5) / 1.37)
+    own["b"] = 10.5 * GB
+    clk = c.clock
+    assert c.tick(R(40)).action == "shrink"         # its own memory went over the cap: give pins back

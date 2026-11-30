@@ -330,6 +330,79 @@ class VideoDecoder(nn.Module):
             out = out[:, : -sum(tail if tail and (before + k) % chunk == 0 else ratio for k in range(pad))]
         return out.transpose(0, 4, 1, 2, 3)
 
+    def _pieces(self, z: mx.array):
+        """`decode`'s loop as a generator: (pieces in order, each evaluated, (B, T, H, W, C)), then the number of pixel
+        frames to cut from the end. Same ops in the same order as `decode`, one clip of latents at a time."""
+        config = self.config
+        z = z.transpose(0, 2, 3, 4, 1)
+        ratio = config.temporal_ratio
+        chunk = math.ceil(config.clip_length / ratio)
+        lead = (-config.clip_length) % ratio
+        token_overlap = (-config.token_drop) % chunk
+        frame_overlap = max(token_overlap * ratio - lead, 0)
+        tokens = z.shape[1] + config.token_drop
+        pad = (-tokens) % chunk
+        clips = (tokens + pad) // chunk - int(config.token_drop > 0)
+        if clips < 1:
+            raise ValueError(f"too few latent frames to decode: {z.shape[1]}, need {2 * chunk - config.token_drop}")
+        if pad:
+            z = mx.concatenate([z, mx.broadcast_to(z[:, -1:], (z.shape[0], pad, *z.shape[2:]))], axis=1)
+        mx.eval(z)
+        overlap = None
+        for index in range(clips):
+            clip = self._clip(z[:, index * chunk : index * chunk + chunk + token_overlap])
+            out = None
+            for part in range(int(config.token_drop > 0) + 1):
+                piece = clip[:, part * chunk * ratio : (part + 1) * chunk * ratio][:, lead:]
+                if part == 0:
+                    out = piece if overlap is None else _blend(overlap, piece, frame_overlap, axis=1)
+                else:
+                    overlap = piece
+            if overlap is not None:
+                mx.eval(out, overlap)
+            else:
+                mx.eval(out)
+            del clip
+            yield out
+        if overlap is not None:
+            yield overlap
+        cut = 0
+        if pad:
+            tail = config.clip_length % ratio
+            before = z.shape[1] - pad
+            cut = sum(tail if tail and (before + k) % chunk == 0 else ratio for k in range(pad))
+        yield cut
+
+    def frames_chunked(self, latents: mx.array) -> np.ndarray:
+        """`frames`, one clip of latents at a time: each clip is decoded, turned into uint8 frames on the CPU and
+        freed, so the decode never holds the whole clip's float32 pixels and blends at once. Same frames, bit for
+        bit (same MLX ops per clip; the per-pixel scaling runs in numpy exactly as in `frames`)."""
+        config = self.config
+        mean = mx.array(np.array(config.latents_mean, np.float32)).reshape(1, -1, 1, 1, 1)
+        std = mx.array(np.array(config.latents_std, np.float32)).reshape(1, -1, 1, 1, 1)
+        z = (latents * std + mean).astype(mx.float32)
+        up = config.upscale
+        pstd = np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1, 1)
+        pmean = np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1, 1)
+        parts = []
+        cut = 0
+        for item in self._pieces(z):
+            if isinstance(item, int):
+                cut = item
+                break
+            pixels = np.array(item).transpose(0, 4, 1, 2, 3)          # (B, C', T, H, W) as decode() returns
+            del item
+            mx.clear_cache()
+            if up > 1:
+                batch, _, count, height, width = pixels.shape
+                pixels = pixels.reshape(batch, 3, up, up, count, height, width).transpose(0, 1, 4, 5, 2, 6, 3)
+                pixels = pixels.reshape(batch, 3, count, height * up, width * up)
+            pixels = pixels * pstd
+            pixels = pixels + pmean
+            parts.append((np.clip(pixels, 0.0, 1.0)[0].transpose(1, 2, 3, 0) * 255.0 + 0.5).astype(np.uint8))
+        out = np.concatenate(parts, axis=0)
+        return out[: out.shape[0] - cut] if cut else out
+
     def frames(self, latents: mx.array) -> np.ndarray:
         """Normalized (B, C, F, H, W) latents, as the transformer leaves them, to (F, H, W, 3) uint8 frames."""
 
@@ -347,12 +420,16 @@ class VideoDecoder(nn.Module):
         return (np.clip(pixels, 0.0, 1.0)[0].transpose(1, 2, 3, 0) * 255.0 + 0.5).astype(np.uint8)
 
 
-def load_video_decoder(model_dir, int8: bool = False, batch: int = 8, upscale_decoder=None) -> VideoDecoder:
+def load_video_decoder(model_dir, int8: bool = False, batch: int = 8, upscale_decoder=None, dtype=None) -> VideoDecoder:
     """The video decoder from a released pipeline folder; the encoder half of the checkpoint is not read.
 
     ``upscale_decoder`` is a safetensors file holding a replacement ViT decoder whose output head packs
     ``3 * n * n`` channels (a 2x decoder has 12): its frames come out ``n`` times larger along each side. Tensors
     it does not hold, such as the latent convolution, are taken from the released checkpoint.
+
+    ``dtype`` (e.g. ``mx.bfloat16``) casts the weights while they load, before anything is read into memory: the
+    float32 decoder holds 9.0 GB, bfloat16 4.5 GB. Measured at 864x480x124: 56.9 dB PSNR against float32, at most
+    7/255 on any pixel (10/255 with x2). Used by the 16 GB profile; the default keeps the checkpoint's dtype.
 
     ``int8`` runs the ViT's SwiGLU, QKV and output projections through the tensor-unit kernels (about 47 dB
     against the float32 decode); it is ignored where those operations are unavailable.
@@ -388,6 +465,9 @@ def load_video_decoder(model_dir, int8: bool = False, batch: int = 8, upscale_de
     reference = found["decoder.x_embedder.weight"].dtype if upscale_decoder is None else mx.float32
     found = {name: tensor.astype(reference) if tensor.dtype != reference and upscale_decoder is not None else tensor
              for name, tensor in found.items()}
+    if dtype is not None:   # lazy: mx.load maps the file, so the float32 copy is never materialised
+        found = {name: tensor.astype(dtype) if mx.issubdtype(tensor.dtype, mx.floating) else tensor
+                 for name, tensor in found.items()}
     missing = sorted(expected - found.keys())
     if missing:
         raise KeyError(f"{len(missing)} decoder parameters are not in the checkpoint, e.g. {missing[:3]}")

@@ -255,6 +255,10 @@ def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = No
     spec = _spec(cfg, model_id)
     if _is_image(spec):
         return _image_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
+    if spec.get("adapter") == "fasth3" and model_id in cat.CATALOG:
+        total = cat.total_memory() if total_bytes is None else total_bytes
+        return {"model": model_id, "editable": False, "defaults": {}, "mac_defaults": {}, "user_defaults": {},
+                "sizes": [], "limits": {}, "estimate": _fasth3_estimate(model_id, {}, total)}
     if spec.get("adapter") != "wan":
         return {"model": model_id, "editable": False, "defaults": {}, "mac_defaults": {}, "user_defaults": {},
                 "sizes": [], "limits": {}, "estimate": None}
@@ -302,6 +306,8 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
     if _is_image(spec):
         return _image_estimate(cfg, model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _defaults)
+    if spec.get("adapter") == "fasth3" and model_id in cat.CATALOG:
+        return _fasth3_estimate(model_id, body or {}, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") != "wan":
         return {"seconds": None, "label": "", "measured": False, "basis": "", "peak_bytes": 0,
                 "fit": {"level": "unknown", "reason": ""}, "warnings": [], "issues": []}
@@ -329,6 +335,34 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
     return {"seconds": t["seconds"], "label": t["label"], "measured": t["measured"], "basis": t["basis"],
             "peak_bytes": int(peak or 0), "fit": fit or {"level": "unknown", "reason": ""},
             "warnings": warnings, "issues": issues}
+
+
+def _fasth3_estimate(model_id: str, body: dict[str, Any], total: int) -> dict[str, Any]:
+    """FastH3: time and memory for the request this Mac makes by default (or the size given), from the package's
+    measured runs. Macs under 24 GB run the 16 GB profile (640x352, no 2x decoder)."""
+    e = cat.CATALOG[model_id]
+    h, w, f = cat.default_request_any(model_id, total) if total else (e.get("default_request") or (352, 640, 124))
+    try:
+        h, w = int(body.get("height") or h), int(body.get("width") or w)
+        f = int(body.get("frames") or f)
+    except (TypeError, ValueError):
+        pass
+    tiled = cat._default_tiled(e, total)
+    t = cat.expected_time(model_id, total, h=h, w=w, f=f, tiled=tiled)
+    peak, fit = cat.request_peak(model_id, total, h, w, f, tiled)
+    warnings = []
+    usable = max(0, total - cat.macos_baseline(total)) if total else 0
+    if peak and usable:
+        if peak > usable:
+            warnings.append(f"Likely too big for this Mac's memory (needs about {peak / GB:.1f} GB). It can still "
+                            "be tried: the memory watchdog stops it before the Mac runs out.")
+        elif peak + cat.EVERYDAY_APPS > usable:
+            warnings.append("Tight on this Mac's memory. Close other apps first.")
+    if tiled:
+        warnings.append("On this Mac FastH3 makes 640x352 clips (the 2x detail decoder needs more memory).")
+    return {"seconds": t["seconds"], "label": t["label"], "measured": t["measured"], "basis": t["basis"],
+            "peak_bytes": int(peak or 0), "fit": fit or {"level": "unknown", "reason": ""},
+            "warnings": warnings, "issues": []}
 
 
 def _vae_rows(cfg: Config, model_id: str, opts: dict[str, Any]) -> Optional[dict[str, Any]]:
