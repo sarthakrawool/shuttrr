@@ -23,6 +23,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 DEFAULT_STAGES = (2048, 1024, 512)
+# Run the 3x3x3 convs as per-tap conv2d sums (Conv3d._taps) instead of mx.conv3d: ~5x less working memory.
+CONV3D_TAPS = __import__("os").environ.get("KVSR_UPSCALER_CONV3D", "") != "1"
 
 
 class Conv3d(nn.Module):
@@ -47,8 +49,30 @@ class Conv3d(nn.Module):
             pad_t = 0
         else:
             pad_t = pt
+        if CONV3D_TAPS and kt > 1:
+            return self._taps(x, pad_t)
         y = mx.conv3d(x, self.weight.astype(x.dtype), stride=1, padding=(pad_t, kh // 2, kw // 2))
         return y + self.bias.astype(x.dtype)
+
+    def _taps(self, x, pad_t):
+        """Same conv as one conv2d per temporal tap, taps summed in float32 and each evaluated in turn: mx.conv3d
+        unfolds its whole input on the GPU (~27x), this holds one tap's output plus a float32 sum (stage peak
+        5.0 -> 1.0 GB above the weights for a 15-frame x2 tile on an M5). Float32: identical to mx.conv3d;
+        bf16: each tap is rounded once before the sum (a different rounding, not a different result)."""
+        kt, kh, kw = self.kernel
+        if pad_t:
+            z = mx.zeros_like(x[:, :pad_t])
+            x = mx.concatenate([z, x, z], axis=1)
+        b, t, h, w, c = x.shape
+        to = t - kt + 1
+        wt = self.weight.astype(x.dtype)
+        out = None
+        for dt in range(kt):
+            y = mx.conv2d(x[:, dt:dt + to].reshape(b * to, h, w, c), wt[:, dt], padding=(kh // 2, kw // 2))
+            y = y.reshape(b, to, h, w, -1)
+            out = y.astype(mx.float32) if out is None else out + y
+            mx.eval(out)
+        return (out + self.bias.astype(mx.float32)).astype(x.dtype)
 
 
 def conv3(cin, cout):

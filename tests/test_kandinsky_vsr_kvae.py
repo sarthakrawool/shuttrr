@@ -290,3 +290,59 @@ def test_load_safetensors_file(tmp_path):
     b = KVAE(SMALL, dtype=mx.bfloat16)
     load_safetensors(b, path)
     assert all(v.dtype == mx.bfloat16 for _, v in tree_flatten(b.parameters()))
+
+
+# ---------------------------------------------------------------- split decode (low part once, high part in pieces)
+
+
+def _cpu():
+    return mx.stream(mx.cpu)
+
+
+def test_split_decode_low_then_high_equals_full():
+    with _cpu():
+        m = _random_mlx(SMALL, seed=3)
+        z = mx.array(np.random.default_rng(1).standard_normal((1, 4, 12, 10, 8)).astype(np.float32))
+        full = np.array(m.decode(z.transpose(0, 4, 1, 2, 3), chunk_frames=1)).transpose(0, 2, 3, 4, 1)
+        low = mx.concatenate([y for _, y in m.decode_low(z, 1)], axis=1)
+        high = mx.concatenate([y for _, y in m.decode_high(z, lambda s, n: low[:, s:s + n], 1)], axis=1)
+        assert np.array_equal(np.array(high), full)
+
+
+def test_split_decode_pieces_with_halo_equal_whole_canvas():
+    """Every op is a 3x3 conv, a per-pixel norm or a nearest upsample, so pieces cut with the receptive-field halo
+    give the whole-canvas result (tiny model on the CPU: equal to float32 rounding of a different conv size)."""
+    from shutter.families.kandinsky_vsr.run import HIGH_HALO, LOW_HALO, plan_pieces
+    with _cpu():
+        m = _random_mlx(SMALL, seed=4)
+        T, h, w = 3, 30, 26
+        z = mx.array(np.random.default_rng(2).standard_normal((1, T, h, w, 8)).astype(np.float32))
+        low = mx.concatenate([y for _, y in m.decode_low(z, 1)], axis=1)
+        whole = np.concatenate([np.array(y) for _, y in m.decode_high(z, lambda s, n: low[:, s:s + n], 1)], axis=1)
+        for halo, part in ((HIGH_HALO, "high"), (LOW_HALO, "low")):
+            pieces, _ = plan_pieces(h, w, 420 if part == "high" else 650, halo)
+            assert len(pieces) > 2
+            out = np.zeros_like(whole) if part == "high" else np.zeros(low.shape, np.float32)
+            for (y0, y1, x0, x1, p0, p1, q0, q1) in pieces:
+                if part == "high":
+                    y = np.concatenate([np.array(a) for _, a in m.decode_high(
+                        z[:, :, p0:p1, q0:q1], lambda s, n: low[:, s:s + n, p0:p1, q0:q1], 1)], axis=1)
+                    out[:, :, y0 * 16:y1 * 16, x0 * 16:x1 * 16] = \
+                        y[:, :, (y0 - p0) * 16:(y1 - p0) * 16, (x0 - q0) * 16:(x1 - q0) * 16]
+                else:
+                    y = np.concatenate([np.array(a) for _, a in m.decode_low(z[:, :, p0:p1, q0:q1], 1)], axis=1)
+                    out[:, :, y0:y1, x0:x1] = y[:, :, y0 - p0:y1 - p0, x0 - q0:x1 - q0]
+            ref = whole if part == "high" else np.array(low)
+            assert np.abs(out - ref).max() <= 1e-4 * np.abs(ref).max(), part
+
+
+def test_plan_pieces_covers_canvas_and_respects_area():
+    from shutter.families.kandinsky_vsr.run import plan_pieces
+    for h, w, area in ((96, 64, 2048), (64, 96, 2600), (32, 48, 100000), (135, 240, 4000)):
+        pieces, total = plan_pieces(h, w, area, 6)
+        cover = np.zeros((h, w), int)
+        for (y0, y1, x0, x1, p0, p1, q0, q1) in pieces:
+            cover[y0:y1, x0:x1] += 1
+            assert (p1 - p0) * (q1 - q0) <= area
+            assert p0 <= y0 and p1 >= y1 and q0 <= x0 and q1 >= x1
+        assert (cover == 1).all()

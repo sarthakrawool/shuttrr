@@ -18,6 +18,8 @@ static sliding-tile window of (wT, wH, wW) = (11, 7, 7) blocks around it. Three 
 * ``"nabla_mask"``  - the block mask expanded to a dense boolean token mask (only for small grids / parity tests);
 * ``"nabla_gather"`` - per chunk of query blocks, gather only the selected key/value blocks (padded to the chunk's
   largest count, padding masked out) and run SDPA on them. Same result, memory bounded by the chunk;
+* ``"nabla_flash"`` - a block-sparse flash kernel walking each query block's selected key blocks
+  (shutter/kernels/nabla_flash.py; NAX loop on M5, steel loop elsewhere): the fast exact path;
 * ``"dense"``  - plain full attention, no mask (the upstream "flash" entry; not what the checkpoint was trained with).
 
 Layout everywhere is channels-last ``(B, T, H, W, C)``, like diffusers' transformer input.
@@ -39,7 +41,7 @@ FRACTAL_BLOCK_SIZE = 8
 BLOCK_TOKENS = FRACTAL_BLOCK_SIZE * FRACTAL_BLOCK_SIZE
 # torch.nn.RMSNorm(eps=None) on a float32 input uses torch.finfo(float32).eps
 F32_EPS = float(np.finfo(np.float32).eps)
-ATTENTION_MODES = ("nabla_union", "nabla_gather", "nabla_mask", "dense")
+ATTENTION_MODES = ("nabla_flash", "nabla_union", "nabla_gather", "nabla_mask", "dense")
 
 
 # --------------------------------------------------------------------------------------------------------- config
@@ -229,6 +231,21 @@ def _sdpa(q, k, v, scale, mask=None):
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
 
+def dense_attention(q, k, v, scale, heads_per_call: int = 1):
+    """Full attention, one mx.fast SDPA call per `heads_per_call` heads. Bit-identical to one call over all heads
+    (each head is an independent problem for the kernel), but much faster at long sequences: one head's K/V (47616
+    tokens x 64 x bf16 = 6 MB each) stays in the GPU caches while every query tile streams it, instead of all heads'
+    K/V competing for them (measured 1.7x on an M5 at 47616 tokens; LongCat saw 1.44x on the M5 Max)."""
+    h = q.shape[1]
+    if not heads_per_call or heads_per_call >= h:
+        return _sdpa(q, k, v, scale)
+    # materialise the head-major copies once: per-head slices of a lazy transposed view cost ~30 % more (M5)
+    q, k, v = mx.contiguous(q), mx.contiguous(k), mx.contiguous(v)
+    mx.eval(q, k, v)
+    return mx.concatenate([_sdpa(q[:, i:i + heads_per_call], k[:, i:i + heads_per_call], v[:, i:i + heads_per_call],
+                                 scale) for i in range(0, h, heads_per_call)], axis=1)
+
+
 def nabla_attention_masked(q, k, v, block_mask, scale):
     """Exact NABLA as dense SDPA with the block mask expanded to tokens. Memory O(heads * S^2): small grids only."""
     m = mx.repeat(mx.repeat(block_mask, BLOCK_TOKENS, axis=-2), BLOCK_TOKENS, axis=-1)
@@ -312,6 +329,22 @@ def layer_norm_f32(x: mx.array, eps: float = 1e-5) -> mx.array:
     return mx.fast.layer_norm(x.astype(mx.float32), None, None, eps)
 
 
+# mx.compile fuses the float32 elementwise chains (cast, affine, gate, RoPE) into single kernels; same ops in the
+# same order, so the results are bit-identical to the eager versions (checked in tests) with less memory traffic.
+def _norm_scale_shift(x, scale, shift):
+    return scale_shift(layer_norm_f32(x), x.dtype, scale, shift)
+
+
+def _qk_norm_rope(t, w, cos, sin):
+    t = mx.fast.rms_norm(t.astype(mx.float32), w.astype(mx.float32), F32_EPS).astype(t.dtype)
+    return apply_rotary(t, cos, sin)
+
+
+norm_scale_shift = mx.compile(_norm_scale_shift)
+qk_norm_rope = mx.compile(_qk_norm_rope)
+gate_sum_c = mx.compile(gate_sum)
+
+
 # ------------------------------------------------------------------------------------------------------- modules
 
 class TimestepEmbedder(nn.Module):
@@ -379,21 +412,22 @@ class Attention(nn.Module):
         q = self.to_query(x).reshape(B, S, h, -1)
         k = self.to_key(x).reshape(B, S, h, -1)
         v = self.to_value(x).reshape(B, S, h, -1)
-        q = mx.fast.rms_norm(q.astype(mx.float32), self.query_norm.weight.astype(mx.float32), F32_EPS).astype(q.dtype)
-        k = mx.fast.rms_norm(k.astype(mx.float32), self.key_norm.weight.astype(mx.float32), F32_EPS).astype(k.dtype)
         cos, sin = rope
-        q = apply_rotary(q, cos, sin)
-        k = apply_rotary(k, cos, sin)
+        q = qk_norm_rope(q, self.query_norm.weight, cos, sin)
+        k = qk_norm_rope(k, self.key_norm.weight, cos, sin)
         q, k, v = (t.transpose(0, 2, 1, 3) for t in (q, k, v))   # (B, h, S, D)
         scale = 1.0 / math.sqrt(self.head_dim)
         mode = attn_ctx["mode"]
         if mode == "dense":
-            o = _sdpa(q, k, v, scale)
+            o = dense_attention(q, k, v, scale, attn_ctx.get("heads_per_call", 1))
         else:
             bm = nabla_block_mask(q, k, attn_ctx["sta"], attn_ctx["threshold"])
             if attn_ctx.get("record") is not None:
                 attn_ctx["record"].append(bm)
-            if mode == "nabla_mask":
+            if mode == "nabla_flash":
+                from shutter.kernels.nabla_flash import nabla_flash
+                o = nabla_flash(q, k, v, bm, scale)
+            elif mode == "nabla_mask":
                 o = nabla_attention_masked(q, k, v, bm, scale)
             else:
                 o = (nabla_attention_union(q, k, v, bm, scale, attn_ctx.get("union_blocks", 8)) if mode == "nabla_union"
@@ -425,11 +459,11 @@ class TransformerBlock(nn.Module):
         mod = self.visual_modulation(temb)
         D = x.shape[-1]
         shift, scale, gate = mod[:, 0:D], mod[:, D:2 * D], mod[:, 2 * D:3 * D]
-        a = self.self_attention(scale_shift(layer_norm_f32(x), x.dtype, scale, shift), rope, attn_ctx)
-        x = gate_sum(x, a, gate)
+        a = self.self_attention(norm_scale_shift(x, scale, shift), rope, attn_ctx)
+        x = gate_sum_c(x, a, gate)
         shift, scale, gate = mod[:, 3 * D:4 * D], mod[:, 4 * D:5 * D], mod[:, 5 * D:6 * D]
-        f = self.feed_forward(scale_shift(layer_norm_f32(x), x.dtype, scale, shift))
-        return gate_sum(x, f, gate)
+        f = self.feed_forward(norm_scale_shift(x, scale, shift))
+        return gate_sum_c(x, f, gate)
 
 
 class OutLayer(nn.Module):
