@@ -70,7 +70,7 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
                  attention: Optional[str] = None, encode_chunk: int = 4, decode_chunk: int = 1,
                  report: Callable[[float, str], None] = lambda p, s: None, check: Callable[[], None] = lambda: None,
                  stages: Optional[Stages] = None, canvas_dir: Optional[Path] = None,
-                 decode_mode: str = "canvas", piece_area: Optional[int] = None,
+                 decode_mode: str = "canvas", piece_area: Optional[int] = None, dit_bits: int = 0,
                  latents_out: Optional[Path] = None, latents_in: Optional[Path] = None):
     """frames_u8 [F, H, W, 3] uint8 (F = 1 + 4k) -> (number of frames, (H*s, W*s), an iterator of uint8 frames).
     The blend canvas (F x H*s x W*s x 3 float32: 4.6 GB for 121 frames at 1536x2048) lives in a file in
@@ -159,6 +159,14 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
     st.mark("load_transformer")
     report(0.14, "loading the upscaler model")
     dit = load_transformer(d / "transformer", dtype=mx.bfloat16, attention=attention)
+    if dit_bits:
+        # optional, lossy: 8/4-bit linears in the blocks (memory only: the denoise is compute bound, not faster)
+        import mlx.nn as nn
+        for blk in dit.visual_transformer_blocks:
+            nn.quantize(blk.self_attention, group_size=64, bits=int(dit_bits))
+            nn.quantize(blk.feed_forward, group_size=64, bits=int(dit_bits))
+        mx.eval(dit.parameters())
+        _free()
     sched_cfg = json.loads((d / "scheduler" / "scheduler_config.json").read_text())
     sched = PiflowScheduler.from_config(sched_cfg)
     st.mark("denoise")
