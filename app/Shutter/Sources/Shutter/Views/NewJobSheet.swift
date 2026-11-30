@@ -453,9 +453,9 @@ struct NewJobSheet: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(advancedOpen ? "Hide advanced settings" : "Show advanced settings")
                 Spacer(minLength: Theme.Space.s3)
-                if editable { EstimateLine(estimate: estimate) }
+                if editable || estimate != nil { EstimateLine(estimate: estimate) }
             }
-            if editable { WarningLines(estimate: estimate) }
+            if editable || estimate != nil { WarningLines(estimate: estimate) }
 
             if advancedOpen {
                 VStack(alignment: .leading, spacing: Theme.Space.s4) {
