@@ -1373,6 +1373,7 @@ struct EngineSettings: Decodable, Equatable, Sendable {
     /// The rung a mode runs at before fitting: Fast plans the first rung.
     func rungID(mode: String, efficiency: Double) -> String {
         guard !ladder.isEmpty else { return rung }
+        if mode == "adaptive" { return "adaptive" }
         return mode == "low_memory" ? ladder[index(for: efficiency)].id : ladder[0].id
     }
 

@@ -502,6 +502,7 @@ struct NewJobSheet: View {
     }
 
     private static let modes = [KitOption(value: "fast", label: "Fast"),
+                                KitOption(value: "adaptive", label: "Adaptive"),
                                 KitOption(value: "low_memory", label: "Low memory")]
 
     @ViewBuilder

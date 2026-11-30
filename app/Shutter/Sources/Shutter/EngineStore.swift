@@ -393,6 +393,7 @@ final class EngineStore: ObservableObject {
     /// "Fast" / "Low memory · Lower memory" for a job row; nil when the job carries no mode.
     func modeText(for job: Job) -> String? {
         guard let info = job.modeInfo else { return nil }
+        if info.mode == "adaptive" || info.rung == "adaptive" { return "Adaptive" }
         if info.mode == "fast" {
             if let r = info.rung, let s = settings, r != s.ladder.first?.id {
                 return "Fast · \(s.label(forRung: r))"
