@@ -132,7 +132,9 @@ struct DashboardView: View {
             // Testing: SHUTTER_TEST_SHEET=newrequest:<model id> opens the New request sheet for that model.
             if let s = ProcessInfo.processInfo.environment["SHUTTER_TEST_SHEET"], s.hasPrefix("newrequest") {
                 for _ in 0..<60 where !store.connection.isConnected { try? await Task.sleep(nanoseconds: 500_000_000) }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)   // the launch closes and reopens the window
+                // the launch closes and reopens the window; SHUTTER_TEST_SHEET_DELAY=<s> waits longer (default 3)
+                let delay = ProcessInfo.processInfo.environment["SHUTTER_TEST_SHEET_DELAY"].flatMap(Double.init) ?? 3
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 if Task.isCancelled { return }
                 let parts = s.split(separator: ":", maxSplits: 1)
                 newJobModel = parts.count > 1 ? String(parts[1]) : nil

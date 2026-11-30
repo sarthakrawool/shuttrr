@@ -604,6 +604,8 @@ impl Engine {
             "dummy" => ("video", false),
             "dummy-image" => ("image", false),
             "z-image" => ("image", true),
+            // picture models: their first output (before the worker has listed the models) is a .png, not .mp4
+            "h3-image" | "qwen-image-edit" => ("image", true),
             "longcat-avatar" => ("video", true),
             _ => ("", true),
         }
