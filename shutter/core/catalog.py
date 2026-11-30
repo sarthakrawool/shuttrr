@@ -678,6 +678,30 @@ CATALOG["kandinsky-vsr-2.0"] = {
     "no_rungs": True, "hidden": True,
 }
 
+# Qwen-Image-Edit-2511 (picture editing; shutter/adapters/qwenimage.py, shutter/families/qwenimage). Unlisted: the build
+# is made on this Mac from the mflux-community q6 weights by `python -m shutter.families.qwenimage.convert` (no Shuttrr
+# repo yet), plus the lightx2v Lightning 8-step LoRA in lora/. Apache 2.0 (model and LoRA). Measured beside Inkling on
+# the 64 GB M5 Max Studio (REPORT.md in shutter-ref/sync/qwen-edit).
+QWEN_EDIT_CHECKED: list[dict[str, Any]] = []
+CATALOG["qwen-image-edit-2511"] = {
+    "name": "Qwen-Image-Edit-2511",
+    "summary": "Edits a picture from a sentence: change clothes, backgrounds, text or style while keeping the person. "
+               "Give it 1-3 pictures.",
+    "kind": "image", "adapter": "qwen-image-edit", "family": "qwen-image-edit", "variant": "qwen-image-edit-2511",
+    "task": "image-edit",
+    "repo": "mflux-community/qwen-image-edit-2511-mflux-q6", "folder": "Qwen-Image-Edit-2511-Shuttrr-q6",
+    "build": {"from_repo": "mflux-community/qwen-image-edit-2511-mflux-q6",
+              "command": "python -m shutter.families.qwenimage.convert SRC OUT --te q8,q4 --tokenizer TOKENIZER.json",
+              "lora": "lightx2v/Qwen-Image-Edit-2511-Lightning: Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16"},
+    "size_gb": 30.0, "min_memory_gb": 16, "min_total_gb": 16,
+    "needs": ["mlx>=0.31", "tokenizers>=0.20", "Pillow"],
+    "check_files": ["qwenimage.json", "transformer", "text_encoder", "vision", "vae", "tokenizer/tokenizer.json"],
+    "checked_on": QWEN_EDIT_CHECKED,
+    "image_default_size": (1024, 1024), "image_default_steps": 8,
+    "licence_note": "Apache 2.0 (Qwen-Image-Edit-2511 by Alibaba Qwen; Lightning LoRA by lightx2v / ModelTC)",
+    "hidden": True,
+}
+
 
 def is_audio(model_id: str) -> bool:
     return CATALOG.get(model_id, {}).get("kind") == "audio"
