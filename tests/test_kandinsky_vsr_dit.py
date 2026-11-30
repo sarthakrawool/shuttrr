@@ -521,3 +521,24 @@ def test_real_header_key_coverage(real_headers):
     r = kw.compare_header(up_h, kw.expected_upscaler_tensors(RELEASED_UP_CONFIG))
     assert not (r["missing"] or r["extra"] or r["shape_mismatch"]), r
     assert r["tensors"] == 489 and r["params"] == 3_654_021_952
+
+
+def test_dense_per_head_and_compiled_block_bit_identical():
+    """Per-head SDPA calls and the compiled elementwise helpers give exactly the eager / one-call result."""
+    import mlx.core as mx
+    from shutter.families.kandinsky_vsr import transformer as TR
+    rng = np.random.default_rng(0)
+    q, k, v = (mx.array(rng.standard_normal((1, 6, 256, 64)).astype(np.float32)).astype(mx.bfloat16)
+               for _ in range(3))
+    one = TR.dense_attention(q, k, v, 0.125, heads_per_call=0)
+    for hpc in (1, 2, 4):
+        assert mx.array_equal(TR.dense_attention(q, k, v, 0.125, heads_per_call=hpc), one).item()
+    x = mx.array(rng.standard_normal((1, 64, 32)).astype(np.float32)).astype(mx.bfloat16)
+    sc, sh = mx.array(rng.standard_normal((1, 32)).astype(np.float32)), mx.array(rng.standard_normal((1, 32)).astype(np.float32))
+    assert mx.array_equal(TR.norm_scale_shift(x, sc, sh), TR.scale_shift(TR.layer_norm_f32(x), x.dtype, sc, sh)).item()
+    assert mx.array_equal(TR.gate_sum_c(x, x * 2, sc), TR.gate_sum(x, x * 2, sc)).item()
+    t = mx.array(rng.standard_normal((1, 64, 2, 16)).astype(np.float32)).astype(mx.bfloat16)
+    w = mx.array(rng.standard_normal((16,)).astype(np.float32))
+    cos, sin = mx.cos(mx.arange(64 * 8).reshape(64, 8) * 0.1), mx.sin(mx.arange(64 * 8).reshape(64, 8) * 0.1)
+    eager = TR.apply_rotary(mx.fast.rms_norm(t.astype(mx.float32), w, TR.F32_EPS).astype(t.dtype), cos, sin)
+    assert mx.array_equal(TR.qk_norm_rope(t, w, cos, sin), eager).item()
