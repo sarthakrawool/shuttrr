@@ -315,6 +315,8 @@ class FastH3Pipeline:
         bf = self.dir / "transformer-bf16"
         self.stream_c = W.Component(bf) if (bf / "model.safetensors.index.json").exists() else self.dit_c
         self.stream_precision = "bf16" if self.stream_c is not self.dit_c else "8-bit"
+        q4 = self.dir / "transformer-q4"
+        self.has_q4 = (q4 / "model.safetensors.index.json").exists()
         self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()))
         self.contract = json.loads((self.dir / "fastvideo_inference.json").read_text())
         self.n_blocks = len({int(m.group(1)) for n in self.dit_c.weight_map for m in [_BLOCK.match(n)] if m})
@@ -329,6 +331,15 @@ class FastH3Pipeline:
         self.adaptive_summary: dict[str, Any] = {}
         self.adaptive_grant = None            # Switchboard grant (resize(gb) -> gb) or None
         self.adaptive_base = 0                # bytes the request needs without pins (grant = base + pins)
+
+    def use_stream_precision(self, which: str) -> None:
+        """Streaming reads "bf16" (released stack), "8-bit" (transformer/) or "4-bit" (transformer-q4/, low memory)."""
+        if which == "4-bit" and self.has_q4:
+            self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-q4"), "4-bit"
+        elif which == "8-bit":
+            self.stream_c, self.stream_precision = self.dit_c, "8-bit"
+        elif which == "bf16" and (self.dir / "transformer-bf16" / "model.safetensors.index.json").exists():
+            self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-bf16"), "bf16"
 
     # ---- sizes
     def shell_bytes(self, comp=None) -> int:

@@ -59,12 +59,18 @@ def _link(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def quantize_tensor(name: str, t):
+#: in a 4-bit build these stay 8-bit: the modulation (scales every row of a block), the gate of the compressed attention
+#: branch and the text embedder are small and sensitive; the big attention / FFN matrices go to 4 bits
+KEEP_8BIT_IN_Q4 = (".adaln_proj.linear.weight", ".attn.to_gate_compress.weight", "context_embedder.weight")
+
+
+def quantize_tensor(name: str, t, bits: int = QUANT_BITS):
     """{name: tensor} as stored in the build."""
     import mlx.core as mx
     if name.endswith(QUANTIZED) or name in QUANTIZED_TOP:
         w = t.astype(mx.bfloat16)
-        q, s, b = mx.quantize(w, group_size=QUANT_GROUP, bits=QUANT_BITS)
+        b_ = 8 if bits == 4 and (name.endswith(KEEP_8BIT_IN_Q4) or name in KEEP_8BIT_IN_Q4) else bits
+        q, s, b = mx.quantize(w, group_size=QUANT_GROUP, bits=b_)
         base = name[: -len(".weight")]
         return {f"{base}.weight": q, f"{base}.scales": s, f"{base}.biases": b}
     if name.startswith(FLOAT32):
@@ -72,7 +78,7 @@ def quantize_tensor(name: str, t):
     return {name: t}
 
 
-def convert_transformer(src: Path, out: Path, log=print) -> dict:
+def convert_transformer(src: Path, out: Path, log=print, bits: int = QUANT_BITS) -> dict:
     import mlx.core as mx
     idx = json.loads((src / "diffusion_pytorch_model.safetensors.index.json").read_text())["weight_map"]
     out.mkdir(parents=True, exist_ok=True)
@@ -106,7 +112,7 @@ def convert_transformer(src: Path, out: Path, log=print) -> dict:
         nonlocal total
         stored = {}
         for n, t in tensors(sorted(names)).items():
-            stored.update(quantize_tensor(n, t))
+            stored.update(quantize_tensor(n, t, bits))
         mx.eval(list(stored.values()))
         mx.save_safetensors(str(out / fname), stored, metadata={"format": "mlx"})
         for k in stored:
@@ -122,14 +128,14 @@ def convert_transformer(src: Path, out: Path, log=print) -> dict:
         log(f"block {i + 1}/{len(blocks)} ({time.time() - t0:.0f} s)")
     maps.clear()
     (out / "model.safetensors.index.json").write_text(json.dumps(
-        {"metadata": {"total_size": total, "quantization": {"bits": QUANT_BITS, "group_size": QUANT_GROUP}},
+        {"metadata": {"total_size": total, "quantization": {"bits": bits, "group_size": QUANT_GROUP}},
          "weight_map": weight_map}, indent=1))
     shutil.copy2(src / "config.json", out / "config.json")
     return {"bytes": total, "blocks": len(blocks), "seconds": round(time.time() - t0, 1)}
 
 
 def build(fasth3: Path, fl2va: Path, h3image: Path, out: Path, x2: Path | None = None, log=print,
-          link_bf16: bool = True) -> dict:
+          link_bf16: bool = True, q4: bool = False) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     info: dict = {"format": "shuttrr-fasth3-1", "family": "fasth3", "variant": "fasth3-8-step-v2",
                   "sources": {"transformer": "FastVideo/FastVideo-FastH3-8-Step-V2 (bf16) -> MLX 8-bit g64",
@@ -139,6 +145,9 @@ def build(fasth3: Path, fl2va: Path, h3image: Path, out: Path, x2: Path | None =
     tr = out / "transformer"
     if not (tr / "model.safetensors.index.json").exists():
         info["transformer"] = convert_transformer(fasth3 / "transformer", tr, log)
+    q4d = out / "transformer-q4"
+    if q4 and not (q4d / "model.safetensors.index.json").exists():
+        info["transformer_q4"] = convert_transformer(fasth3 / "transformer", q4d, log, bits=4)
     # the original bf16 stack, hard-linked (no extra disk on the same volume): what the streaming steps read
     bf = out / "transformer-bf16"
     if link_bf16 and not (bf / "model.safetensors.index.json").exists():
@@ -183,9 +192,12 @@ def main() -> None:
     ap.add_argument("--x2", type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--no-bf16", action="store_true", help="leave out transformer-bf16/ (streaming then reads 8-bit)")
+    ap.add_argument("--q4", action="store_true", help="also build transformer-q4/ (4-bit attention + FFN, ~19 GB): "
+                    "the low-memory streaming stack for 16-24 GB Macs")
     a = ap.parse_args()
     print(json.dumps(build(a.fasth3.expanduser(), a.fl2va.expanduser(), a.h3image.expanduser(), a.out.expanduser(),
-                           a.x2.expanduser() if a.x2 else None, link_bf16=not a.no_bf16), indent=1), flush=True)
+                           a.x2.expanduser() if a.x2 else None, link_bf16=not a.no_bf16, q4=a.q4), indent=1),
+          flush=True)
 
 
 if __name__ == "__main__":

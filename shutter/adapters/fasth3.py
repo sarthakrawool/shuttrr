@@ -386,6 +386,12 @@ class FastH3Adapter(H3ImageAdapter):
         pipe = FastH3Pipeline(self.model_dir, self.model_id, pool=ctx.models if keep else None, report=ctx.report,
                               check_cancelled=ctx.check_cancelled, meter=meter)
         p = req.params or {}
+        prec = str(p.get("stream_precision") or self._opt("stream_precision", None) or "auto")
+        if prec == "auto":            # 4-bit streaming on Macs under 32 GB when the build has it (pipeline.has_q4)
+            total = int(self.total_bytes(req, ctx) or 0)
+            prec = "4-bit" if pipe.has_q4 and 0 < total < 32 * GB else ""
+        if prec:
+            pipe.use_stream_precision(prec)
         if _truthy(self._opt("text_cache", True)) and not _truthy(p.get("no_text_cache", False)):
             import os
             pipe.text_cache_dir = Path(os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser() / "cache" / "fasth3-text"
