@@ -584,8 +584,10 @@ CATALOG["minimax-h3-image-8bit"] = {
 # FastH3 8-Step V2 (shutter/adapters/fasth3.py): FastVideo's 8-step student of MiniMax H3, text / first frame to video
 # with sound. Two packages of the same model (one card in Download a Model, the right one preselected for this Mac):
 # 4-bit (attention + FFN 4-bit; recommended under 64 GB) and the released bf16 (streamed from the SSD; 64 GB and up).
-# Both are planned Shuttrr repos (the upload needs the user's yes): until then they 404 and the card says
-# "Coming soon" (check_remote). 8-bit / fully resident stays out until the full-memory test passes.
+# Both are planned Shuttrr repos (the upload needs the user's yes): until then they 404. FASTH3_PUBLISHED is the one
+# switch: False = listed as "Coming soon" (not downloadable, the Hub is not even asked); True = downloadable once the
+# Hub shows every pinned file (check_remote). 8-bit / fully resident stays out until the full-memory test passes.
+FASTH3_PUBLISHED = False
 FASTH3_LICENCE = {
     "name": "MiniMax H3 Community License Agreement",
     "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
@@ -605,7 +607,7 @@ _FASTH3_STUDIO = {"date": "2026-11-30", "mac": "Mac Studio M5 Max (Mac17,14)", "
                   "chip": "Apple M5 Max", "frames": 124, "steps": 8, "identical": True}
 _FASTH3_COMMON = {
     "kind": "video", "adapter": "fasth3", "family": "fasth3", "variant": "fasth3-8-step-v2", "group": "fasth3",
-    "beta": True, "check_remote": True, "licence": FASTH3_LICENCE,
+    "beta": True, "check_remote": True, "coming_soon": not FASTH3_PUBLISHED, "licence": FASTH3_LICENCE,
     "needs": ["mlx>=0.31", "tokenizers>=0.20", "huggingface_hub>=0.34"],
     "check_files": ["fasth3.json", "transformer/model.safetensors.index.json", "text_encoder", "video_vae",
                     "audio_vae", "tokenizer"],
@@ -713,6 +715,8 @@ def remote_ready(model_id: str, files_of: Optional[Callable[[str], list[dict[str
     For entries with `check_remote` (a build whose upload may still be running). Cached: a complete repo stays ready;
     an incomplete one is asked again after REMOTE_CHECK_S. Offline: the last answer (False when there is none)."""
     e = CATALOG[model_id]
+    if e.get("coming_soon"):
+        return False                     # listed, not downloadable: the repo is not published yet
     if not e.get("check_remote"):
         return True
     now = time.time() if now is None else now
@@ -1449,7 +1453,9 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
             # "Use Files on This Mac" and nothing is downloaded
             "on_disk": None if local is None else {"dir": str(local), "elsewhere": local.parent != models_home(cfg)},
             "availability_note": "" if installed or local is not None or remote_ready(mid) else
-                                 "Coming soon: the model files are still uploading. Check back later.",
+                                 ("Coming soon: the model files are not published yet." if e.get("coming_soon") else
+                                  "Coming soon: the model files are still uploading. Check back later."),
+            "coming_soon": bool(e.get("coming_soon")) and not installed and local is None,
             "beta": bool(e.get("beta")),
             # installed, but files a newer Shuttrr needs are missing (e.g. H3-Image's picture reader): Download fetches
             # only those
