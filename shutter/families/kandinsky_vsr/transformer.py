@@ -229,6 +229,18 @@ def _sdpa(q, k, v, scale, mask=None):
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
 
+def dense_attention(q, k, v, scale, heads_per_call: int = 1):
+    """Full attention, one mx.fast SDPA call per `heads_per_call` heads. Bit-identical to one call over all heads
+    (each head is an independent problem for the kernel), but much faster at long sequences: one head's K/V (47616
+    tokens x 64 x bf16 = 6 MB each) stays in the GPU caches while every query tile streams it, instead of all heads'
+    K/V competing for them (measured 1.7x on an M5 at 47616 tokens; LongCat saw 1.44x on the M5 Max)."""
+    h = q.shape[1]
+    if not heads_per_call or heads_per_call >= h:
+        return _sdpa(q, k, v, scale)
+    return mx.concatenate([_sdpa(q[:, i:i + heads_per_call], k[:, i:i + heads_per_call], v[:, i:i + heads_per_call],
+                                 scale) for i in range(0, h, heads_per_call)], axis=1)
+
+
 def nabla_attention_masked(q, k, v, block_mask, scale):
     """Exact NABLA as dense SDPA with the block mask expanded to tokens. Memory O(heads * S^2): small grids only."""
     m = mx.repeat(mx.repeat(block_mask, BLOCK_TOKENS, axis=-2), BLOCK_TOKENS, axis=-1)
@@ -388,7 +400,7 @@ class Attention(nn.Module):
         scale = 1.0 / math.sqrt(self.head_dim)
         mode = attn_ctx["mode"]
         if mode == "dense":
-            o = _sdpa(q, k, v, scale)
+            o = dense_attention(q, k, v, scale, attn_ctx.get("heads_per_call", 1))
         else:
             bm = nabla_block_mask(q, k, attn_ctx["sta"], attn_ctx["threshold"])
             if attn_ctx.get("record") is not None:

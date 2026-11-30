@@ -541,15 +541,18 @@ class Decoder3D(nn.Module):
         self.conv_out = CausalConv3d(block_in, cfg.out_channels, 3, dtype=dtype)
 
     def make_cache(self):
+        # parts freed after a split decode (set to None) get empty caches
+        mid = self.mid if self.mid is not None else None
         return {
             "started": False,
             "conv_in": CausalConv3d.make_cache(),
-            "mid_1": self.mid.block_1.make_cache(),
-            "mid_2": self.mid.block_2.make_cache(),
+            "mid_1": mid.block_1.make_cache() if mid is not None else {},
+            "mid_2": mid.block_2.make_cache() if mid is not None else {},
             "up": [
                 {
-                    "block": [b.make_cache() for b in lv.block],
-                    "upsample": lv.upsample.make_cache() if "upsample" in lv else {},
+                    "block": [b.make_cache() if b is not None else {} for b in lv.block] if lv is not None else [],
+                    "upsample": lv.upsample.make_cache() if lv is not None and "upsample" in lv
+                    and lv.upsample is not None else {},
                 }
                 for lv in self.up
             ],
@@ -564,6 +567,9 @@ class Decoder3D(nn.Module):
         ]
         for level in reversed(range(len(self.up))):
             lv, lc = self.up[level], cache["up"][level]
+            if lv is None:  # freed after a split decode: keep the op names, never called
+                ops += [(f"up.{level}.block.{i}", None, False) for i in range(3)]
+                continue
             for i, blk in enumerate(lv.block):
                 ops.append((f"up.{level}.block.{i}", lambda h, zt, b=blk, c=lc["block"][i]: b(h, c, zq=zt), False))
             if "upsample" in lv:
@@ -574,22 +580,45 @@ class Decoder3D(nn.Module):
         ops.append(("out", lambda h, zt: self.conv_out(_silu(self.norm_out(h, zt)), cache["conv_out"]), False))
         return ops
 
-    def __call__(self, z, cache, sync=False, tail_frames=None):
+    # First op of the "high" part of a split decode: everything before it (conv_in, mid, the lowest level's blocks)
+    # runs at latent resolution with the widest channels (~2.3 of the 2.9 GB of weights), everything from it on
+    # (that level's spatial upsample and the higher levels) holds the rest. See KVAE.decode_low / decode_high.
+    SPLIT_OP = "up.4.upsample"
+
+    def split_index(self, ops):
+        """Index of the first op after the lowest level's blocks (= SPLIT_OP, its spatial upsample)."""
+        top = len(self.up) - 1
+        names = [o[0] for o in ops]
+        return max(i for i, nm in enumerate(names) if nm.startswith(f"up.{top}.block.") or nm.startswith("mid.")) + 1
+
+    def __call__(self, z, cache, sync=False, tail_frames=None, part="all", h=None):
         """One causal segment of latents z (B, Tz, h, w, C). tail_frames: run the tail (every op after the last
         temporal upsample: the full- and half-resolution levels, all frame-streamable) `tail_frames` output frames
-        at a time (exact, bounds memory)."""
+        at a time (exact, bounds memory).
+
+        part: "all" (the whole decoder), "low" (conv_in up to, not including, SPLIT_OP; returns the latent-resolution
+        features) or "high" (from SPLIT_OP on, given those features as `h`; z is still needed for the spatial-norm
+        conditioning). low then high on the same segments is the same computation as "all"."""
         first = not cache["started"]
         cache["started"] = True
         ops = self._ops(cache)
+        if part != "all":
+            k = self.split_index(ops)
+            ops = ops[:k] if part == "low" else ops[k:]
+        if part in ("all", "low"):
+            h = self.conv_in(z, cache["conv_in"])
         last_t = max((i for i, op in enumerate(ops) if op[2]), default=-1)
-        h = self.conv_in(z, cache["conv_in"])
         zt = z
+        if part == "low":
+            last_t = len(ops) - 1
         for _, fn, _ in ops[: last_t + 1]:
             if zt.shape[1] != h.shape[1]:
                 zt = expand_zq(z, h.shape[1], first)
             h = fn(h, zt)
             if sync:
                 mx.eval(h)
+        if part == "low":
+            return h
         tail = ops[last_t + 1 :]
         if zt.shape[1] != h.shape[1]:
             zt = expand_zq(z, h.shape[1], first)
@@ -701,6 +730,34 @@ class KVAE(nn.Module):
             start += n
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
         return out.transpose(0, 4, 1, 2, 3)
+
+    def decode_low(self, z_cl, chunk_frames: int | None = 1, sync: bool = True):
+        """Low part of the decoder over latents z_cl (B, Tl, h, w, C) channels-last, already / scaling_factor:
+        yields (start latent frame, features (B, n, h, w, C_top)) per causal segment."""
+        x = z_cl.astype(self.dtype)
+        cache = self.decoder.make_cache()
+        start = 0
+        for n in self._decode_segments(x.shape[1], chunk_frames):
+            y = self.decoder(x[:, start : start + n], cache, sync=sync, part="low")
+            mx.eval(y, *_cache_arrays(cache))
+            yield start, y
+            start += n
+
+    def decode_high(self, z_cl, features, chunk_frames: int | None = 1, sync: bool = True,
+                    tail_frames: int | None = 1):
+        """High part of the decoder: `features(start, n)` returns the low part's output for latent frames
+        [start, start + n) of the same spatial window as z_cl (B, Tl, h, w, C). Yields (start output frame, pixels
+        (B, F, 16h, 16w, 3)) per causal segment, channels-last."""
+        x = z_cl.astype(self.dtype)
+        cache = self.decoder.make_cache()
+        start, fstart = 0, 0
+        for n in self._decode_segments(x.shape[1], chunk_frames):
+            h = features(start, n).astype(self.dtype)
+            y = self.decoder(x[:, start : start + n], cache, sync=sync, tail_frames=tail_frames, part="high", h=h)
+            mx.eval(y, *_cache_arrays(cache))
+            yield fstart, y
+            start += n
+            fstart += y.shape[1]
 
     def _decode_tiled(self, z, chunk_frames, tile, overlap, sync):
         b, c, t, h, w = z.shape

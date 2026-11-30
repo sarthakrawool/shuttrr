@@ -69,10 +69,24 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
                  lq_noise_scale: float = 0.7, min_overlap: float = 0.2, tiles_batch: int = 1,
                  attention: Optional[str] = None, encode_chunk: int = 4, decode_chunk: int = 1,
                  report: Callable[[float, str], None] = lambda p, s: None, check: Callable[[], None] = lambda: None,
-                 stages: Optional[Stages] = None, canvas_dir: Optional[Path] = None):
+                 stages: Optional[Stages] = None, canvas_dir: Optional[Path] = None,
+                 decode_mode: str = "canvas", piece_area: Optional[int] = None,
+                 latents_out: Optional[Path] = None, latents_in: Optional[Path] = None):
     """frames_u8 [F, H, W, 3] uint8 (F = 1 + 4k) -> (number of frames, (H*s, W*s), an iterator of uint8 frames).
     The blend canvas (F x H*s x W*s x 3 float32: 4.6 GB for 121 frames at 1536x2048) lives in a file in
-    `canvas_dir` when given, so it is paged to the SSD as a file instead of growing the process (and swap)."""
+    `canvas_dir` when given, so it is paged to the SSD as a file instead of growing the process (and swap).
+
+    decode_mode:
+      "tiles"  - diffusers' order: every denoised tile decoded on its own and the pixels Hann-blended (overlapping
+                 tiles cover the frame ~2.25x, so the decoder does ~2.25x the work of one frame);
+      "canvas" - the denoised tiles are Hann-blended in latent space into one latent canvas, then the canvas is
+                 decoded once: the decoder's low part (conv_in, mid, lowest level: 2.3 GB of weights, latent
+                 resolution) over the whole canvas, its features kept in a file, then the high part (0.6 GB of
+                 weights) in spatial pieces with an exact halo (its receptive field), written straight to uint8.
+                 Not bit-identical to "tiles" (latent vs pixel blending of the tile overlaps); see the report.
+    piece_area: largest decoder piece (latent pixels, halo included) for the canvas high part; None = the memory of
+    one diffusers tile at the old decode step. latents_out / latents_in: save the denoised tiles (npz) / load them
+    and skip encode, upscale and denoise (decode experiments)."""
     import mlx.core as mx
     from shutter.families.kandinsky_vsr import pipeline as VP
     from shutter.families.kandinsky_vsr.kvae import KVAE
@@ -106,6 +120,13 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
     th_, tw_ = plan["tile"]
     grid = plan["grid"]
     n = len(grid)
+
+    if latents_in is not None:
+        z = np.load(str(latents_in))
+        outs = [mx.array(z[f"t{i}"]).view(mx.bfloat16) for i in range(n)]
+        return _finish(
+            d, vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
+            decode_mode, piece_area, decode_chunk)
 
     # 1. encode the whole clip (K-VAE convention: (v + 1) * 127.5/128 - 1)
     st.mark("encode")
@@ -165,6 +186,35 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
     del dit, lq
     _free()
 
+    if latents_out is not None:
+        np.savez(str(latents_out), **{f"t{i}": np.array(o.view(mx.uint16)) for i, o in enumerate(outs)})
+    return _finish(d, vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
+                   decode_mode, piece_area, decode_chunk)
+
+
+def _to_u8(vid):
+    """K-VAE output (any shape, channels-last) -> uint8 frames, the pipeline's two clamps folded into one."""
+    import mlx.core as mx
+    x = mx.clip((vid.astype(mx.float32) + 1) * (128 / 127.5) - 1, -1, 1)
+    return np.array(mx.clip((x + 1) * 127.5 + 0.5, 0, 255).astype(mx.uint8))
+
+
+def _finish(d, vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
+            decode_mode, piece_area, decode_chunk):
+    import mlx.core as mx
+    from shutter.families.kandinsky_vsr import pipeline as VP
+    from shutter.families.kandinsky_vsr.kvae import KVAE
+    from shutter.families.kandinsky_vsr.kvae_weights import load_safetensors as load_kvae
+    s = plan["tiling_scale"]
+    bh, bw = plan["base"]
+    grid = plan["grid"]
+    n = len(grid)
+    if decode_mode == "canvas":
+        return _decode_canvas(vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check,
+                              canvas_dir, piece_area, decode_chunk)
+    if decode_mode != "tiles":
+        raise ValueError(f"decode_mode must be 'tiles' or 'canvas', got {decode_mode!r}")
+
     # 4. decode + blend
     st.mark("decode")
     dec = KVAE(vae_cfg, dtype=mx.bfloat16, parts=("decoder",))
@@ -198,4 +248,128 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
         for f in range(F):
             x = acc[f, :out_h, :out_w] * inv
             yield np.clip((np.clip(x, -1, 1) + 1) * 127.5 + 0.5, 0, 255).astype(np.uint8)
+    return F, (out_h, out_w), frames()
+
+
+# Exact receptive fields of the K-VAE decoder parts, in latent pixels per side (measured with an impulse; every op is
+# a 3x3 conv, a per-pixel norm or a nearest upsample, so beyond these halos a piece decode equals the whole-canvas
+# decode): low part = conv_in + mid + lowest level's blocks (11 convs at latent resolution), high part = the rest.
+LOW_HALO = 11
+HIGH_HALO = 6
+LOW_PIECE_AREA = 16384
+
+
+def _axis_splits(n, k):
+    """k near-equal [a, b) spans covering range(n)."""
+    return [(round(i * n / k), round((i + 1) * n / k)) for i in range(k)]
+
+
+def plan_pieces(h: int, w: int, max_area: int, halo: int):
+    """Split an h x w latent canvas into a grid of cores so that every core plus its halo (clipped at the canvas
+    border) has at most max_area latent pixels, with the least total decoded area. Returns
+    (list of (core y0, y1, x0, x1, padded y0, y1, x0, x1), total padded area)."""
+    best = None
+    for ny in range(1, h + 1):
+        for nx in range(1, w + 1):
+            ys, xs = _axis_splits(h, ny), _axis_splits(w, nx)
+            py = [(max(0, a - halo), min(h, b + halo)) for a, b in ys]
+            px = [(max(0, a - halo), min(w, b + halo)) for a, b in xs]
+            biggest = max(b - a for a, b in py) * max(b - a for a, b in px)
+            if biggest > max_area and (ny, nx) != (h, w):
+                continue
+            total = sum(b - a for a, b in py) * sum(b - a for a, b in px)
+            if best is None or total < best[0]:
+                best = (total, [(y0, y1, x0, x1, p0, p1, q0, q1) for (y0, y1), (p0, p1) in zip(ys, py)
+                                for (x0, x1), (q0, q1) in zip(xs, px)])
+            break  # more columns only add halo for this ny
+    return best[1], best[0]
+
+
+def _decode_canvas(vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
+                   piece_area, decode_chunk):
+    import mlx.core as mx
+    from shutter.families.kandinsky_vsr import pipeline as VP
+    from shutter.families.kandinsky_vsr.kvae import KVAE
+    from shutter.families.kandinsky_vsr.kvae_weights import load_safetensors as load_kvae
+    s = plan["tiling_scale"]
+    bh, bw = plan["base"]
+    grid = plan["grid"]
+    sp = 16
+    lh, lw = bh // sp, bw // sp
+    OH, OW = H * s, W * s
+    Hl, Wl = OH // sp, OW // sp
+    Tl = outs[0].shape[0]
+    C = outs[0].shape[-1]
+    # 4a. blend the denoised tiles in latent space (same 2D Hann window, at latent resolution)
+    win = VP.hann_window_2d(lh, lw)
+    acc = np.zeros((Tl, Hl, Wl, C), dtype=np.float32)
+    wacc = np.zeros((Hl, Wl), dtype=np.float32)
+    for i, (top, left) in enumerate(grid):
+        t0, l0 = top * s // sp, left * s // sp
+        acc[:, t0:t0 + lh, l0:l0 + lw] += np.array(outs[i].astype(mx.float32)) * win[None, :, :, None]
+        wacc[t0:t0 + lh, l0:l0 + lw] += win
+        outs[i] = None
+    z = mx.array(acc / wacc[None, :, :, None]).astype(mx.bfloat16) / sf      # (Tl, Hl, Wl, C)
+    del acc
+    mx.eval(z)
+    folder = Path(canvas_dir) if canvas_dir is not None else None
+
+    def mm(name, dtype, shape):
+        if folder is None:
+            return np.zeros(shape, dtype=dtype)
+        return np.lib.format.open_memmap(str(folder / name), mode="w+", dtype=dtype, shape=shape)
+
+    # 4b. low part of the decoder over the canvas (pieces only for very large frames)
+    st.mark("decode_low")
+    report(0.70, "decoding (1 of 2)")
+    low = KVAE(vae_cfg, dtype=mx.bfloat16, parts=("decoder",))
+    load_kvae(low, vae_file, dtype=mx.bfloat16)
+    top = len(low.decoder.up) - 1
+    for i in range(top):                                    # the high levels are not needed here: free them
+        low.decoder.up[i] = None
+    low.decoder.up[top].upsample = None
+    low.decoder.norm_out = low.decoder.conv_out = None
+    _free()
+    ctop = low.cfg.decoder_block_out_channels[-1]
+    feats = mm("kvsr_lowfeat.npy", np.uint16, (Tl, Hl, Wl, ctop))
+    pieces, _ = plan_pieces(Hl, Wl, LOW_PIECE_AREA, LOW_HALO)
+    for (y0, y1, x0, x1, p0, p1, q0, q1) in pieces:
+        for f0, y in low.decode_low(z[None, :, p0:p1, q0:q1], decode_chunk):
+            check()
+            u = np.array(y[0, :, y0 - p0:y1 - p0, x0 - q0:x1 - q0].view(mx.uint16))
+            feats[f0:f0 + u.shape[0], y0:y1, x0:x1] = u
+    del low
+    _free()
+
+    # 4c. high part in pieces with an exact halo, straight to uint8
+    st.mark("decode_high")
+    hi = KVAE(vae_cfg, dtype=mx.bfloat16, parts=("decoder",))
+    load_kvae(hi, vae_file, dtype=mx.bfloat16)
+    hi.decoder.mid = None                                   # the low part is done: free it
+    for i in range(len(hi.decoder.up[top].block)):
+        hi.decoder.up[top].block[i] = None
+    hi.decoder.conv_in = None
+    _free()
+    area = piece_area or lh * lw + 512
+    pieces, total = plan_pieces(Hl, Wl, area, HIGH_HALO)
+    out = mm("kvsr_out_u8.npy", np.uint8, (F, OH, OW, 3))
+    for k, (y0, y1, x0, x1, p0, p1, q0, q1) in enumerate(pieces):
+        report(0.72 + 0.26 * k / len(pieces), f"decoding (2 of 2), piece {k + 1} of {len(pieces)}")
+        zp = z[None, :, p0:p1, q0:q1]
+
+        def features(start, n, p0=p0, p1=p1, q0=q0, q1=q1):
+            return mx.array(np.ascontiguousarray(feats[start:start + n, p0:p1, q0:q1]))[None].view(mx.bfloat16)
+
+        for f0, y in hi.decode_high(zp, features, decode_chunk):
+            check()
+            c = y[0, :, (y0 - p0) * sp:(y1 - p0) * sp, (x0 - q0) * sp:(x1 - q0) * sp]
+            u = _to_u8(c)
+            out[f0:f0 + u.shape[0], y0 * sp:y1 * sp, x0 * sp:x1 * sp] = u
+    del hi
+    _free()
+    st.close()
+
+    def frames():
+        for f in range(F):
+            yield np.ascontiguousarray(out[f, :out_h, :out_w])
     return F, (out_h, out_w), frames()
