@@ -93,7 +93,8 @@ TOOLS: dict[str, tuple[str, dict[str, Any], bool]] = {
                        False),
     "retry_request": (
         "Queue a new request with the same settings as an earlier one, with `changes` applied (e.g. "
-        "{\"seed\": 7} or a new prompt; params and inputs merge).",
+        "{\"seed\": 7} or {\"prompt\": \"...\"}; seed, prompt, size and steps are top-level fields, not params; "
+        "params and inputs merge).",
         _schema({"id": _ID, "changes": {"type": "object"}}, ("id",)), False),
     "set_request_priority": (
         "Move a queued request up or down: higher priority runs first.",

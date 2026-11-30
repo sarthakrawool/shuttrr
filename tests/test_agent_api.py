@@ -244,3 +244,14 @@ def test_wait_wakes_on_cancel(engine):
     threading.Timer(0.2, lambda: engine.cancel(job.id)).start()
     t0 = time.monotonic()
     assert engine.wait(job.id, 10).state.value == "cancelled" and time.monotonic() - t0 < 3
+
+
+def test_retry_of_failed_request_gets_its_own_output(client):
+    bad = submit(client, params={"step_s": 0, "fail": "boom", "fail_at": 1}, steps=2)
+    failed = client.get(f"/v1/jobs/{bad['id']}?wait=10").json()
+    assert failed["state"] == "failed"
+    r1 = client.post(f"/v1/jobs/{bad['id']}/retry", json={"params": {"fail": None}}).json()
+    r2 = client.post(f"/v1/jobs/{bad['id']}/retry", json={"params": {"fail": None}}).json()
+    o1 = client.get(f"/v1/jobs/{r1['id']}?wait=10").json()["result"]["output"]
+    o2 = client.get(f"/v1/jobs/{r2['id']}?wait=10").json()["result"]["output"]
+    assert o1 != o2 and bad["id"] not in o1 and bad["id"] not in o2

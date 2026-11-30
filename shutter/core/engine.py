@@ -797,8 +797,10 @@ class Engine:
             raise SubmitError("a model load cannot be retried; POST /v1/models/<id>/load again")
         d = old.request.to_dict()
         d["params"] = {k: v for k, v in (d.get("params") or {}).items() if not str(k).startswith("_")}
-        if d.get("output") and old.result.get("output") == d["output"] and not (changes or {}).get("output"):
-            d["output"] = None          # the old request's own output path: the retry gets a fresh one
+        out = d.get("output")
+        if out and not (changes or {}).get("output") and (
+                old.result.get("output") == out or os.path.splitext(os.path.basename(out))[0] == old.id):
+            d["output"] = None          # the old request's own (default) output path: the retry gets a fresh one
         for k, v in (changes or {}).items():
             if k == "params" and isinstance(v, dict):
                 d["params"] = {**d["params"], **v}
