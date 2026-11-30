@@ -696,7 +696,7 @@ CATALOG["qwen-image-edit-2511"] = {
     "lora_files": QWEN_EDIT_LIGHTNING["files"],
     "size_gb": round((sum(f["size"] for f in QWEN_EDIT_Q6_SRC["files"])
                       + sum(f["size"] for f in QWEN_EDIT_LIGHTNING["files"])) / GB, 1),
-    "built_size_gb": 42.0, "min_memory_gb": 16, "min_total_gb": 16,
+    "built_size_gb": 38.0, "min_memory_gb": 16, "min_total_gb": 16,
     "needs": ["mlx>=0.31", "tokenizers>=0.20", "Pillow"],
     "check_files": ["qwenimage.json", "transformer", "text_encoder", "vision", "vae", "tokenizer/tokenizer.json"],
     "checked_on": QWEN_EDIT_CHECKED,
@@ -2033,7 +2033,7 @@ def _download_and_convert_qwen(model_id: str, cfg: Config, e: dict[str, Any], de
         stage = ["Converting"]
 
         def run_convert() -> None:
-            qconvert(src_dir, dest, None, (8, 4), src_dir / "tokenizer" / "tokenizer.json",
+            qconvert(src_dir, dest, None, (8,), src_dir / "tokenizer" / "tokenizer.json",
                      log=lambda line: stage.__setitem__(0, str(line).strip()))
             (dest / "lora").mkdir(exist_ok=True)
             for f in e["lora_files"]:
@@ -2046,8 +2046,8 @@ def _download_and_convert_qwen(model_id: str, cfg: Config, e: dict[str, Any], de
                      total_bytes=int(e["built_size_gb"] * GB), **base0)
         raise DownloadError(msg)
     register(cfg, model_id, dest)
-    notes = [f"Converted to Shuttrr's streaming build in {dest} (6-bit transformer as published, prompt readers in "
-             "bf16 / 8-bit / 4-bit, Lightning 8-step LoRA)."]
+    notes = [f"Converted to Shuttrr's streaming build in {dest} (6-bit transformer as published, prompt reader in "
+             "bf16 and 8-bit, Lightning 8-step LoRA)."]
     if src_dir.exists():
         notes.append(f"The original download is in {src_dir} ({folder_bytes(src_dir) / GB:.0f} GB). Shuttrr does "
                      "not need it any more; delete it to free the space.")

@@ -14,8 +14,8 @@ Params:
   steps, guidance   override the speed preset
   count         pictures in this request (1..4), seeds seed, seed + 1, ...; one prompt reading and one loaded model
   loras         [{"path", "strength"}]: more LoRAs at run time (diffusers / PEFT / ComfyUI / kohya names)
-  te            prompt reader: "bf16" (default, as released), "q8", "q4" (8 / 4-bit, from text_encoder_q8|q4)
-  precision     "mflux" (default; float32 activations, the reference for mflux-saved weights) or "bf16" (faster)
+  te            prompt reader: "bf16" (as released; default from 24 GB), "q8" (default under 24 GB), "q4"
+  precision     "bf16" (default) or "mflux" (float32 activations as mflux 0.24 runs them; 2.1x slower)
   vae           "lowmem" (default: one-frame convolutions, attention in chunks; half the memory) or "exact" (mflux's
                 arithmetic: with precision mflux the picture is bit-identical to mflux 0.24)
   mode, efficiency, rung    memory steps (docs/MODES.md); "adaptive" streams and pins blocks while memory is free
@@ -193,7 +193,7 @@ class QwenImageEditAdapter(ZImageAdapter):
     def rung_estimates(self, request: JobRequest, s=None) -> dict[str, MemoryEstimate]:
         s = s or self.settings_for(request)
         w, h = self._size(s)
-        prec = str((request.params or {}).get("precision") or self._opt("precision", "mflux"))
+        prec = str((request.params or {}).get("precision") or self._opt("precision", "bf16"))
         needs = stage_needs(w, h, _ref_sizes(s.images), s.cfg, prec == "mflux")
         ps = self.part_sizes()
         data = M.load_measured(self._opt("measured_path", None))
@@ -224,6 +224,13 @@ class QwenImageEditAdapter(ZImageAdapter):
                                          note=f"qwen-image-edit adaptive: starts at ~{t.peak / GB:.1f} GB "
                                               "(stream_tight) and pins blocks while memory is free")
         return out
+
+    def tier_defaults(self, request: JobRequest, ctx: Optional[RunContext] = None) -> tuple[str, str]:
+        """(precision, prompt reader) by this Mac's memory, measured on the Studio (REPORT.md): bf16 activations
+        everywhere (2.1x faster than float32 for the same picture quality); the 8-bit prompt reader under 24 GB
+        (reads 1.6x faster, half the layer size; pictures match bf16 closely), the released bf16 reader above."""
+        total = int(self.total_bytes(request, ctx) or 0)
+        return "bf16", ("q8" if 0 < total < 24 * GB and (self.model_dir / "text_encoder_q8").is_dir() else "bf16")
 
     def adaptive_default(self) -> bool:
         v = self._opt("adaptive_default", None)
@@ -293,9 +300,10 @@ class QwenImageEditAdapter(ZImageAdapter):
         keep = _truthy(self._opt("keep_warm", True))
         pipe = QwenEditPipeline(self.model_dir, self.model_id, pool=ctx.models if keep else None, report=ctx.report,
                                 check_cancelled=ctx.check_cancelled, meter=meter)
-        pipe.set_precision(str(p.get("precision") or self._opt("precision", "mflux")))
+        prec, te_default = self.tier_defaults(req, ctx)
+        pipe.set_precision(str(p.get("precision") or self._opt("precision", prec)))
         pipe.vae_mode = str(p.get("vae") or self._opt("vae", "lowmem"))
-        te = str(p.get("te") or self._opt("te", "bf16"))
+        te = str(p.get("te") or self._opt("te", te_default))
         if te != "bf16":
             pipe.use_te(te)
         if _truthy(self._opt("text_cache", True)) and not _truthy(p.get("no_text_cache", False)):

@@ -237,3 +237,55 @@ def test_convert_repacks_q6_without_requantising(tmp_path):
     out4 = tmp_path / "out4"
     info4 = C.convert_transformer(src, out4, 4, log=lambda *_: None)
     assert info4["requantised"] and info4["layers_by_bits"] == {4: 12, 6: 2}     # img_mod / txt_mod keep 6-bit
+
+
+def test_catalog_download_checks_pins_converts_and_registers(tmp_path, monkeypatch):
+    """The catalog install: fetch the pinned source files + the LoRA, refuse a mismatch, convert, register."""
+    import hashlib
+    from shutter.core import catalog as CAT
+    from shutter.core.config import Config
+    blobs = {"transformer/0.safetensors": b"t" * 100, "text_encoder/0.safetensors": b"e" * 50,
+             "vae/0.safetensors": b"v" * 30, "tokenizer/tokenizer.json": b"{}"}
+    lora = {"L.safetensors": b"l" * 20}
+    pin = lambda d: [{"path": k, "size": len(v), "sha256": hashlib.sha256(v).hexdigest()} for k, v in d.items()]
+    e = dict(CAT.CATALOG["qwen-image-edit-2511"], source_files=pin(blobs), lora_files=pin(lora), built_size_gb=0.0)
+    monkeypatch.setitem(CAT.CATALOG, "qwen-image-edit-2511", e)
+    cfg = Config(home=str(tmp_path / "home"))
+    cfg.ensure_dirs()
+    calls = []
+
+    def fetch(repo, folder, revision, only):
+        calls.append((repo, revision))
+        src = lora if repo == e["lora_repo"] else blobs
+        for k in only:
+            (folder / k).parent.mkdir(parents=True, exist_ok=True)
+            (folder / k).write_bytes(src[k])
+
+    def fake_convert(src, out, bits, te_bits, tok, log=print):
+        assert te_bits == (8,) and tok.name == "tokenizer.json" and bits is None
+        for d in ("transformer", "text_encoder", "vision", "vae", "tokenizer"):
+            (out / d).mkdir(parents=True, exist_ok=True)
+        (out / "tokenizer" / "tokenizer.json").write_text("{}")
+        (out / "qwenimage.json").write_text("{}")
+    monkeypatch.setattr("shutter.families.qwenimage.convert.convert", fake_convert)
+    dest = tmp_path / "build"
+    done = CAT._download_and_convert_qwen("qwen-image-edit-2511", cfg, e, dest, on_progress=None, fetch=fetch,
+                                          poll_s=0.05)
+    assert done["state"] == "done" and (dest / "lora" / "L.safetensors").read_bytes() == b"l" * 20
+    assert calls == [(e["repo"], e["source_revision"]), (e["lora_repo"], e["lora_revision"])]
+    assert Config.load(cfg.path).models["qwen-image-edit-2511"]["adapter"] == "qwen-image-edit"
+    # a corrupted file is refused
+    bad = dict(blobs, **{"vae/0.safetensors": b"x" * 30})
+    e2 = dict(e, source_files=pin(blobs))
+
+    def fetch_bad(repo, folder, revision, only):
+        src = lora if repo == e["lora_repo"] else bad
+        for k in only:
+            (folder / k).parent.mkdir(parents=True, exist_ok=True)
+            (folder / k).write_bytes(src[k])
+    import shutil
+    shutil.rmtree(dest)
+    shutil.rmtree(CAT.models_home(cfg) / e["source_folder"])
+    with pytest.raises(CAT.DownloadError, match="pinned files"):
+        CAT._download_and_convert_qwen("qwen-image-edit-2511", cfg, e2, tmp_path / "b2", on_progress=None,
+                                       fetch=fetch_bad, poll_s=0.05)
