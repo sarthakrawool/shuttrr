@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="#set-it-up-with-your-ai-agent">Set it up with your AI agent</a> ·
   <a href="#measured-results">Measured results</a> ·
   <a href="#models">Models</a> ·
   <a href="#use-it-from-other-apps">Use it from other apps</a> ·
@@ -101,6 +102,29 @@ Model** on the Models page); nothing is downloaded on its own.
 | Mac | Apple silicon (M1 or newer), macOS 14 or newer |
 | Memory | **24 GB or more** for LongCat. Wan 2.1 1.3B runs on 16 GB. |
 | Disk | About 18 GB free for the Wan starter model, about 40 GB for LongCat |
+
+## Set it up with your AI agent
+
+Paste this into Claude Code, OpenCode, Claude Desktop or any agent that can run commands on your Mac. It installs
+Shuttrr if needed, connects it to the agent as an MCP server and checks that it works. Use the copy button on the
+block. More in [docs/AGENTS.md](docs/AGENTS.md).
+
+```text
+Set up Shuttrr on this Mac and connect it to yourself so you can generate images, video and voice with it.
+
+1. If /Applications/Shuttrr.app is missing, install it:
+   curl -fsSL https://raw.githubusercontent.com/sarthakrawool/shuttrr/main/scripts/install-app.sh | bash
+   Then open Shuttrr and wait until http://127.0.0.1:8484/v1/system answers (the first run installs the engine into ~/.shutter).
+2. Add Shuttrr as an MCP server in your own config. The command is ~/.shutter/venv/bin/shutter with the argument mcp (use the full path, with my home folder spelled out). For example:
+   - Claude Code: claude mcp add shuttrr -- ~/.shutter/venv/bin/shutter mcp
+   - OpenCode: in ~/.config/opencode/opencode.json add "mcp": {"shuttrr": {"type": "local", "command": ["<full path>/.shutter/venv/bin/shutter", "mcp"], "enabled": true}}
+   - Claude Desktop: in ~/Library/Application Support/Claude/claude_desktop_config.json add "mcpServers": {"shuttrr": {"command": "<full path>/.shutter/venv/bin/shutter", "args": ["mcp"]}}
+   If `~/.shutter/venv/bin/shutter mcp --help` fails, my Shuttrr is older: update it from the Shuttrr app and try again.
+3. Check it works: call the shuttrr_status and list_models tools and tell me which models I have installed.
+4. Rules: don't download models, change Shuttrr's settings or unload models unless I ask. Downloads are large; tell me the size first. For each render, submit once with submit_request, then keep calling wait_for_request until it is done; the file path is in result.output.
+
+Full docs: https://github.com/sarthakrawool/shuttrr/blob/main/docs/AGENTS.md
+```
 
 ## Make your first video
 
