@@ -446,7 +446,7 @@ KANDINSKY_ISR: dict[str, Any] = {"revision": '7b97cf49816622f60b1b5282dab0e1d24b
 # FastH3 8-Step V2 (FastVideo's DMD2/VSA-H3 student of MiniMax H3), Shuttrr 4-bit low-memory package: the 4-bit
 # transformer (attention + FFN 4-bit, modulation / gate / text embedder 8-bit, group 64) as transformer/, MiniMax H3's
 # text encoder (as in the H3-Image package), vision tower, video + audio VAEs, the X2 Detail decoder. Hashes from the
-# staged package on sarthakstudio (~/hf-stage, 2026-11-30); revision None = main until uploaded (check_remote).
+# staged package (2026-11-30); revision None = main until uploaded (check_remote).
 FASTH3_Q4: dict[str, Any] = {"revision": None, "files": [
     {'path': 'LICENSE', 'size': 17604, 'sha256': '59b99642b95ea21630e311198ddbfffbfe05aadba0c2f5d884cbdf4efcc90f44'},
     {'path': 'NOTICE', 'size': 3172, 'sha256': '6417155462851af37690eb89f70fe880e92821b7f4ea8b4e71ba09690e284b66'},
@@ -653,7 +653,7 @@ FASTH3_Q4: dict[str, Any] = {"revision": None, "files": [
 ]}
 
 # FastH3 bf16 streamed package (planned repo SarthakRawool/FastH3-8-Step-V2-MLX-bf16-LowMem): the released bf16
-# transformer shards unmodified as transformer/, the rest as in FASTH3_Q4. Hashes from ~/hf-stage on sarthakstudio.
+# transformer shards unmodified as transformer/, the rest as in FASTH3_Q4. Hashes from the staged package.
 FASTH3_BF16: dict[str, Any] = {"revision": None, "files": [
     {'path': 'LICENSE', 'size': 17604, 'sha256': '59b99642b95ea21630e311198ddbfffbfe05aadba0c2f5d884cbdf4efcc90f44'},
     {'path': 'NOTICE', 'size': 2727, 'sha256': '2bb4ef4923be9e761c87eba95a7f2cc921b8253ba30dce6ad62f16c920384049'},

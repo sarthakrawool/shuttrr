@@ -23,7 +23,7 @@ as the streamed step it replaces, bit for bit, whatever the controller decides.
 
 Limits the controller respects (all in :class:`AdaptiveConfig`):
 
-* ``margin_bytes`` (3 GB): what stays free for everything else (Switchboard plans with the same 3 GB headroom).
+* ``margin_bytes`` (3 GB): what stays free for everything else.
 * ``protect_burst_bytes`` (2 GB) more while a protected service (oMLX / Inkling / a TensorFold server) is running: its
   memory is never counted as ours to take, and it may grow (a request's KV cache) without meeting a full Mac.
 * Only ``free + speculative + purgeable + inactive_share * inactive`` counts as reclaimable. Active file pages (a
@@ -219,7 +219,7 @@ def wired_limit_bytes(probe: Optional[FastMacProbe] = None) -> int:
 
 @dataclass
 class AdaptiveConfig:
-    margin_bytes: int = 3 * GB             # left for everything else (Switchboard's headroom)
+    margin_bytes: int = 3 * GB             # left for everything else
     protect_burst_bytes: int = 2 * GB      # more while a protected service runs (its next request's KV cache)
     inactive_share: float = 0.5            # part of the inactive list counted as reclaimable
     protect_file_pages: bool = True        # with a protected service running, inactive file pages are not ours
@@ -278,7 +278,7 @@ class AdaptiveController:
     def __init__(self, unit_bytes: int, slot_bytes: int, n_units: int, *, config: Optional[AdaptiveConfig] = None,
                  probe=None, pending_bytes: int = 0, protected: Optional[Callable[[], bool]] = None,
                  log_path: Optional[str] = None, on_decision: Optional[Callable[[dict], None]] = None,
-                 clock: Callable[[], float] = time.monotonic, grant=None, base_bytes: int = 0):
+                 clock: Callable[[], float] = time.monotonic):
         self.cfg = config or AdaptiveConfig()
         self.unit = max(1, int(unit_bytes))
         self.slot = max(1, int(slot_bytes))
@@ -308,32 +308,6 @@ class AdaptiveController:
         self._protected_cache = (-math.inf, False)
         self.last: Optional[Reading] = None
         self.min_headroom: Optional[int] = None
-        # a memory broker (Switchboard's sbgrant Grant: resize(want_gb) -> granted_gb) caps what pins may hold:
-        # base_bytes = the request without pins (its smallest step), the grant covers base + pins + extra slots
-        self.grant = grant
-        self.base = int(base_bytes)
-        self.granted_gb: Optional[float] = None
-
-    def _granted_units(self, units: int) -> int:
-        """Ask the broker for `units` pins; returns how many it grants (all of them without a broker)."""
-        if self.grant is None:
-            return units
-        want = self.base + units * self.unit + max(0, self.window - self.cfg.min_window) * self.slot
-        try:
-            got = float(self.grant.resize(round(want / GB, 2)))
-        except Exception:
-            return units                            # broker unreachable: fail open
-        self.granted_gb = got
-        room = int(got * GB) - self.base - max(0, self.window - self.cfg.min_window) * self.slot
-        return max(self.cfg.min_units, min(units, room // self.unit))
-
-    def _return_units(self) -> None:
-        if self.grant is not None:
-            try:
-                want = self.base + self.units * self.unit + max(0, self.window - self.cfg.min_window) * self.slot
-                self.granted_gb = float(self.grant.resize(round(want / GB, 2)))
-            except Exception:
-                pass
 
     # -- numbers
     def _is_protected(self, now: float) -> bool:
@@ -388,7 +362,7 @@ class AdaptiveController:
             n = int((room - self.cfg.grow_hysteresis_bytes - (self.window - self.cfg.min_window) * self.slot)
                     // self.unit)
         n = max(self.cfg.min_units, min(self.max_units, n))
-        self.units = self._granted_units(n) if n else n
+        self.units = n
         self._note_units()
         self._ok_since = None
         p = Plan(self.units, self.window, "start", f"room {room / GB:.1f} GB at start")
@@ -457,16 +431,11 @@ class AdaptiveController:
                     elif self.units < self.max_units and held >= self.units:
                         n = int((room - self.cfg.grow_hysteresis_bytes) // self.unit)
                         n = max(1, min(self.cfg.max_grow_units, n, self.max_units - self.units))
-                        got = self._granted_units(self.units + n)
-                        if got > self.units:
-                            self.units = got
-                            self.counts["grow"] += 1
-                            self._last_grow_t = now
-                            plan = Plan(self.units, self.window, "grow", f"room {room / GB:.1f} GB for "
-                                        f"{self.cfg.grow_hold_s:.0f} s"
-                                        + (f", granted {self.granted_gb:.1f} GB" if self.grant is not None else ""))
-                        else:                       # the broker said no: wait like after a shrink
-                            self._cooldown_until = now + self.cfg.cooldown_s
+                        self.units += n
+                        self.counts["grow"] += 1
+                        self._last_grow_t = now
+                        plan = Plan(self.units, self.window, "grow", f"room {room / GB:.1f} GB for "
+                                    f"{self.cfg.grow_hold_s:.0f} s")
                     self._ok_since = None if plan is not None else self._ok_since
             else:
                 self._ok_since = None
@@ -493,7 +462,6 @@ class AdaptiveController:
         else:
             self._cooldown = self.cfg.cooldown_s
         self._cooldown_until = now + self._cooldown
-        self._return_units()
         return Plan(self.units, self.window, "shrink", f"{why}: -{units} pinned" + (f", -{windows} slots" if windows
                                                                                    else ""))
 
