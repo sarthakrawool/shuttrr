@@ -58,7 +58,7 @@ def test_pro_max_with_24gb_or_more_keep_the_reference_recipe(monkeypatch):
 
 
 def test_time_scales_with_gpu_cores(monkeypatch):
-    chip(monkeypatch, {"name": "Apple M4", "tier": "base", "gpu_cores": 20})
+    chip(monkeypatch, {"name": "Apple M5 Pro", "tier": "pro", "gpu_cores": 20})   # same generation: cores only
     t = cat.expected_time(M, 16 * GB)
     assert not t["measured"] and abs(t["seconds"] - 613 / 2) < 2
 
@@ -127,3 +127,56 @@ def test_api_endpoints(cfg, monkeypatch):
     assert c.delete(f"/v1/models/{M}/defaults").json()["user_defaults"] == {}
     assert c.get("/v1/models/nope/request-options").status_code == 404
     assert c.put(f"/v1/models/{M}/defaults", json={"steps": "x"}).status_code == 400
+
+
+# ---- chip generation: per-core speed for ETAs (estimate), Metal signals
+
+def test_generation_and_gen_speed():
+    from shutter.core.chip import GEN_SPEED, gen_speed, generation_of
+    assert generation_of("Apple M1") == 1 and generation_of("Apple M4 Max") == 4 and generation_of("Intel") is None
+    assert gen_speed("Apple M5 Pro") == 1.0 and gen_speed("Apple M4") == GEN_SPEED[4]
+    assert gen_speed("Apple M9") == 1.0 and gen_speed("") is None
+    assert GEN_SPEED[1] <= GEN_SPEED[2] <= GEN_SPEED[3] <= GEN_SPEED[4] < GEN_SPEED[5]
+
+
+def test_expected_time_scales_by_generation(monkeypatch):
+    mid = "wan2.1-t2v-1.3b-8bit"
+    m5 = {"name": "Apple M5", "tier": "base", "gpu_cores": 10}
+    m1 = {"name": "Apple M1", "tier": "base", "gpu_cores": 10}
+    unknown = {"name": "", "tier": "", "gpu_cores": 10}
+    monkeypatch.setattr(cat, "chip_info", lambda: m5)
+    a = cat.expected_time(mid, 16 * GB)
+    monkeypatch.setattr(cat, "chip_info", lambda: m1)
+    b = cat.expected_time(mid, 16 * GB)
+    monkeypatch.setattr(cat, "chip_info", lambda: unknown)
+    c = cat.expected_time(mid, 16 * GB)
+    from shutter.core.chip import GEN_SPEED
+    assert a["seconds"] and b["seconds"]
+    assert abs(b["seconds"] / a["seconds"] - GEN_SPEED[5] / GEN_SPEED[1]) < 0.05
+    assert not b["measured"] and "(estimate)" in b["label"]
+    assert c["seconds"] == a["seconds"]              # unknown generation: cores only, as before
+
+
+def test_chip_info_metal_signals(monkeypatch):
+    import types
+
+    import shutter.core.chip as chip
+    fake_mx = types.SimpleNamespace(metal=types.SimpleNamespace(is_nax_available=lambda: True),
+                                    device_info=lambda: {"max_recommended_working_set_size": 12713115648})
+    monkeypatch.setitem(__import__("sys").modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(__import__("sys").modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    assert chip._metal_signals() == {"nax": True, "metal_ceiling_bytes": 12713115648}
+
+    def boom():
+        raise RuntimeError("no GPU")
+    fake_mx.metal = types.SimpleNamespace()               # older MLX: no is_nax_available
+    fake_mx.device_info = boom
+    assert chip._metal_signals() == {"nax": None, "metal_ceiling_bytes": None}
+    monkeypatch.setattr(chip, "_run", lambda cmd: "Apple M4 Pro\n" if "sysctl" in cmd else "")
+    monkeypatch.setattr(chip, "_metal_signals", lambda: {"nax": False, "metal_ceiling_bytes": 1})
+    chip.chip_info.cache_clear()
+    try:
+        ci = chip.chip_info()
+        assert ci["generation"] == 4 and ci["tier"] == "pro" and ci["nax"] is False
+    finally:
+        chip.chip_info.cache_clear()
