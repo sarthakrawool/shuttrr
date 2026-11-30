@@ -325,9 +325,10 @@ class FastH3Adapter(H3ImageAdapter):
             needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2)
             pipe.adaptive_pending = int(needs.denoise)
             pipe.adaptive_protected = _protected_running
-        # 16 GB profile: the video decoder in bfloat16 (9.0 -> 4.5 GB; 56.9 dB vs float32). Param decoder_precision
-        # "fp32"/"bf16" (or model option of the same name) overrides; bigger Macs keep float32 (bit-identical frames)
-        dp = str(p.get("decoder_precision") or self._opt("decoder_precision", None) or ("bf16" if _small_mac() else "fp32"))
+        # Video decoder precision: float32 by default everywhere. bfloat16 (param/option decoder_precision "bf16")
+        # halves the weights (9.0 -> 4.5 GB, 56.9 dB vs float32) but the measured decode peak went UP (13.55 vs
+        # 10.84 GB at 864x480, 2026-11-30), so it is not used by the 16 GB profile until that is fixed.
+        dp = str(p.get("decoder_precision") or self._opt("decoder_precision", None) or "fp32")
         pipe.decoder_bf16 = dp.lower() in ("bf16", "bfloat16", "16")
         sw = p.get("stream_window") or self._opt("stream_window", None)
         if sw:

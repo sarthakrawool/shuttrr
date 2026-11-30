@@ -626,7 +626,7 @@ CATALOG["fasth3-8step-4bit"] = {
     # the variant for Macs under 64 GB (and the fallback anywhere the bf16 one does not fit comfortably)
     "recommend": {"max_ram_gb": 64},
     # Macs under 24 GB get the 16 GB profile (adapters/fasth3.py _small_mac): 640x352 without the 2x decoder,
-    # stream_tight window 2, the video decoder in bfloat16 and clip by clip. `vae_tile` marks that decode here so
+    # stream_tight window 2, the video decoder clip by clip. `vae_tile` marks that decode here so
     # the fit and the time come from the 16 GB measurement below.
     "small_mac_options": {"vae_tile": True},
     # the default request's peak is the 2x decode (16.1 GB measured with the bf16 package at batch 4; the 4-bit
@@ -636,7 +636,7 @@ CATALOG["fasth3-8step-4bit"] = {
                    dict(_FASTH3_STUDIO, size="480x864", peaks_gb={"stream_tight": 13.6}, seconds={"stream_tight": 218},
                         gen_peak_gb=6.2, note="4-bit stream_tight, 22.6 s/step"),
                    # the 16 GB profile under a 16 GB-like cap (MLX limit 10.5 GB): byte-identical to the uncapped run,
-                   # swap flat; measured with the float32 decoder (the bfloat16 one the profile uses holds 4.5 GB less)
+                   # swap flat; float32 decoder (the profile's default)
                    dict(_FASTH3_STUDIO, size="352x640", vae_tile=True, peaks_gb={"stream_tight": 10.5},
                         seconds={"stream_tight": 100}, gen_peak_gb=4.2,
                         note="16 GB profile: 640x352, no x2, 4-bit stream_tight window 2, 10.35 s/step")],
