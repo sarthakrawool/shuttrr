@@ -637,33 +637,62 @@ pub enum WatchAction {
 /// First trouble: Relieve. `grace_s` later: Stop only if pressure is still critical or swap grew by
 /// another `swap_soft / 2` since the relief (swap that grew once and holds steady is fine).
 /// Swap grown past `swap_hard` (3x `swap_soft`: 768 MB with the 256 MB default) since the start: Stop at once.
+///
+/// Whose swap (0.3.1, as memory.py): when the caller passes the job's own memory (`step_own`, here the worker's
+/// physical footprint), the stop rules count only the swap growth the job can have caused: at most what its own
+/// memory grew by since the first reading. Relief still reacts to any growth, and past `swap_total`
+/// (max(2 GiB, 2 x `swap_hard`)) of growth from any cause it stops anyway.
 #[derive(Debug, Clone)]
 pub struct Watchdog {
     pub swap_soft: u64,
     pub swap_hard: u64,
+    pub swap_total: u64,
     pub grace_s: f64,
     pub swap_baseline: u64,
     pub relieved_at: Option<f64>,
     pub relieved_swap: u64,
+    pub relieved_own: u64,
+    pub own_start: Option<u64>,
+    pub own_max: u64,
     pub calm_swap: Option<u64>,
     pub stopped: Option<String>,
     pub max_pressure: String,
     pub max_swap_growth: u64,
 }
 
+const GIB: u64 = 1 << 30;
+
 impl Watchdog {
     pub fn new(swap_soft: u64, grace_s: f64, start: &MemorySample) -> Watchdog {
+        let swap_hard = swap_soft.saturating_mul(3);
         Watchdog {
             swap_soft,
-            swap_hard: swap_soft.saturating_mul(3),
+            swap_hard,
+            swap_total: (2 * GIB).max(swap_hard.saturating_mul(2)),
             grace_s,
             swap_baseline: start.swap_used,
             relieved_at: None,
             relieved_swap: 0,
+            relieved_own: 0,
+            own_start: None,
+            own_max: 0,
             calm_swap: None,
             stopped: None,
             max_pressure: start.pressure.clone(),
             max_swap_growth: 0,
+        }
+    }
+
+    /// The part of `grown` swap this job can have caused: all of it when its own memory is unknown, otherwise at
+    /// most what its own memory grew by since the first reading.
+    fn ours(&mut self, grown: u64, own: Option<u64>) -> u64 {
+        match own {
+            None => grown,
+            Some(o) => {
+                let start = *self.own_start.get_or_insert(o);
+                self.own_max = self.own_max.max(o);
+                grown.min(self.own_max.saturating_sub(start))
+            }
         }
     }
 
@@ -680,7 +709,13 @@ impl Watchdog {
     }
 
     pub fn step(&mut self, s: &MemorySample, now_s: f64) -> WatchAction {
+        self.step_own(s, now_s, None)
+    }
+
+    /// `own`: the job's own memory now (bytes), when known.
+    pub fn step_own(&mut self, s: &MemorySample, now_s: f64, own: Option<u64>) -> WatchAction {
         let grown = s.swap_used.saturating_sub(self.swap_baseline);
+        let ours = self.ours(grown, own);
         self.max_swap_growth = self.max_swap_growth.max(grown);
         let rank = |p: &str| match p {
             PRESSURE_CRITICAL => 2,
@@ -693,11 +728,20 @@ impl Watchdog {
         if let Some(r) = &self.stopped {
             return WatchAction::Stop(r.clone());
         }
-        if grown > self.swap_hard {
+        if ours > self.swap_hard {
             let r = format!(
                 "swap grew by {} since the request started (limit {})",
                 fmt_gb(grown as f64),
                 fmt_gb(self.swap_hard as f64)
+            );
+            self.stopped = Some(r.clone());
+            return WatchAction::Stop(r);
+        }
+        if grown > self.swap_total {
+            let r = format!(
+                "swap grew by {} since the request started (limit {} from any app)",
+                fmt_gb(grown as f64),
+                fmt_gb(self.swap_total as f64)
             );
             self.stopped = Some(r.clone());
             return WatchAction::Stop(r);
@@ -710,7 +754,10 @@ impl Watchdog {
             if s.pressure == PRESSURE_CRITICAL {
                 worse.push("memory pressure is still critical".to_string());
             }
-            let more = s.swap_used.saturating_sub(self.relieved_swap);
+            let mut more = s.swap_used.saturating_sub(self.relieved_swap);
+            if own.is_some() {
+                more = more.min(self.own_max.saturating_sub(self.relieved_own));
+            }
             if more > self.swap_soft / 2 {
                 worse.push(format!("swap kept growing (another {})", fmt_gb(more as f64)));
             }
@@ -728,9 +775,34 @@ impl Watchdog {
             Some(why) => {
                 self.relieved_at = Some(now_s);
                 self.relieved_swap = s.swap_used;
+                self.relieved_own = self.own_max;
                 WatchAction::Relieve(format!("{why}; freeing caches"))
             }
         }
+    }
+}
+
+/// A process's physical footprint (what Activity Monitor shows as Memory: includes Metal buffers), None if it
+/// cannot be read. Used as the worker's own memory for the watchdog's swap attribution.
+pub fn process_footprint(pid: i32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        if pid <= 0 {
+            return None;
+        }
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, &mut info as *mut _ as *mut libc::rusage_info_t)
+        };
+        if rc == 0 {
+            return Some(info.ri_phys_footprint);
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -739,7 +811,7 @@ pub struct MemoryGuard {
     pub protected: Vec<Box<dyn Protected>>,
     /// The explicit headroom; ignored when `headroom_auto`.
     pub headroom_bytes: u64,
-    /// Headroom follows the Mac's total memory (`auto_headroom`).
+    /// No headroom set: `auto_headroom`, which is 0 since 0.2.3 (no automatic reserve).
     pub headroom_auto: bool,
     pub swap_growth_bytes: u64,
     pub max_fraction: Option<f64>,
@@ -935,6 +1007,45 @@ Swapouts:                                     0.
         // a headroom the user set still counts
         g.headroom_auto = false;
         assert!(!g.check(GB, "a 1 GB job").ok, "the 8 GB headroom set in the test guard refuses it");
+    }
+
+    #[test]
+    fn watchdog_counts_only_swap_the_job_can_have_caused() {
+        let mb = 1u64 << 20;
+        let start = FakeProbe::new(16.0, 6.0).sample().unwrap();
+        // soft 256 MB -> hard 768 MB, total 2 GiB (as memory.py's defaults)
+        let mut w = Watchdog::new(256 * mb, 10.0, &start);
+        assert_eq!(w.swap_total, 2 << 30);
+        let mut s = start.clone();
+        s.swap_used = start.swap_used + 1024 * mb;                  // other apps pushed 1 GB to swap
+        // the job holds 0.4 GB and does not grow: relief yes, stop no
+        assert!(matches!(w.step_own(&s, 1.0, Some(400 * mb)), WatchAction::Relieve(_)));
+        assert_eq!(w.step_own(&s, 2.0, Some(400 * mb)), WatchAction::Calm);
+        s.swap_used += 300 * mb;                                     // still others' swap
+        assert_eq!(w.step_own(&s, 12.0, Some(400 * mb)), WatchAction::Calm, "not the job's swap");
+        // without the job's memory (old behaviour) the same samples stop it at the hard limit
+        let mut old = Watchdog::new(256 * mb, 10.0, &start);
+        assert!(matches!(old.step(&s, 1.0), WatchAction::Stop(r) if r.contains("since the request started (limit") && !r.contains("any app")));
+        // the job's own memory grows by 1 GB alongside: past the hard limit, stop
+        let mut w = Watchdog::new(256 * mb, 10.0, &start);
+        let mut s = start.clone();
+        assert_eq!(w.step_own(&s, 0.0, Some(400 * mb)), WatchAction::Calm);
+        s.swap_used = start.swap_used + 900 * mb;
+        assert!(matches!(w.step_own(&s, 1.0, Some(1400 * mb)), WatchAction::Stop(r) if r.contains("since the request started (limit") && !r.contains("any app")));
+        // past 2 GiB from any app: stop even when the job did not grow
+        let mut w = Watchdog::new(256 * mb, 10.0, &start);
+        let mut s = start.clone();
+        s.swap_used = start.swap_used + 2100 * mb;
+        assert!(matches!(w.step_own(&s, 1.0, Some(400 * mb)), WatchAction::Stop(r) if r.contains("from any app")));
+    }
+
+    #[test]
+    fn process_footprint_of_self() {
+        let me = std::process::id() as i32;
+        if cfg!(target_os = "macos") {
+            assert!(process_footprint(me).unwrap_or(0) > 0);
+        }
+        assert_eq!(process_footprint(-1), None);
     }
 
     #[test]
