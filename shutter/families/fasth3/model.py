@@ -354,6 +354,26 @@ class FastH3DiT(nn.Module):
         return lin(self.proj_out, h[packed.video_rows]), lin(self.audio_proj_out, h[packed.audio_rows])
 
 
+_VSA_BEST: dict = {}
+
+
+def _best_vsa_impl() -> str:
+    """Routed-attention kernel for this GPU (measured per block at 864x480x124): base M5 (10 GPU cores) ours 0.67 s vs
+    TensorFold's 1.25 s; M5 Max (40 cores) TensorFold's 0.14 s vs ours 0.22 s. Env SHUTTER_VSA_IMPL overrides."""
+    if "v" not in _VSA_BEST:
+        import os
+        v = os.environ.get("SHUTTER_VSA_IMPL", "")
+        if not v:
+            try:
+                from shutter.core.chip import chip_info
+                c = chip_info()
+                v = "tf" if (c.get("gpu_cores") or 0) >= 24 or c.get("tier") in ("max", "ultra") else "flash"
+            except Exception:
+                v = "flash"
+        _VSA_BEST["v"] = v
+    return _VSA_BEST["v"]
+
+
 class Router:
     """FastVideo's routed attention, wired for one layout. `prepare(...)` builds the tile geometry once per request;
     calling the router with (attention, x, q, k, v) returns the mixed rows (1, rows, inner)."""
@@ -380,10 +400,13 @@ class Router:
             return attn.dense(q, k, v)
         heads, dim = attn.heads, attn.head_dim
         compress = lin(attn.to_gate_compress, x[0]).astype(x.dtype).reshape(rows, heads, dim)
-        if self.impl == "tf" and dim == 128 and self.tile == 64:
+        impl = self.impl
+        if impl in ("flash", "auto"):
+            impl = _best_vsa_impl()
+        if impl == "tf" and dim == 128 and self.tile == 64:
             from shutter.families.fasth3.vsa_fast import h3_vsa_attention_tf
             return h3_vsa_attention_tf(q, k, v, compress, g, sparsity=self.sparsity)
-        if self.impl in ("flash", "auto") and dim == 128 and self.tile == 64:
+        if impl in ("flash", "auto") and dim == 128 and self.tile == 64:
             from shutter.families.fasth3.vsa_fast import h3_vsa_attention_hmajor
             return h3_vsa_attention_hmajor(q, k, v, compress, g, sparsity=self.sparsity)
         if self.impl in ("flash_rowmajor", "nax", "classic") and dim == 128 and self.tile == 64:
