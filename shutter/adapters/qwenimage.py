@@ -19,6 +19,16 @@ Params:
   vae           "lowmem" (default: one-frame convolutions, attention in chunks; half the memory) or "exact" (mflux's
                 arithmetic: with precision mflux the picture is bit-identical to mflux 0.24)
   mode, efficiency, rung    memory steps (docs/MODES.md); "adaptive" streams and pins blocks while memory is free
+  preserve_face "off" (default) | "full" | "detail" (true = "full"): put the first reference picture's face back
+                on the edited picture after it is made (shutter/families/qwenimage/face.py; Apple Vision landmarks,
+                aligned, feathered). "full" = the original face and skin, colours matched to the edit (recommended for
+                people); "detail" = only its fine texture. face_strength 0..1 (default 1). Skipped with a note when no
+                face aligns.
+  preset        "portrait": for edits of a real person: the skin LoRA (tlennon-ie/qwen-edit-skin v1.1, Apache-2.0) at
+                PORTRAIT_SKIN_STRENGTH with its trigger phrase added to the prompt, plus preserve_face "full". "none"
+                (default; model option default_preset). Each part can be overridden: skin_lora (path, or false to leave
+                it out), skin_strength, preserve_face. Without the skin LoRA file the preset runs preserve_face only
+                and says so in the notes. The skin LoRA is never added outside the portrait preset.
 
 Memory steps (every one gives the same picture, bit for bit; shutter/families/qwenimage/pipeline.py): resident /
 split keep the transformer warm, staged frees it before the decode, stream_wide / stream_tight read the 60 blocks
@@ -43,6 +53,13 @@ from shutter.core import parts as P
 from shutter.types import GB, Job, JobRequest, MemoryEstimate
 
 MAX_COUNT = 4
+#: portrait preset: skin LoRA 0.6 + preserve_face full won batch 5 on the Studio (C20; 1.0 and 1.25 left the old
+#: sweater pattern on the cuff, i.e. the edit did not fully land; REPORT.md section 9)
+PORTRAIT_SKIN_STRENGTH = 0.6
+SKIN_LORA_NAME = "qwen-edit-skin_1.1.safetensors"
+SKIN_TRIGGER = "make the subjects skin details more prominent and natural"
+PRESETS = ("none", "portrait")
+FACE_OFF = (False, None, "", "false", "off", "none", 0)
 LIGHTNING_NAME = "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors"
 SPEEDS = {
     "fast": {"steps": 8, "guidance": 1.0, "schedule": "lightning", "lightning": True},
@@ -160,21 +177,62 @@ class QwenImageEditAdapter(ZImageAdapter):
             raise ValueError(f"count must be between 1 and {MAX_COUNT}")
         loras = list(p.get("loras") or [])
         notes: list[str] = []
+        prompt = request.prompt or ""
+        if self.preset(p) == "portrait" and p.get("skin_lora", True) not in FACE_OFF:
+            sk = self.skin_path(p)
+            if sk:
+                loras.append({"path": sk, "strength": float(p.get("skin_strength", PORTRAIT_SKIN_STRENGTH))})
+                if SKIN_TRIGGER not in prompt:
+                    prompt = (prompt.rstrip() + " " + SKIN_TRIGGER).strip()
+            else:
+                notes.append("portrait preset: the skin LoRA is not installed (lora/" + SKIN_LORA_NAME
+                             + "): ran with preserve_face only")
         if sp["lightning"]:
             lp = self.lightning_path()
             if lp:
                 loras = [{"path": lp, "strength": float(p.get("lightning_strength", 1.0))}] + loras
             else:
                 notes.append("the Lightning LoRA is not in this build (lora/): ran 8 steps without it")
+        self.face_mode(p)  # check it early
         g = request.guidance if request.guidance is not None else p.get("guidance", sp["guidance"])
         neg = request.negative_prompt if request.negative_prompt else " "
-        s = Settings(prompt=request.prompt or "", images=reference_paths(request), negative_prompt=neg,
+        s = Settings(prompt=prompt, images=reference_paths(request), negative_prompt=neg,
                      width=int(request.width or p.get("width") or 0) or None,
                      height=int(request.height or p.get("height") or 0) or None,
                      steps=int(request.steps or p.get("steps") or sp["steps"]), guidance=float(g),
                      seed=int(request.seed), count=count, schedule=str(p.get("schedule") or sp["schedule"]),
                      loras=loras, notes=notes)
         return s
+
+    def preset(self, p: dict) -> str:
+        v = str(p.get("preset") or self._opt("default_preset", "none") or "none").lower()
+        if v not in PRESETS:
+            raise ValueError(f"preset must be one of {', '.join(PRESETS)}")
+        return v
+
+    def skin_path(self, p: dict) -> Optional[str]:
+        """The skin LoRA: params skin_lora (a path), model option skin_lora, lora/<name> in the build, or the shared
+        LoRA folder <shutter home>/models/qwen-edit-loras/skin_v1.1.safetensors."""
+        home = Path(os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser()
+        given = p.get("skin_lora")
+        cands = [given if isinstance(given, str) else None, self._opt("skin_lora", None),
+                 self.model_dir / "lora" / SKIN_LORA_NAME, home / "models" / "qwen-edit-loras" / "skin_v1.1.safetensors",
+                 Path("~/.shutter/models/qwen-edit-loras/skin_v1.1.safetensors").expanduser()]
+        for c in cands:
+            if c and Path(str(c)).expanduser().exists():
+                return str(Path(str(c)).expanduser())
+        return None
+
+    def face_mode(self, p: dict) -> Optional[str]:
+        """preserve_face as given, else the preset's ("full" for portrait), else off. None = off."""
+        from shutter.families.qwenimage.face import MODES
+        pf = p["preserve_face"] if "preserve_face" in p else ("full" if self.preset(p) == "portrait" else False)
+        if pf in FACE_OFF:
+            return None
+        mode = "full" if pf in (True, "true", "on", 1) else str(pf).lower()
+        if mode not in MODES:
+            raise ValueError(f"preserve_face must be off, {' or '.join(MODES)}")
+        return mode
 
     def _size(self, s) -> tuple[int, int]:
         from shutter.families.qwenimage.processor import output_size
@@ -334,11 +392,32 @@ class QwenImageEditAdapter(ZImageAdapter):
         seeds = s.seeds
         outputs: list[str] = []
 
+        pf_mode = self.face_mode(p)
+        face_s = 0.0
+
         def save(i: int, seed: int, img) -> None:
+            nonlocal face_s
+            if pf_mode is not None and s.images:
+                import numpy as np
+
+                from shutter.families.qwenimage import face as F
+                from shutter.families.qwenimage.processor import load_rgb
+                t = time.time()
+                img, note = F.preserve(np.asarray(load_rgb(s.images[0])), img, pf_mode,
+                                       float(p.get("face_strength", 1.0)))
+                face_s += time.time() - t
+                if note not in s.notes:
+                    s.notes.append(note)
             path = self.image_path(out_path, seeds, i)
             path.write_bytes(png_bytes(img))
             outputs.append(str(path))
 
+        if s.images and s.width and s.height:
+            rw, rh = _ref_sizes(s.images)[-1]
+            ra, oa = rw / rh, s.width / s.height
+            if max(ra, oa) / min(ra, oa) > 1.15:
+                s.notes.append(f"output {s.width}x{s.height} has a different shape from the picture ({rw}x{rh}): "
+                               "the model recomposes it; leave width/height empty to keep the picture's shape")
         pipe.generate(s, rid, on_image=save)
         summ = meter.summary()
         ctx.report(1.0, "done")
@@ -354,6 +433,9 @@ class QwenImageEditAdapter(ZImageAdapter):
                   "s_per_step": round(sum(r["seconds"] for r in den) / max(1, len(den)), 3),
                   "size_key": M.size_key(s.height, s.width), "variant": "qwen-image-edit-2511",
                   "prompt_cache_hit": pipe.cache_hit, "notes": s.notes}
+        result["preset"] = self.preset(p)
+        if pf_mode is not None:
+            result["preserve_face"] = {"mode": pf_mode, "seconds": round(face_s, 2)}
         if pipe.stream_stats:
             result["stream"] = pipe.stream_stats
         if pipe.adaptive_summary:
