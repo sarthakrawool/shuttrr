@@ -403,6 +403,7 @@ struct SidebarView: View {
             }
             EngineUpgradeRow()
             UpdateAvailableRow()
+            FollowDevPill().padding(.top, Theme.Space.s2)
             SidebarVersionFooter()
         }
         .padding(.vertical, Theme.Space.s4)
