@@ -331,6 +331,7 @@ class FastH3Pipeline:
         self.adaptive_pending = 0             # denoise working memory not yet allocated when the stack starts
         self.adaptive_summary: dict[str, Any] = {}
         self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
+        self.chunked_decode: Optional[bool] = None  # None = default (clip by clip); False = the whole clip at once
         self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
 
     @staticmethod
@@ -692,7 +693,10 @@ class FastH3Pipeline:
             mx.eval(lat, audio)
             np.savez(self.save_latents, video=np.array(lat.astype(mx.float32)), audio=np.array(audio.astype(mx.float32)))
         self.check()
-        frames = dec.frames(lat)
+        # clip by clip (same frames, bit for bit): the decode never holds the whole clip's float32 pixels at once
+        chunked = self.chunked_decode if self.chunked_decode is not None else True
+        self.timings["decode_chunked"] = bool(chunked)
+        frames = dec.frames_chunked(lat) if chunked else dec.frames(lat)
         del dec
         gc.collect()
         mx.clear_cache()

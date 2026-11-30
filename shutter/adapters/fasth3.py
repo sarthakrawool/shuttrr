@@ -71,6 +71,19 @@ def _protected_running() -> bool:
     return any(n.startswith(p) for n in names for p in PROTECTED_NAMES)
 
 
+PROFILE16_BYTES = 24 * GB     # Macs under this get the 16 GB profile
+
+
+def _small_mac() -> bool:
+    """A Mac under 24 GB (the 16 GB profile). Follows SHUTTER_TEST_TOTAL_GB like the catalog."""
+    try:
+        from shutter.core.catalog import total_memory
+        t = total_memory()
+    except Exception:
+        return False
+    return 0 < t < PROFILE16_BYTES
+
+
 class FastH3Adapter(H3ImageAdapter):
     family = "fasth3"
     kind = "video"
@@ -116,8 +129,11 @@ class FastH3Adapter(H3ImageAdapter):
         sized = bool(request.width or p.get("width") or request.height or p.get("height")
                      or p.get("output_width") or p.get("output_height"))
         has_x2 = (self.model_dir / "x2").is_dir() and any((self.model_dir / "x2").glob("*.safetensors"))
-        lowres = not sized and "x2" not in p and has_x2 and _truthy(self._opt("default_x2", True))
-        dw, dh = (self._opt("default_size", None) or ((352, 640) if lowres else (480, 864)))[::-1]
+        small = _small_mac()
+        # 16 GB profile (Macs under 24 GB): 640x352 without the 2x decoder unless asked (its decode alone needs more
+        # than such a Mac can give); bigger Macs: 640x352 + x2 = 1280x704
+        lowres = not sized and "x2" not in p and has_x2 and _truthy(self._opt("default_x2", not small))
+        dw, dh = (self._opt("default_size", None) or ((352, 640) if (lowres or small) else (480, 864)))[::-1]
         w = int(request.width or p.get("width") or dw)
         h = int(request.height or p.get("height") or dh)
         frames = int(request.frames or p.get("frames") or self._opt("default_frames", 124))

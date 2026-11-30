@@ -239,6 +239,8 @@ class AdaptiveConfig:
     max_units: Optional[int] = None        # pinned blocks at most (None = every block)
     min_units: int = 0
     log_every_s: float = 10.0              # a "sample" entry this often, for trace replay
+    cap_bytes: int = 0                     # the request's own memory (MLX active + cache) never above this (0 = off):
+                                           # set from the MLX memory limit, or to simulate a smaller Mac
 
     @classmethod
     def from_options(cls, opts: Optional[dict[str, Any]]) -> "AdaptiveConfig":
@@ -278,7 +280,8 @@ class AdaptiveController:
     def __init__(self, unit_bytes: int, slot_bytes: int, n_units: int, *, config: Optional[AdaptiveConfig] = None,
                  probe=None, pending_bytes: int = 0, protected: Optional[Callable[[], bool]] = None,
                  log_path: Optional[str] = None, on_decision: Optional[Callable[[dict], None]] = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 own_bytes: Optional[Callable[[], int]] = None):
         self.cfg = config or AdaptiveConfig()
         self.unit = max(1, int(unit_bytes))
         self.slot = max(1, int(slot_bytes))
@@ -308,6 +311,7 @@ class AdaptiveController:
         self._protected_cache = (-math.inf, False)
         self.last: Optional[Reading] = None
         self.min_headroom: Optional[int] = None
+        self.own_bytes = own_bytes or _mlx_held     # this request's own MLX memory (cap_bytes)
 
     # -- numbers
     def _is_protected(self, now: float) -> bool:
@@ -332,12 +336,24 @@ class AdaptiveController:
             return None
         return self.cfg.wired_limit_bytes - self.cfg.wired_margin_bytes - r.wired - self.pending
 
+    def cap_room(self) -> Optional[int]:
+        """What the request may still allocate under `cap_bytes` (its own MLX memory now subtracted)."""
+        if not self.cfg.cap_bytes:
+            return None
+        try:
+            own = int(self.own_bytes())
+        except Exception:
+            return None
+        return self.cfg.cap_bytes - own - self.pending
+
     def room(self, r: Optional[Reading] = None) -> int:
-        """min(headroom, wired room): what may still be allocated now."""
+        """min(headroom, wired room, cap room): what may still be allocated now."""
         r = r or self.read()
         h = self.headroom(r)
-        w = self.wired_room(r)
-        return h if w is None else min(h, w)
+        for extra in (self.wired_room(r), self.cap_room()):
+            if extra is not None:
+                h = min(h, extra)
+        return h
 
     def read(self) -> Reading:
         r = self.probe.sample()
@@ -385,6 +401,9 @@ class AdaptiveController:
         h = self.headroom(r, now)
         w = self.wired_room(r)
         room = h if w is None else min(h, w)
+        c = self.cap_room()
+        if c is not None:
+            room = min(room, c)
         self.min_headroom = room if self.min_headroom is None else min(self.min_headroom, room)
         held = self.units if held_units is None else int(held_units)
         plan: Optional[Plan] = None
@@ -502,6 +521,12 @@ class AdaptiveController:
 
 
 # --------------------------------------------------------------------------------------------- streaming with pins
+
+
+def _mlx_held() -> int:
+    """This process's MLX memory: active + cache."""
+    import mlx.core as mx
+    return int(mx.get_active_memory() + mx.get_cache_memory())
 
 
 def _slot_streamer_cls():
