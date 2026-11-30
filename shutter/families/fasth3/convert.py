@@ -68,7 +68,8 @@ def quantize_tensor(name: str, t, bits: int = QUANT_BITS):
     """{name: tensor} as stored in the build. bits 8 / 4: MLX affine (group 64); bits "w8": int8 symmetric per output
     channel (`.weight` int8 + `.w8scale` float32) for the W8A8 tensor-unit path, the modulation stays affine 8-bit."""
     import mlx.core as mx
-    if bits == "w8" and name.endswith(QUANTIZED) and not name.endswith(".adaln_proj.linear.weight"):
+    if bits == "w8" and name.startswith("transformer_blocks.") and name.endswith(QUANTIZED) \
+            and not name.endswith(".adaln_proj.linear.weight"):
         from shutter.families.fasth3 import w8a8
         q, sc = w8a8.quantize_weight(t)
         base = name[: -len(".weight")]
