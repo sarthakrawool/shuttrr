@@ -101,6 +101,11 @@ class Config:
     omlx_api_key: Optional[str] = None
     protected_process_pattern: Optional[str] = "omlx|splash|strata"
     protected_process_min_gb: float = 20.0
+    # 0.4.0: a protected app running (an oMLX / Splash / Strata process above protected_process_min_gb) no longer
+    # blocks jobs; it switches admission to the careful budget (memory/careful_budget) plus this margin. Set
+    # protected_refuse true for the old rule (wait whenever such a process is running).
+    protected_refuse: bool = False
+    protected_margin_gb: float = 2.0
     api_key: Optional[str] = None
     max_upload_mb: float = 2048.0     # POST /v1/files, /v1/images/edits: largest accepted file
     images_timeout_s: float = 3600.0  # /v1/images/*: how long a request waits for its jobs
@@ -160,6 +165,10 @@ class Config:
     @property
     def protected_process_min_bytes(self) -> int:
         return int(self.protected_process_min_gb * 1024**3)
+
+    @property
+    def protected_margin_bytes(self) -> int:
+        return int(max(0.0, float(self.protected_margin_gb or 0)) * 1024**3)
 
     def model_dir(self, model_id: str) -> str:
         spec = self.models.get(model_id) or {}

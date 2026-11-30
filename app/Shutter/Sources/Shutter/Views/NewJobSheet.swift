@@ -37,6 +37,10 @@ struct NewJobSheet: View {
     /// Reference pictures for models that read them (MiniMax-H3-Image), referred to as <Picture 1>, <Picture 2>, …
     @State private var refPaths: [String] = ["", "", ""]
     @State private var cleanTexture = true
+    // Qwen-Image-Edit: Portrait preset (skin LoRA + Preserve face), Preserve face, skin LoRA strength
+    @State private var portrait = false
+    @State private var preserveFace = "off"
+    @State private var skinStrength = 0.6
     // Upscalers (Kandinsky ImageSR 2.0): how many times bigger, and the strength ladder (-1 = the model's own)
     @State private var upscaleFactor = 2
     @State private var videoPath = ""
@@ -264,7 +268,9 @@ struct NewJobSheet: View {
                     .frame(minHeight: Theme.Metric.promptHeight, alignment: .top)
             }
             referenceFields
+            portraitFields
             HStack(alignment: .top, spacing: Theme.Space.s4) {
+                if !(options?.styles ?? []).isEmpty || options?.portrait != true {
                 LabeledField("Style") {
                     Picker("Style", selection: $style) {
                         Text("None").tag("")
@@ -274,6 +280,7 @@ struct NewJobSheet: View {
                     .pickerStyle(.menu)
                     .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
                     .help("Adds words for the look around your prompt")
+                }
                 }
                 LabeledField("Pictures") {
                     Stepper(value: $imageCount, in: 1...8) {
@@ -316,16 +323,67 @@ struct NewJobSheet: View {
             VStack(alignment: .leading, spacing: Theme.Space.s2) {
                 ForEach(0..<maxRefs, id: \.self) { i in
                     if i == 0 || !refPaths[i - 1].isEmpty {
-                        LabeledField(i == 0 ? "Reference pictures (optional)" : "Picture \(i + 1)") {
+                        LabeledField(i == 0 ? (options?.referencesRequired == true ? "Picture to edit"
+                                                                                       : "Reference pictures (optional)")
+                                            : "Picture \(i + 1)") {
                             PathField(path: $refPaths[i], placeholder: "~/Pictures/picture-\(i + 1).jpg",
                                       types: [.image], title: "reference picture")
                         }
                     }
                 }
-                Text("Refer to them in the prompt as <Picture 1>, <Picture 2>, e.g. \"Put the woman from <Picture 1> in a rainy street\".")
+                Text(options?.referencesRequired == true
+                     ? "Say what to change, e.g. \"Change her sweater to a green turtleneck\". Add up to two more pictures to combine them."
+                     : "Refer to them in the prompt as <Picture 1>, <Picture 2>, e.g. \"Put the woman from <Picture 1> in a rainy street\".")
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// Qwen-Image-Edit: the Portrait preset switch, Preserve face (Off / Full / Detail) and the skin LoRA strength
+    /// (only while the preset is on). Turning the preset on picks Full; Preserve face can still be changed.
+    @ViewBuilder
+    private var portraitFields: some View {
+        if let o = options, o.portrait {
+            VStack(alignment: .leading, spacing: Theme.Space.s3) {
+                VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                    Toggle("Portrait (keeps the person's face and skin)", isOn: Binding(
+                        get: { portrait },
+                        set: { on in
+                            portrait = on
+                            preserveFace = on ? o.portraitPreserveFace : o.preserveFaceDefault
+                        }))
+                        .help("Adds the skin LoRA and puts the original face back after the edit")
+                    Text(portrait && !o.skinLoraInstalled
+                         ? "The skin LoRA is not installed: only Preserve face is used."
+                         : "For edits of a real person. Leave off for objects, rooms and drawings.")
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(alignment: .top, spacing: Theme.Space.s4) {
+                    LabeledField("Preserve face") {
+                        KitSegmented(options: o.preserveFaceChoices.map { KitOption(value: $0.id, label: $0.label) },
+                                     selection: $preserveFace)
+                            .frame(width: 240)
+                            .help("Full: the original face and skin, matched to the new light. Detail: only its fine texture.")
+                    }
+                    LabeledField("Skin strength") {
+                        HStack(spacing: Theme.Space.s2) {
+                            Slider(value: $skinStrength, in: o.skinStrengthMin...o.skinStrengthMax, step: 0.05)
+                                .tint(Theme.Palette.violet)
+                                .disabled(!portrait || !o.skinLoraInstalled)
+                            Text(RequestValues.text(skinStrength))
+                                .font(Theme.Fonts.row)
+                                .monospacedDigit()
+                                .frame(width: 36, alignment: .trailing)
+                                .foregroundStyle(portrait ? Theme.Palette.ink : Theme.Palette.muted)
+                        }
+                        .frame(height: Theme.Metric.fieldHeight)
+                        .help("How strongly the skin LoRA keeps real skin. Above about 1 the edit may only half happen.")
+                    }
+                }
             }
         }
     }
@@ -562,11 +620,26 @@ struct NewJobSheet: View {
         if !modeTouched, !loaded.recommendedMode.isEmpty { mode = loaded.recommendedMode }
         draft = RequestDraft(loaded.defaults, image: loaded.isImage)
         cleanTexture = loaded.textureFixDefault
+        portrait = loaded.portraitDefault
+        preserveFace = loaded.portraitDefault ? loaded.portraitPreserveFace : loaded.preserveFaceDefault
+        skinStrength = loaded.skinStrengthDefault
         estimate = loaded.estimate
         // Testing: SHUTTER_TEST_FRAMES=<n> and SHUTTER_TEST_UNTILED=1 change the fields (for screenshots).
         let env = ProcessInfo.processInfo.environment
         if let f = env["SHUTTER_TEST_FRAMES"] { draft.frames = f }
         if env["SHUTTER_TEST_UNTILED"] != nil { draft.vaeTile = false }
+        // Testing: SHUTTER_TEST_PROMPT / SHUTTER_TEST_PICTURE fill the fields, SHUTTER_TEST_PORTRAIT=1 turns the
+        // Portrait preset on, SHUTTER_TEST_SUBMIT=<seconds> presses Start after that many seconds (screenshot first).
+        if let t = env["SHUTTER_TEST_PROMPT"] { prompt = t }
+        if let pic = env["SHUTTER_TEST_PICTURE"] { refPaths[0] = pic }
+        if env["SHUTTER_TEST_PORTRAIT"] != nil, loaded.portrait {
+            portrait = true
+            preserveFace = loaded.portraitPreserveFace
+        }
+        if let wait = env["SHUTTER_TEST_SUBMIT"].flatMap(Double.init) {
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            if !Task.isCancelled { submit() }
+        }
     }
 
     /// The estimate follows the fields, 300 ms after the last change.
@@ -617,6 +690,10 @@ struct NewJobSheet: View {
         if isImage {
             if prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 error = "Write what the picture should show."
+                return
+            }
+            if options?.referencesRequired == true && referencePaths.isEmpty {
+                error = "Choose the picture to edit."
                 return
             }
             if let missing = referencePaths.first(where: { !FileManager.default.fileExists(atPath: $0) }) {
@@ -688,6 +765,11 @@ struct NewJobSheet: View {
             let refs = referencePaths
             if !refs.isEmpty { params["images"] = .array(refs.map { .string($0) }) }
             if options?.textureFix == true && refs.isEmpty { params["texture_fix"] = .bool(cleanTexture) }
+            if options?.portrait == true {
+                params["preset"] = .string(portrait ? "portrait" : "none")
+                params["preserve_face"] = .string(preserveFace)
+                if portrait { params["skin_strength"] = .number(skinStrength) }
+            }
             if !loraPath.isEmpty && loraStrength != 0 {
                 params["loras"] = .array([.object(["path": .string((loraPath as NSString).expandingTildeInPath),
                                                    "strength": .number(loraStrength)])])

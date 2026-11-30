@@ -23,6 +23,19 @@ pub struct MemorySample {
     pub swap_used: u64,
     pub pressure: String,
     pub ts: f64,
+    /// What macOS can hand over while a protected app runs: free + speculative + purgeable + inactive + half of the
+    /// active file cache (careful_from_vm); None when the platform gives no breakdown.
+    pub careful: Option<u64>,
+}
+
+/// The careful part of a vm_stat reading (see MemorySample::careful): free + speculative + purgeable + inactive, plus
+/// half of the active file cache that `available` counts (a server mapping its model from the SSD keeps it there).
+pub fn careful_from_vm(vm: &HashMap<String, u64>) -> Option<u64> {
+    let free = *vm.get("free")?;
+    let g = |k: &str| vm.get(k).copied().unwrap_or(0);
+    let avail = g("available");
+    let nonfile = (free + g("speculative") + g("purgeable") + g("inactive")).min(avail);
+    Some(nonfile + (avail - nonfile) / 2)
 }
 
 impl MemorySample {
@@ -242,6 +255,7 @@ impl Probe for MacProbe {
             swap_used: swap.1,
             pressure: pressure.into(),
             ts: now(),
+            careful: careful_from_vm(&vm),
         })
     }
 }
@@ -265,6 +279,7 @@ impl Probe for LinuxProbe {
             swap_used: g("SwapTotal").saturating_sub(g("SwapFree")),
             pressure: PRESSURE_NORMAL.into(),
             ts: now(),
+            careful: None,
         })
     }
 }
@@ -287,6 +302,7 @@ impl Probe for FileProbe {
             swap_used: n("swap_used", 0),
             pressure: v.get("pressure").and_then(Value::as_str).unwrap_or(PRESSURE_NORMAL).to_string(),
             ts: now(),
+            careful: v.get("careful").and_then(Value::as_f64).map(|x| x.max(0.0) as u64),
         })
     }
 }
@@ -306,6 +322,7 @@ impl FakeProbe {
                 swap_used: 0,
                 pressure: PRESSURE_NORMAL.into(),
                 ts: 0.0,
+                careful: None,
             })),
         }
     }
@@ -815,6 +832,10 @@ pub struct MemoryGuard {
     pub headroom_auto: bool,
     pub swap_growth_bytes: u64,
     pub max_fraction: Option<f64>,
+    /// The pre-0.4.0 rule, opt-in: refuse whenever a protected service is busy.
+    pub protected_refuse: bool,
+    /// Extra room kept free next to a running protected app (its KV cache can grow).
+    pub protected_margin_bytes: u64,
 }
 
 fn capitalize(s: &str) -> String {
@@ -843,9 +864,12 @@ impl MemoryGuard {
         self.protected.iter().find_map(|p| p.busy())
     }
 
-    /// Admission. Refuses when (in this order): a protected service is busy; pressure is
-    /// critical ("warn" is fine); `max_fraction` is exceeded; need > available - headroom, where
-    /// available = free + inactive + purgeable + speculative + active file cache, and headroom is 0 unless set.
+    /// Admission. Refuses when (in this order): `protected_refuse` is on and a protected service is busy; pressure
+    /// is critical ("warn" is fine); `max_fraction` is exceeded; need > budget. The budget is available - headroom
+    /// (available = free + inactive + purgeable + speculative + active file cache; headroom 0 unless set), or, while
+    /// a protected app is running, the careful budget: free + speculative + purgeable + inactive + half of the active
+    /// file cache, minus the
+    /// headroom and `protected_margin_bytes`, so a job never pushes the running app or anything else into swap.
     pub fn check(&self, need: u64, what: &str) -> Decision {
         let label = if what.is_empty() { "this job" } else { what };
         let s = match self.probe.sample() {
@@ -859,8 +883,11 @@ impl MemoryGuard {
             }
         };
         let done = |ok: bool, reason: String| Decision { ok, reason, sample: Some(s.clone()) };
-        if let Some(r) = self.protected_reason() {
-            return done(false, r);
+        let running = self.protected_reason();
+        if let Some(r) = &running {
+            if self.protected_refuse {
+                return done(false, r.clone());
+            }
         }
         if s.pressure == PRESSURE_CRITICAL {
             return done(
@@ -886,8 +913,25 @@ impl MemoryGuard {
                 );
             }
         }
-        let budget = s.available.saturating_sub(head);
-        let extra = if head > 0 { format!(" (after the {} headroom you set)", fmt_gb(head as f64)) } else { String::new() };
+        let (budget, extra) = match &running {
+            Some(r) => {
+                let base = s.careful.unwrap_or(s.available).min(s.available);
+                let who = r.split(" is using ").next().unwrap_or("a protected app");
+                let mut x = format!(
+                    " (memory {who} is not using, keeping {} more free next to it",
+                    fmt_gb(self.protected_margin_bytes as f64)
+                );
+                if head > 0 {
+                    x += &format!(", after the {} headroom you set", fmt_gb(head as f64));
+                }
+                x += ")";
+                (base.saturating_sub(head).saturating_sub(self.protected_margin_bytes), x)
+            }
+            None => (
+                s.available.saturating_sub(head),
+                if head > 0 { format!(" (after the {} headroom you set)", fmt_gb(head as f64)) } else { String::new() },
+            ),
+        };
         if need > budget {
             return done(
                 false,
@@ -906,8 +950,10 @@ impl MemoryGuard {
         self.protected
             .iter()
             .map(|p| {
-                let busy = p.busy();
-                json!({"name": p.name(), "busy": busy, "last_error": p.last_error()})
+                let reason = p.busy();
+                let busy = if self.protected_refuse { reason.clone() } else { None };
+                let running = reason.map(|r| r.split("; Shuttrr waits").next().unwrap_or("").to_string());
+                json!({"name": p.name(), "busy": busy, "running": running, "last_error": p.last_error()})
             })
             .collect()
     }
@@ -986,7 +1032,49 @@ Swapouts:                                     0.
     }
 
     fn guard(p: FakeProbe, protected: Vec<Box<dyn Protected>>) -> MemoryGuard {
-        MemoryGuard { probe: Box::new(p), protected, headroom_bytes: 8 * GB, headroom_auto: false, swap_growth_bytes: 256 << 20, max_fraction: None }
+        MemoryGuard { probe: Box::new(p), protected, headroom_bytes: 8 * GB, headroom_auto: false, swap_growth_bytes: 256 << 20, max_fraction: None, protected_refuse: false, protected_margin_bytes: 2 * GB }
+    }
+
+    struct Running(&'static str);
+    impl Protected for Running {
+        fn name(&self) -> String {
+            "splash".into()
+        }
+        fn busy(&self) -> Option<String> {
+            Some(self.0.into())
+        }
+        fn last_error(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn protected_app_switches_to_careful_budget() {
+        let r = || -> Vec<Box<dyn Protected>> { vec![Box::new(Running("splash is using 29.0 GB of memory"))] };
+        let p = FakeProbe::new(64.0, 40.0);
+        p.set(|s| s.careful = Some(14 * GB));
+        let mut g = guard(p, r());
+        g.headroom_bytes = 0;
+        // careful 14 - margin 2 = 12 GB: a 6 GB job starts (the old rule refused it outright)
+        let d = g.check(6 * GB, "qwen");
+        assert!(d.ok, "{}", d.reason);
+        assert!(d.reason.contains("12.0 GB free") && d.reason.contains("splash is not using"), "{}", d.reason);
+        // a 13 GB job waits, although `available` (40 GB, counting the app's mapped files) would cover it
+        assert!(!g.check(13 * GB, "big").ok);
+        // the opt-in old rule still refuses whenever the app runs
+        g.protected_refuse = true;
+        let d = g.check(GB, "tiny");
+        assert!(!d.ok && d.reason.starts_with("splash is using"));
+        // without a running app the normal budget (available - headroom) applies
+        let p = FakeProbe::new(64.0, 40.0);
+        p.set(|s| s.careful = Some(3 * GB));
+        let mut g = guard(p, vec![]);
+        g.headroom_bytes = 0;
+        assert!(g.check(30 * GB, "x").ok);
+        // careful_from_vm: free + speculative + purgeable + inactive + half of the rest of `available`
+        let vm: HashMap<String, u64> = [("free", 4u64), ("speculative", 1), ("purgeable", 1), ("inactive", 6),
+                                        ("available", 20)].iter().map(|(k, v)| (k.to_string(), v * GB)).collect();
+        assert_eq!(careful_from_vm(&vm), Some(16 * GB));
     }
 
     #[test]
@@ -1121,7 +1209,8 @@ Swapouts:                                     0.
         let ps: PsRunner = Box::new(|| Ok(format!("  42 {} /opt/omlx/bin/omlx serve\n", 30 * 1024 * 1024)));
         let svc = ProcessRssService::new("omlx|splash", 20 * GB, Some(ps));
         assert_eq!(svc.name(), "processes matching 'omlx|splash'");
-        let g = guard(FakeProbe::new(64.0, 48.0), vec![Box::new(svc)]);
+        let mut g = guard(FakeProbe::new(64.0, 48.0), vec![Box::new(svc)]);
+        g.protected_refuse = true;                     // the opt-in pre-0.4.0 rule
         let d = g.check(1, "");
         assert!(!d.ok);
         assert_eq!(d.reason, "omlx is using 30.0 GB of memory (more than 20.0 GB); Shuttrr waits so it does not compete with it.");

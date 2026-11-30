@@ -35,9 +35,12 @@ one kind of content lives in optional add-ons that adapters read from `params`.
    shared with other tools on the machine.
 2. Never push the Mac into swap. Before every load and every job the MemoryGuard checks
    (a) the adapter's estimate fits in available memory (free + reclaimable, no reserve), (b) swap is not
-   growing, (c) memory pressure is normal, (d) no protected process (the user's chat model
-   on oMLX, port 8000) has a model loaded. If any fails the job waits (`waiting_memory`);
-   it is never started "hoping it fits". Shuttrr never unloads or changes anything in
+   growing, (c) memory pressure is not critical. While a protected app runs (the user's chat model on oMLX,
+   Splash or Strata: a process matching `protected_process_pattern` above `protected_process_min_gb`, or oMLX with
+   a model loaded), (a) uses the careful budget instead: free + speculative + purgeable + inactive pages plus only
+   half of the active file cache, minus `protected_margin_gb` (2 GB) for the app to grow. Since 0.4.0 a running app
+   no longer blocks every job by itself; `protected_refuse: true` brings that rule back. If any check fails the job
+   waits (`waiting_memory`); it is never started "hoping it fits". Shuttrr never unloads or changes anything in
    oMLX, Splash or Strata.
 3. Staged loading. Text encoder, then DiT, then VAE; each released when its stage ends
    unless the pool has room to keep it warm.

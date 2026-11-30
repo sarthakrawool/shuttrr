@@ -187,7 +187,8 @@ fn protected_service_busy_waits_and_is_only_read() {
     let body = Arc::new(Mutex::new(r#"{"models":[{"id":"qwen-72b","loaded":true}]}"#.to_string()));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let port = fake_omlx(body.clone(), seen.clone());
-    let d = Daemon::start(json!({"omlx_url": format!("http://127.0.0.1:{port}")}));
+    // the pre-0.4.0 rule, now opt-in: wait whenever the protected service has a model loaded
+    let d = Daemon::start(json!({"omlx_url": format!("http://127.0.0.1:{port}"), "protected_refuse": true}));
     let j = d.submit(json!({"model": "dummy", "params": {"steps": 1, "step_s": 0}}));
     let id = j["id"].as_str().unwrap();
     let w = d.wait_state(id, &["waiting_memory"], 10.0);
@@ -200,6 +201,30 @@ fn protected_service_busy_waits_and_is_only_read() {
     let seen = seen.lock().unwrap();
     assert!(!seen.is_empty());
     assert!(seen.iter().all(|l| l.starts_with("GET /v1/models")), "read-only: {seen:?}");
+}
+
+#[test]
+fn protected_app_running_admits_by_careful_free_memory() {
+    // 0.4.0 default: a loaded protected app does not block; the job runs when the careful budget (memory the app is
+    // not using, minus a 2 GB margin) covers it, and waits for memory when it does not
+    let body = Arc::new(Mutex::new(r#"{"models":[{"id":"inkling","loaded":true}]}"#.to_string()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let port = fake_omlx(body.clone(), seen.clone());
+    let d = Daemon::start(json!({"omlx_url": format!("http://127.0.0.1:{port}")}));
+    d.set_probe(json!({"total": 64 * GB, "available": 40 * GB, "careful": 12 * GB, "swap_used": 0}));
+    let j = d.submit(json!({"model": "dummy", "params": {"steps": 1, "step_s": 0}}));
+    d.wait_state(j["id"].as_str().unwrap(), &["done"], 10.0);
+    let s = d.get("/v1/system");
+    assert!(s["guard"]["protected"][0]["busy"].is_null(), "running, not blocking");
+    assert!(s["guard"]["protected"][0]["running"].as_str().unwrap().contains("inkling"));
+    // only 1.5 GB careful memory: below the 2 GB margin, so even a small job waits (memory, not "busy")
+    d.set_probe(json!({"total": 64 * GB, "available": 40 * GB, "careful": GB + GB / 2, "swap_used": 0}));
+    let j = d.submit(json!({"model": "dummy", "params": {"steps": 1, "step_s": 0}}));
+    let id = j["id"].as_str().unwrap();
+    let w = d.wait_state(id, &["waiting_memory"], 10.0);
+    assert!(w["message"].as_str().unwrap().contains("Not enough free memory"), "{}", w["message"]);
+    d.set_probe(json!({"total": 64 * GB, "available": 40 * GB, "careful": 12 * GB, "swap_used": 0}));
+    d.wait_state(id, &["done"], 10.0);
 }
 
 #[test]

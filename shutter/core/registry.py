@@ -26,6 +26,7 @@ BUILTIN_FAMILIES: dict[str, str] = {
     "z-image": "shutter.adapters.zimage:ZImageAdapter",
     "h3-image": "shutter.adapters.h3image:H3ImageAdapter",
     "fasth3": "shutter.adapters.fasth3:FastH3Adapter",
+    "qwen-image-edit": "shutter.adapters.qwenimage:QwenImageEditAdapter",
     "kandinsky-sr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",   # the 0.3.x PyTorch adapter's id, now MLX
     "kandinsky-isr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",
     "kandinsky-vsr": "shutter.adapters.kandinsky_vsr:KandinskyVSRAdapter",
