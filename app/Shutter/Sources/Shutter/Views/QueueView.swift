@@ -12,6 +12,14 @@ struct QueueView: View {
     let onNewJob: () -> Void
     let onShowAll: () -> Void
 
+    /// Testing: SHUTTER_TEST_OLDER=1 opens the page with older requests shown.
+    @State private var showOlder = ProcessInfo.processInfo.environment["SHUTTER_TEST_OLDER"] == "1"
+
+    /// Finished requests stay in the list for this long...
+    static let recentWindow: Double = 24 * 60 * 60
+    /// ...and the list never shows fewer finished ones than this (if there are that many).
+    static let recentMinimum = 20
+
     init(query: String, filter: QueueFilter, selectedJob: Binding<Job.ID?>,
          onNewJob: @escaping () -> Void, onShowAll: @escaping () -> Void) {
         self.query = query
@@ -49,9 +57,35 @@ struct QueueView: View {
         }
     }
 
-    private var visibleJobs: [Job] {
+    private var matchingJobs: [Job] {
         sortedJobs.filter { filter.includes($0.state) && QueueView.matches($0, query) }
     }
+
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// Live requests always show. Finished ones show if they ended in the last 24 h, and never fewer than
+    /// the newest 20. A search always looks through everything.
+    static func recent(_ jobs: [Job], now: Double = Date().timeIntervalSince1970) -> [Job] {
+        var finishedShown = 0
+        return jobs.filter { job in
+            if job.state.isLive { return true }
+            let ended = job.finishedAt ?? job.createdAt
+            if finishedShown < recentMinimum || ended >= now - recentWindow {
+                finishedShown += 1
+                return true
+            }
+            return false
+        }
+    }
+
+    private var recentJobs: [Job] { QueueView.recent(matchingJobs) }
+
+    private var visibleJobs: [Job] {
+        (searching || showOlder) ? matchingJobs : recentJobs
+    }
+
+    /// How many finished requests the recent view leaves out (0 while searching).
+    private var olderCount: Int { searching ? 0 : matchingJobs.count - recentJobs.count }
 
     var body: some View {
         ScrollView {
@@ -83,6 +117,8 @@ struct QueueView: View {
             .padding(.top, Theme.Space.s5)
             .padding(.bottom, Theme.Space.s6)
         }
+        // Testing: SHUTTER_TEST_SCROLL=bottom shows the end of the list (for screenshots).
+        .defaultScrollAnchor(ProcessInfo.processInfo.environment["SHUTTER_TEST_SCROLL"] == "bottom" ? .bottom : .top)
     }
 
     private var subtitle: String {
@@ -123,6 +159,28 @@ struct QueueView: View {
                     .contextMenu { JobMenu(job: job) { store.cancel(job) } }
                 }
             }
+            olderToggle
+        }
+    }
+}
+
+extension QueueView {
+    /// "Show 53 Older Requests" under the recent list, "Show Only Recent" once they are shown.
+    @ViewBuilder
+    fileprivate var olderToggle: some View {
+        if olderCount > 0 {
+            HStack(spacing: Theme.Space.s3) {
+                Button(showOlder ? "Show Only Recent" : (olderCount == 1 ? "Show 1 Older Request" : "Show \(olderCount) Older Requests")) {
+                    showOlder.toggle()
+                }
+                .buttonStyle(.kit(.line, small: true))
+                Text(showOlder ? "Showing all \(matchingJobs.count) requests." : "Finished more than a day ago.")
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.top, Theme.Space.s1)
         }
     }
 }
