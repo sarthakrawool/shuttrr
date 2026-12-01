@@ -68,3 +68,5 @@ portrait controls: `portrait` (offer the Portrait switch), `portrait_default`, `
 (off / full / detail), `preserve_face_default` ("off"), `portrait_preserve_face` (what the switch picks, "full"),
 `skin_strength_default` (0.6), `skin_strength_min` / `skin_strength_max`, `skin_lora_installed`. The app sends
 `params.preset` ("portrait" / "none"), `params.preserve_face` and, with the preset on, `params.skin_strength`.
+The Rust engine (shutterd) answers the same `GET /v1/models/<id>/request-options` for Qwen-Image-Edit models
+(`daemon/src/qwen.rs`; other models 404 there) and checks these params and the picture count (at most 3) at submit.

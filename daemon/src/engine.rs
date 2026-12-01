@@ -375,6 +375,12 @@ impl Engine {
             }
             resolved.insert(name, json!(ap.to_string_lossy()));
         }
+        // Qwen-Image-Edit: pictures (at most 3), preset, preserve_face, skin_strength, skin_lora; checked here,
+        // passed to the worker unchanged (src/qwen.rs, the adapter's own checks)
+        if crate::qwen::is_qwen(&self.cfg.models, &model) {
+            crate::qwen::validate(&params, &resolved).map_err(bad)?;
+            eprintln!("{}", crate::qwen::describe(&params, &resolved));
+        }
         for k in POS_INT_FIELDS {
             if let Some(n) = d.get(k).and_then(Value::as_i64) {
                 if n <= 0 {
@@ -598,6 +604,8 @@ impl Engine {
             "dummy" => ("video", false),
             "dummy-image" => ("image", false),
             "z-image" => ("image", true),
+            // picture models: their first output (before the worker has listed the models) is a .png, not .mp4
+            "h3-image" | "qwen-image-edit" => ("image", true),
             "longcat-avatar" => ("video", true),
             _ => ("", true),
         }

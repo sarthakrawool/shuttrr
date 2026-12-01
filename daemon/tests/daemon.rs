@@ -1221,3 +1221,45 @@ fn openai_images_generations_and_edits() {
     assert_eq!(st, 400);
     assert!(v["error"]["message"].as_str().unwrap().contains("data: URL"));
 }
+
+#[test]
+fn qwen_edit_request_options_validation_and_pass_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    let build = tmp.path().join("build");
+    std::fs::create_dir_all(build.join("lora")).unwrap();
+    let pics: Vec<String> = (0..4)
+        .map(|i| {
+            let p = tmp.path().join(format!("p{i}.png"));
+            std::fs::write(&p, b"x").unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let d = Daemon::start(json!({"models": {"qwen": {"adapter": "qwen-image-edit", "dir": build.to_string_lossy()}}}));
+    // the app's options: same shape as the Python engine; other models still 404
+    let o = d.get("/v1/models/qwen/request-options");
+    assert_eq!(o["portrait"], true);
+    assert_eq!(o["references"], 3);
+    assert_eq!(o["skin_strength_default"], 0.6);
+    let (st, _) = d.req("GET", "/v1/models/dummy/request-options", None);
+    assert_eq!(st, 404);
+    // refused at submit: bad preserve_face, no picture, 4 pictures
+    let (st, e) = d.post("/v1/jobs", json!({"model": "qwen", "inputs": {"image": pics[0]},
+                                             "params": {"preserve_face": "blurry"}}));
+    assert_eq!(st, 400, "{e}");
+    let (st, _) = d.post("/v1/jobs", json!({"model": "qwen", "prompt": "x"}));
+    assert_eq!(st, 400);
+    let (st, e) = d.post("/v1/jobs", json!({"model": "qwen", "inputs": {"image": pics[0], "image_2": pics[1],
+                                             "image_3": pics[2]}, "params": {"images": [pics[3]]}}));
+    assert_eq!(st, 400);
+    assert!(e.to_string().contains("at most 3"), "{e}");
+    // accepted: the options reach the worker unchanged
+    let params = json!({"preset": "portrait", "preserve_face": "full", "skin_strength": 0.6, "images": [pics[2]]});
+    let (st, j) = d.post("/v1/jobs", json!({"model": "qwen", "prompt": "x",
+                                             "inputs": {"image": pics[0], "image_2": pics[1]}, "params": params}));
+    assert_eq!(st, 201, "{j}");
+    let p = &j["request"]["params"];
+    for k in ["preset", "preserve_face", "skin_strength", "images"] {
+        assert_eq!(p[k], params[k], "{k}");
+    }
+    assert_eq!(j["request"]["inputs"]["image_2"], json!(pics[1]));
+}
