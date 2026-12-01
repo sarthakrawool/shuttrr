@@ -346,8 +346,6 @@ def _vsr_estimate(cfg: Config, model_id: str, body: dict[str, Any], total: int) 
                         "with the least memory plan.")
     if int(c.get("frames") or 0) > 121:
         warnings.append("The model was trained on 5 s clips; longer clips take longer and use more memory.")
-    if plan == "tight" and not s["bits_given"]:
-        warnings.append("This Mac runs the least memory plan: the upscaler model in 8-bit (near identical).")
     mins = max(1, round(t["seconds"] / 60))
     label = f"About {mins} min on this Mac (estimate)"
     fit = {"level": "recommended" if plan == "full" else "barely",
@@ -369,7 +367,8 @@ def _clip_dict(a: Any, req: Any, s: dict[str, Any], c: dict[str, Any], plan: Opt
         oh, ow = int(h * sc), int(w * sc)
     return {"width": w, "height": h, "frames": int(c.get("frames") or 0), "frames_used": F,
             "seconds": round(F / fps, 1) if fps else None, "fps": fps, "out_width": ow, "out_height": oh,
-            "plan": plan or "", "plan_label": PLAN_LABELS.get(plan or "", "")}
+            "plan": plan or "", "plan_label": (PLAN_LABELS.get(plan or "", "")
+                                               + (", model in 8-bit" if plan == "tight" and not s["bits_given"] else ""))}
 
 
 def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:
