@@ -319,13 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             engineFixInProgress = true
             Task { @MainActor in
                 if await EngineProbe.answers() {
-                    // Same version, other files (a local rebuild): never stop an engine that is already running.
-                    if plan == .refreshFiles {
-                        self.engineFixInProgress = false
-                        return
-                    }
-                    // An engine from the previous version may still be on the port (started by hand). Requests in
-                    // flight finish first; then it is stopped and replaced.
+                    // An engine from the previous version (or the same version with other files) may still be on
+                    // the port. Requests in flight finish first; then it is stopped and replaced.
                     await EngineIdle.waitUntilIdle()
                     EngineStopper.stopShuttrrEngine(onPortOf: APIClient.current().base, seconds: 5)
                 }

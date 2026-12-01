@@ -74,7 +74,7 @@ final class EngineUpgrader: ObservableObject {
     /// so a test build pointed at the user's engine replaced it. Now:
     /// - bundled newer than installed: upgrade (a running engine finishes its requests first);
     /// - same version, same files: nothing;
-    /// - same version, other files (a local rebuild): copy the files, but only when no engine is running;
+    /// - same version, other files (another build of that version): copy the files once the engine is idle;
     /// - bundled older than installed: nothing, never a downgrade.
     nonisolated static func plan(installed: String, bundled: String, filesMatch: () -> Bool) -> EngineUpgradePlan {
         let c = compare(bundled, installed)
