@@ -143,10 +143,13 @@ private extension View {
 }
 
 private struct QueueHeaderRow: View {
+    /// Wide enough for "Z-Image Turbo" over "Fast · Lowest memory" without cutting either.
+    static let modelColumn: CGFloat = 176
+
     var body: some View {
         HStack(spacing: 0) {
             Text("Request").column(nil)
-            Text("Model").column(Theme.Metric.colModel)
+            Text("Model").column(Self.modelColumn)
             Text("Status").column(Theme.Metric.colStatus)
             Text("Time").column(Theme.Metric.colTime, .trailing)
             Text("Peak").column(Theme.Metric.colPeak, .trailing)
@@ -172,7 +175,7 @@ private struct JobRow: View {
                 Text(middleTruncated(job.displayTitle, max: 90))
                     .font(job.hasPrompt ? Theme.Fonts.rowMedium : Theme.Fonts.mono)
                     .foregroundStyle(Theme.rowTitle(selected: selected))
-                Text(job.hasPrompt ? "\(job.id) · \(job.detailLine)" : job.detailLine)
+                Text(job.detailLine)
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.rowMeta(selected: selected))
                     .help(job.message)
@@ -182,7 +185,7 @@ private struct JobRow: View {
             .column(nil)
 
             VStack(alignment: .leading, spacing: 0) {
-                Text(job.request.model)
+                Text(store.models.first { $0.id == job.request.model }?.displayName ?? job.request.model)
                     .font(Theme.Fonts.row)
                     .foregroundStyle(Theme.rowTitle(selected: selected))
                 Text(store.modeText(for: job) ?? job.request.kindLabel)
@@ -191,7 +194,7 @@ private struct JobRow: View {
             }
             .lineLimit(1)
             .truncationMode(.middle)
-            .column(Theme.Metric.colModel)
+            .column(QueueHeaderRow.modelColumn)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Theme.Space.s2) {

@@ -65,7 +65,10 @@ struct NewJobSheet: View {
 
     private var editable: Bool { options?.editable == true }
     private var showsMemoryStep: Bool { options != nil && store.settings != nil }
-    private var showsAdvanced: Bool { editable || showsMemoryStep }
+    /// Every form has an Advanced section now: the main form keeps only what most requests need, and seed,
+    /// priority, negative prompt, texture, portrait detail, LoRA, upscale and memory step start at the recommended
+    /// values in there.
+    private var showsAdvanced: Bool { true }
 
     private struct EstimateKey: Equatable {
         var model: String
@@ -102,7 +105,7 @@ struct NewJobSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: Theme.Space.s1) {
                 Text("New request").font(Theme.Fonts.section).foregroundStyle(Theme.Palette.ink)
-                Text("Requests start when memory allows. Paths are files on this Mac.")
+                Text("Starts with the recommended settings for this Mac.")
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.Palette.muted)
             }
@@ -137,19 +140,6 @@ struct NewJobSheet: View {
                     }
                 }
 
-                HStack(alignment: .top, spacing: Theme.Space.s4) {
-                    LabeledField("Seed") {
-                        TextField("", value: $seed, format: .number.grouping(.never)).kitField()
-                    }
-                    LabeledField("Priority") {
-                        TextField("", value: $priority, format: .number.grouping(.never)).kitField()
-                    }
-                    if !editable {
-                        LabeledField("Duration (seconds)") {
-                            TextField("", text: $durationText, prompt: Text("Model default")).kitField()
-                        }
-                    }
-                }
                 }
 
                 if showsAdvanced { advanced }
@@ -174,14 +164,14 @@ struct NewJobSheet: View {
             Hairline()
 
             HStack(spacing: Theme.Space.s3) {
-                KeyHint(keys: ["esc"], label: "Cancel")
-                KeyHint(keys: ["⌘", "↩"], label: "Submit")
                 Spacer(minLength: Theme.Space.s3)
                 Button("Cancel") { dismiss() }
                     .buttonStyle(.kit(.line))
                     .keyboardShortcut(.cancelAction)
+                    .help("Close without sending (esc)")
                 Button("Send") { submit() }
                     .buttonStyle(.kit(.ink))
+                    .help("Send the request (⌘↩)")
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(model.isEmpty || submitting)
             }
@@ -219,17 +209,8 @@ struct NewJobSheet: View {
                     .kitField(height: nil)
                     .frame(minHeight: Theme.Metric.promptHeight, alignment: .top)
             }
-            HStack(alignment: .top, spacing: Theme.Space.s4) {
-                LabeledField("Reference voice (optional)") {
-                    PathField(path: $audioPath, placeholder: "~/Music/voice.wav", types: [.audio], title: "voice clip")
-                }
-                LabeledField("Takes") {
-                    Stepper(value: $takes, in: 1...8) {
-                        Text("\(takes)").monospacedDigit()
-                    }
-                    .help("Several takes of the same text with different seeds; pick the best one")
-                }
-                .frame(width: 120)
+            LabeledField("Reference voice (optional)") {
+                PathField(path: $audioPath, placeholder: "~/Music/voice.wav", types: [.audio], title: "voice clip")
             }
             if !audioPath.isEmpty {
                 LabeledField("What the clip says") {
@@ -246,13 +227,26 @@ struct NewJobSheet: View {
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.Palette.muted)
             }
+        }
+    }
+
+    private var voiceAdvanced: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            HStack(alignment: .top, spacing: Theme.Space.s4) {
+                LabeledField("Takes") {
+                    Stepper(value: $takes, in: 1...8) {
+                        Text("\(takes)").monospacedDigit()
+                    }
+                    .help("Several takes of the same text with different seeds; pick the best one")
+                    .frame(height: Theme.Metric.fieldHeight)
+                }
+                .frame(width: 120)
+                seedField.frame(width: 140)
+                Spacer(minLength: 0)
+            }
             Toggle("Split long text into short parts (steadier voice on long scripts)", isOn: $splitText)
                 .toggleStyle(.checkbox)
                 .font(Theme.Fonts.row)
-            LabeledField("Seed") {
-                TextField("", value: $seed, format: .number.grouping(.never)).kitField()
-            }
-            .frame(width: 160)
         }
     }
 
@@ -290,10 +284,20 @@ struct NewJobSheet: View {
                     .frame(height: Theme.Metric.fieldHeight)
                 }
                 .frame(width: 120)
-                LabeledField("Seed") {
-                    TextField("", value: $seed, format: .number.grouping(.never)).kitField()
+            }
+        }
+    }
+
+    /// Image settings most requests leave alone: seed, Cleaner texture, negative prompt, then the Portrait
+    /// detail (Preserve face, skin strength) on Qwen-Image-Edit.
+    private var imageAdvanced: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            HStack(alignment: .top, spacing: Theme.Space.s4) {
+                seedField.frame(width: 140)
+                LabeledField("Negative prompt (optional)") {
+                    TextField("", text: $negativePrompt, prompt: Text("Used only when guidance is above 1"))
+                        .kitField()
                 }
-                .frame(width: 140)
             }
             if options?.textureFix == true {
                 VStack(alignment: .leading, spacing: Theme.Space.s1) {
@@ -308,10 +312,13 @@ struct NewJobSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            LabeledField("Negative prompt (optional)") {
-                TextField("", text: $negativePrompt, prompt: Text("Used only when guidance is above 1"))
-                    .kitField()
-            }
+            portraitDetail
+        }
+    }
+
+    private var seedField: some View {
+        LabeledField("Seed") {
+            TextField("", value: $seed, format: .number.grouping(.never)).kitField()
         }
     }
 
@@ -362,6 +369,14 @@ struct NewJobSheet: View {
                         .foregroundStyle(Theme.Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+        }
+    }
+
+    /// Qwen-Image-Edit, in Advanced: Preserve face and the skin LoRA strength (the Portrait switch picks them).
+    @ViewBuilder
+    private var portraitDetail: some View {
+        if let o = options, o.portrait {
                 HStack(alignment: .top, spacing: Theme.Space.s4) {
                     LabeledField("Preserve face") {
                         KitSegmented(options: o.preserveFaceChoices.map { KitOption(value: $0.id, label: $0.label) },
@@ -384,7 +399,6 @@ struct NewJobSheet: View {
                         .help("How strongly the skin LoRA keeps real skin. Above about 1 the edit may only half happen.")
                     }
                 }
-            }
         }
     }
 
@@ -452,6 +466,12 @@ struct NewJobSheet: View {
                     .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
                     .help("The picture comes back that many times its size")
                 }
+            }
+        }
+    }
+
+    private var upscaleAdvanced: some View {
+            HStack(alignment: .top, spacing: Theme.Space.s4) {
                 LabeledField("Strength") {
                     Picker("Strength", selection: $creativity) {
                         Text("Default").tag(-1)
@@ -463,6 +483,21 @@ struct NewJobSheet: View {
                     .pickerStyle(.menu)
                     .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
                     .help("How much the model may invent. Default is the strength this factor is calibrated to.")
+                }
+            }
+    }
+
+    /// Seed, priority and (on engines without editable values) the duration of a video request.
+    private var videoAdvanced: some View {
+        HStack(alignment: .top, spacing: Theme.Space.s4) {
+            seedField
+            LabeledField("Priority") {
+                TextField("", value: $priority, format: .number.grouping(.never)).kitField()
+                    .help("Higher numbers start first when several requests wait")
+            }
+            if !editable {
+                LabeledField("Duration (seconds)") {
+                    TextField("", text: $durationText, prompt: Text("Model default")).kitField()
                 }
             }
         }
@@ -515,27 +550,104 @@ struct NewJobSheet: View {
             }
             if editable || estimate != nil { WarningLines(estimate: estimate) }
 
+            if !advancedOpen {
+                Text(recommendedSummary)
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            }
+
             if advancedOpen {
                 VStack(alignment: .leading, spacing: Theme.Space.s4) {
                     if editable, let options {
                         RequestValueFields(draft: $draft, options: options, estimate: estimate)
                     }
+                    if isVoice {
+                        voiceAdvanced
+                    } else if isUpscale {
+                        upscaleAdvanced
+                    } else if isVideoUpscale {
+                        EmptyView()
+                    } else if isImage {
+                        imageAdvanced
+                    } else {
+                        videoAdvanced
+                    }
                     loraFields
                     if offersUpscale { upscaleAfter }
                     if showsMemoryStep { memoryStep }
-                    if editable, let options {
-                        HStack {
-                            Spacer()
-                            Button("Reset to defaults") { draft = RequestDraft(options.defaults, image: options.isImage) }
-                                .buttonStyle(.kit(.line, small: true))
-                                .disabled(draft == RequestDraft(options.defaults, image: options.isImage))
-                                .help("Back to this model's defaults: \(options.defaults.summary)")
-                        }
+                    HStack {
+                        Spacer()
+                        Button("Back to Recommended") { resetToRecommended() }
+                            .buttonStyle(.kit(.line, small: true))
+                            .disabled(isRecommended)
+                            .help("Every setting back to what this Mac is recommended for this model")
                     }
                 }
                 .transition(.opacity)
             }
         }
+    }
+
+    /// The mode a request starts in: the model's recommended one, else the engine's setting.
+    private var recommendedModeValue: String {
+        if let r = options?.recommendedMode, !r.isEmpty { return r }
+        return store.settings?.mode ?? "fast"
+    }
+
+    private var modeLabel: String {
+        switch mode {
+        case "adaptive": return "Adaptive memory"
+        case "low_memory": return "Low memory"
+        default: return "Fast"
+        }
+    }
+
+    /// "Recommended for this Mac: 1024x1024 · 8 steps · Adaptive memory", or what was changed.
+    private var recommendedSummary: String {
+        var parts: [String] = []
+        if editable { parts.append(draft.values.summary) }
+        if showsMemoryStep { parts.append(modeLabel) }
+        let body = parts.filter { !$0.isEmpty }.joined(separator: " · ")
+        let lead = isRecommended ? "Recommended for this Mac" : "Changed from the recommended settings"
+        return body.isEmpty ? lead + "." : "\(lead): \(body)"
+    }
+
+    private var isRecommended: Bool {
+        if let options, editable, draft != RequestDraft(options.defaults, image: options.isImage) { return false }
+        if showsMemoryStep && mode != recommendedModeValue { return false }
+        if let o = options {
+            if o.textureFix && cleanTexture != o.textureFixDefault { return false }
+            if o.portrait {
+                let face = portrait ? o.portraitPreserveFace : o.preserveFaceDefault
+                if preserveFace != face || skinStrength != o.skinStrengthDefault { return false }
+            }
+        }
+        return seed == 42 && priority == 0 && negativePrompt.isEmpty && loraPath.isEmpty && creativity == -1
+            && afterUpscale == "off" && takes == 1 && splitText && durationText.isEmpty
+    }
+
+    private func resetToRecommended() {
+        if let o = options {
+            draft = RequestDraft(o.defaults, image: o.isImage)
+            cleanTexture = o.textureFixDefault
+            preserveFace = portrait ? o.portraitPreserveFace : o.preserveFaceDefault
+            skinStrength = o.skinStrengthDefault
+        }
+        adoptEngineMode()
+        mode = recommendedModeValue
+        modeTouched = false
+        seed = 42
+        priority = 0
+        negativePrompt = ""
+        loraPath = ""
+        loraStrength = 1.0
+        creativity = -1
+        afterUpscale = "off"
+        takes = 1
+        splitText = true
+        durationText = ""
     }
 
     /// An installed upscaler for what this model makes (task image-upscale / video-upscale).
@@ -574,7 +686,7 @@ struct NewJobSheet: View {
     @ViewBuilder
     private var memoryStep: some View {
         if let settings = store.settings {
-            LabeledField("Memory step (this request)") {
+            LabeledField("Memory") {
                 KitSegmented(options: modeOptions,
                              selection: Binding(get: { mode }, set: { mode = $0; modeTouched = true }))
                 if mode == "adaptive" {
