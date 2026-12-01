@@ -581,7 +581,9 @@ class VideoVAE(nn.Module):
             row = []
             for j_pos, j_len in zip(x_idx, x_len):
                 tile = x[:, :, i_pos : i_pos + i_len, j_pos : j_pos + j_len, :]
-                row.append(self.quant_conv(self.encoder(tile)))
+                out = self.quant_conv(self.encoder(tile))
+                mx.eval(out)       # one tile's activations at a time (same values; a lazy graph held them all)
+                row.append(out)
             rows.append(row)
 
         ratio = self.config.spatial_compression_ratio
@@ -670,13 +672,11 @@ class VideoVAE(nn.Module):
             tail = mx.broadcast_to(x[:, -1:], (x.shape[0], pad, *x.shape[2:]))
             x = mx.concatenate([x, tail], axis=1)
 
-        moments = mx.concatenate(
-            [
-                self._encode_clip(x[:, i * clip_length : (i + 1) * clip_length])
-                for i in range(x.shape[1] // clip_length)
-            ],
-            axis=1,
-        )
+        chunks = []
+        for i in range(x.shape[1] // clip_length):
+            chunks.append(self._encode_clip(x[:, i * clip_length : (i + 1) * clip_length]))
+            mx.eval(chunks[-1])    # one chunk at a time (same values)
+        moments = mx.concatenate(chunks, axis=1)
         if self.config.token_drop > 0:
             moments = moments[:, : -self.config.token_drop]
         return moments.transpose(0, 4, 1, 2, 3)

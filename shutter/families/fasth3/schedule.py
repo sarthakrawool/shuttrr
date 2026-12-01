@@ -55,6 +55,17 @@ class Schedule:
         self.sigmas = np.asarray(values, dtype=np.float32)
         self.timesteps = (np.float32(1.0) - self.sigmas[:-1]).astype(np.float32)
 
+    @classmethod
+    def from_sigmas(cls, sigmas) -> "Schedule":
+        """A ladder of already shifted sigmas falling to 0 (a PDD plan's node sigmas, pdd.Plan)."""
+        s = np.asarray(sigmas, dtype=np.float32)
+        if s.size < 2 or s[-1] != 0.0 or np.any(np.diff(s) >= 0):
+            raise ValueError("sigmas must fall strictly to 0")
+        self = cls.__new__(cls)
+        self.sigmas = s
+        self.timesteps = (np.float32(1.0) - s[:-1]).astype(np.float32)
+        return self
+
     def __len__(self) -> int:
         return len(self.timesteps)
 

@@ -46,6 +46,9 @@ class Config:
     norm_eps: float = 1e-5
     qk_norm_eps: float = 1e-5
     final_norm_eps: float = 1e-5
+    #: a PDD student (FastH3 Omni) widens both output projections to this many heads, one per interval of a fixed fine
+    #: time grid; a sampling step fuses one block of them (pdd.fuse_heads). 0 = an ordinary single-head model.
+    pdd_steps: int = 0
 
     @property
     def inner_dim(self) -> int:
@@ -314,8 +317,9 @@ class FastH3DiT(nn.Module):
         if build_blocks:
             self.transformer_blocks = [Block(cfg) for _ in range(cfg.num_layers)]
         self.norm_out = NormOut(cfg)
-        self.proj_out = nn.Linear(cfg.hidden_size, patch, bias=True)
-        self.audio_proj_out = nn.Linear(cfg.hidden_size, cfg.audio_in_channels, bias=True)
+        heads = max(1, int(cfg.pdd_steps or 0))
+        self.proj_out = nn.Linear(cfg.hidden_size, patch * heads, bias=True)
+        self.audio_proj_out = nn.Linear(cfg.hidden_size, cfg.audio_in_channels * heads, bias=True)
 
     def refine_text(self, text: mx.array) -> mx.array:
         """(1, L, 5120) encoder states -> (1, L, hidden) bfloat16 refined rows (step independent)."""
@@ -326,11 +330,12 @@ class FastH3DiT(nn.Module):
         return self.time_embedder(table, self.cfg.freq_dim)
 
     def forward(self, video: mx.array, audio: mx.array, text_rows: mx.array, temb: mx.array, plan_rows,
-                packed, rope, route=None, blocks=None) -> tuple[mx.array, mx.array]:
+                packed, rope, route=None, blocks=None, heads=None) -> tuple[mx.array, mx.array]:
         """Video and audio velocity. `video` (n_video, 96) rows (conditioning first), `audio` (n_audio, 32);
         `text_rows` the refined text (1, L, hidden); `plan_rows` (numpy) each row's index into the timestep table;
         `packed` the packing.Layout. `blocks` runs the stack: None = own blocks, else callable(x, temb, segs, rope,
-        route) -> x (the SSD streamed stack)."""
+        route) -> x (the SSD streamed stack). `heads`: a PDD student's fused output projections for this step,
+        ((video weight, bias), (audio weight, bias)) float32 (pdd.fuse_heads); None = the stored projections."""
         import numpy as np
         rows = packed.rows
         x = mx.zeros((1, rows, self.cfg.hidden_size), dtype=mx.bfloat16)
@@ -351,6 +356,9 @@ class FastH3DiT(nn.Module):
         h = self.norm_out.norm(x)
         h = mx.concatenate([h[:, a:b] * (1.0 + fm[r, hs:]) + fm[r, :hs] for a, b, r in fsegs], axis=1)
         h = h.astype(mx.float32)[0]
+        if heads is not None:
+            (wv, bv), (wa, ba) = heads
+            return h[packed.video_rows] @ wv.T + bv, h[packed.audio_rows] @ wa.T + ba
         return lin(self.proj_out, h[packed.video_rows]), lin(self.audio_proj_out, h[packed.audio_rows])
 
 

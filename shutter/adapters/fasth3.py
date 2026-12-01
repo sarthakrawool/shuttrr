@@ -46,12 +46,13 @@ ALLOWED_STEPS = range(1, 41)
 
 
 def stage_needs(width: int, height: int, frames: int, keyframes: int = 0, x2: bool = False,
-                layerwise: bool = False) -> P.StageNeeds:
-    """Working memory per stage (bytes): from the packed sequence length (measured constants, see REPORT.md)."""
+                layerwise: bool = False, ref_rows: int = 0, ref_text_rows: int = 0) -> P.StageNeeds:
+    """Working memory per stage (bytes): from the packed sequence length (measured constants, see REPORT.md).
+    `ref_rows` / `ref_text_rows`: rows FastH3 Omni's references add to the transformer / the prompt encoder."""
     from shutter.families.fasth3.pipeline import sequence_rows
-    rows = sequence_rows(width, height, frames, 300, keyframes)
+    rows = sequence_rows(width, height, frames, 300 + ref_text_rows, keyframes, ref_rows)
     denoise = int(1.2 * GB + rows * 240_000)
-    encode = int(1.0 * GB + (3.2 * GB if keyframes else 0))
+    encode = int(1.0 * GB + (3.2 * GB if keyframes else 0) + ((4.5 * GB + ref_text_rows * 60_000) if ref_rows else 0))
     up = 2 if x2 else 1
     pixels = frames * height * width * up * up * 3
     if layerwise:   # one ViT block at a time + every tile's tokens: measured 2.84 GB in all at 864x480x124
@@ -128,8 +129,32 @@ class FastH3Adapter(H3ImageAdapter):
                 self._parts = dict(DEFAULT_PARTS)
         return self._parts
 
+    def is_omni(self) -> bool:
+        """A FastH3 Omni build (Ref2VA contract): takes ordered picture / video / sound references."""
+        if getattr(self, "_omni", None) is None:
+            try:
+                import json
+                c = json.loads((self.model_dir / "fastvideo_inference.json").read_text())
+                self._omni = c.get("model_type") == "ref2va"
+            except Exception:
+                self._omni = False
+        return self._omni
+
+    def variant(self) -> str:
+        try:
+            import json
+            return json.loads((self.model_dir / "fasth3.json").read_text()).get("variant") or "fasth3-8-step-v2"
+        except Exception:
+            return "fasth3-8-step-v2"
+
     def describe(self) -> dict[str, Any]:
         d = super().describe()
+        if self.is_omni():
+            from shutter.families.fasth3.ref2va import LIMITS, MAX_REFERENCES
+            d.update(label="FastH3 Omni (MiniMax H3)", variant=self.variant(), task="ref2va",
+                     references={**LIMITS, "total": MAX_REFERENCES, "needs": "image or video"},
+                     licence="MiniMax H3 Community License Agreement", kind="video")
+            return d
         d.update(label="FastH3 (MiniMax H3)", variant="fasth3-8-step-v2", task="t2av", references=0,
                  licence="MiniMax H3 Community License Agreement", kind="video")
         return d
@@ -165,8 +190,15 @@ class FastH3Adapter(H3ImageAdapter):
         for x in (first, last):
             if x and not Path(x).expanduser().is_file():
                 raise ValueError(f"picture not found: {x}")
-        if any(k.startswith("ref_") for k in ins):
-            raise ValueError("FastH3 does not take reference pictures, videos or sounds (that is MiniMax H3 Ref2VA)")
+        from shutter.families.fasth3 import ref2va as R2
+        refs = R2.collect(ins, p)
+        ref_notes: list[str] = []
+        if self.is_omni():
+            if first or last:
+                raise ValueError("FastH3 Omni takes references instead of a first or last frame: use one or the other")
+            ref_notes = R2.validate(refs, probe=_truthy(p.get("probe_references", True)))
+        elif refs or any(k.startswith("ref_") for k in ins) or p.get("references"):
+            raise ValueError("this FastH3 model does not take reference pictures, videos or sounds: use FastH3 Omni")
         crop = None
         if p.get("crop"):
             try:
@@ -191,6 +223,11 @@ class FastH3Adapter(H3ImageAdapter):
                      steps=steps, first_frame=str(Path(first).expanduser()) if first else None,
                      last_frame=str(Path(last).expanduser()) if last else None, x2=x2, crop=crop, loras=loras,
                      dense=_truthy(p.get("dense", False)), vsa_impl=str(p.get("vsa_impl") or self._opt("vsa_impl", None) or "flash"))
+        if refs:
+            s.references = refs
+            s.reference_max_pixels = R2.max_pixels_of(p.get("reference_max_pixels",
+                                                            self._opt("reference_max_pixels", None)), w, h)
+            s.notes.extend(ref_notes)
         gs = request.guidance if request.guidance is not None else p.get("guidance")
         if gs and float(gs) > 1.0:
             s.notes.append("FastH3 runs without guidance: guidance setting not used")
@@ -213,7 +250,11 @@ class FastH3Adapter(H3ImageAdapter):
         p = request.params or {}
         lw = p.get("layerwise_decode", self._opt("layerwise_decode", None))
         layerwise = _layerwise_default() if lw is None else _truthy(lw)
-        needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2, layerwise)
+        rr = rt = 0
+        if s.references:
+            from shutter.families.fasth3.ref2va import estimate_rows
+            rr, rt = estimate_rows(s.references, s.frames, s.reference_max_pixels)
+        needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2, layerwise, rr, rt)
         ps = self.part_sizes()
         if layerwise:
             ps[2] = P.PartSize("vae", "decoder", LAYERWISE_PART)
@@ -343,7 +384,11 @@ class FastH3Adapter(H3ImageAdapter):
             pipe.adaptive_log = str(work / "adaptive.jsonl")
             if p.get("adaptive_pin") is not None:
                 pipe.adaptive_fixed = int(p["adaptive_pin"])
-            needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2)
+            rr = rt = 0
+            if s.references:
+                from shutter.families.fasth3.ref2va import estimate_rows
+                rr, rt = estimate_rows(s.references, s.frames, s.reference_max_pixels)
+            needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2, ref_rows=rr, ref_text_rows=rt)
             pipe.adaptive_pending = int(needs.denoise)
             pipe.adaptive_protected = _protected_running
         # Video decoder precision: float32 by default everywhere. bfloat16 (param/option decoder_precision "bf16")
@@ -374,12 +419,16 @@ class FastH3Adapter(H3ImageAdapter):
                   "efficiency": pick["choice"].efficiency, "rung": rid, "identical": True, "precision": pipe.stream_precision if rid.startswith("stream") or rid == "adaptive" else "8-bit",
                   "estimate_peak_bytes": pick["estimates"][rid].peak, "budget_bytes": pick["budget"],
                   "stages": meter.records, **summ, "size_key": f"{s.height}x{s.width}x{s.frames}",
-                  "variant": "fasth3-8-step-v2", "notes": s.notes, "x2": s.x2,
+                  "variant": self.variant(), "notes": s.notes, "x2": s.x2,
                   "keyframes": s.keyframes, "rows": res["rows"], "sparsity": res["sparsity"],
                   "encode_s": res.get("encode_s"), "load_s": res.get("load_s"), "decode_s": res.get("decode_s"),
                   "step_s": steps, "per_step_s": round(sorted(steps)[len(steps) // 2], 2) if steps else None}
         if pipe.stream_stats:
             result["stream"] = pipe.stream_stats
+        if s.references:
+            result["references"] = res.get("references")
+            result["reference_rows"] = res.get("reference_rows")
+            result["reference_max_pixels"] = s.reference_max_pixels
         if rid == "adaptive":
             result["adaptive"] = pipe.adaptive_summary
             result["step_pinned"] = res.get("step_pinned")

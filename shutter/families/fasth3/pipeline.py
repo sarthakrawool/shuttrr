@@ -72,9 +72,11 @@ def audio_latents(frames: int) -> int:
     return round(frames / FPS * AUDIO_LATENTS_PER_SECOND)
 
 
-def sequence_rows(width: int, height: int, frames: int, text: int = 300, keyframes: int = 0) -> int:
+def sequence_rows(width: int, height: int, frames: int, text: int = 300, keyframes: int = 0,
+                  extra: int = 0) -> int:
+    """Rows of the packed sequence; `extra` = reference rows (FastH3 Omni) beyond the text estimate."""
     per = (height // 32) * (width // 32)
-    return text + keyframes * per + 2 * audio_latents(frames) + latent_frames(frames) * per
+    return text + keyframes * per + 2 * audio_latents(frames) + latent_frames(frames) * per + int(extra)
 
 
 @dataclass
@@ -93,6 +95,8 @@ class Settings:
     dense: bool = False
     vsa_impl: str = "flash"
     notes: list[str] = field(default_factory=list)
+    references: list = field(default_factory=list)       # ref2va.Ref, in order (FastH3 Omni)
+    reference_max_pixels: Optional[int] = None           # ref2va.max_pixels_of; None = the trained sizes
 
     @property
     def keyframes(self) -> list[str]:
@@ -184,6 +188,10 @@ def load_video_vae(folder: Path):
                 mx.eval(t)
         weights[key] = t
     model.update(tree_unflatten(list(weights.items())), strict=False)
+    # only the encoder half is used: drop the decoder before anything evaluates its (random, 9 GB float32) init
+    import mlx.nn as nn
+    model.decoder = nn.Module()
+    model.post_quant_conv = nn.Module()
     mx.eval(model.parameters())
     return model
 
@@ -570,20 +578,26 @@ class FastH3Pipeline:
 
     lora_hook = None          # set by the adapter: (shell, block index, local tensors) -> local tensors
 
-    # ---- the request
-    def generate(self, s: Settings, rung: str, out_path: Path) -> dict[str, Any]:
+    # ---- encode + layout + noise + schedule
+    def _schedules(self, s: Settings, pdd_plan):
+        from shutter.families.fasth3.schedule import Schedule
+        if pdd_plan is not None:
+            if s.steps and s.steps != pdd_plan.steps:
+                s.notes.append(f"FastH3 Omni runs exactly {pdd_plan.steps} steps (one per trained block): "
+                               f"{s.steps} not used")
+            s.steps = pdd_plan.steps
+            return Schedule.from_sigmas(pdd_plan.sigmas["video"]), Schedule.from_sigmas(pdd_plan.sigmas["audio"])
+        nodes = tuple(n / 1000.0 for n in self.contract["dmd_denoising_steps"])
+        if s.steps and s.steps != len(nodes):
+            nodes = tuple(nodes[0] * (1 - i / s.steps) for i in range(s.steps))
+            s.notes.append(f"FastH3 resampled to {s.steps} forwards (trained for {len(self.contract['dmd_denoising_steps'])})")
+        return (Schedule(float(self.contract.get("video_scheduler_shift", 10.0)), 0, nodes=nodes),
+                Schedule(float(self.contract.get("audio_scheduler_shift", 3.0)), 0, nodes=nodes))
+
+    def _prepare_plain(self, s: Settings, lf: int, lh: int, lw: int, al: int, t0: float, pdd_plan=None):
+        """Text (or first / last frame) to video: TensorFold's sampler order."""
         import mlx.core as mx
         from shutter.families.fasth3 import packing as PK
-        from shutter.families.fasth3.model import Router, rotary_tables
-        from shutter.families.fasth3.schedule import Schedule
-        s = align(s)
-        lf = latent_frames(s.frames)
-        lh, lw = s.height // VAE_SPATIAL, s.width // VAE_SPATIAL
-        al = audio_latents(s.frames)
-        t0 = time.time()
-
-        # -- encode
-        self.meter.mark("encode")
         kimgs = []
         if s.first_frame:
             kimgs.append(prepare_keyframe(s.first_frame, s.width, s.height, stretch=True))
@@ -606,8 +620,6 @@ class FastH3Pipeline:
         mx.clear_cache()
         self.timings["encode_s"] = round(time.time() - t0, 1)
         self.check()
-
-        # -- layout, noise, schedule (TensorFold's sampler order)
         packed = PK.layout(tags, lf, lh, lw, al, self.cfg.patch_size, tuple(s.keyframes))
         held = packed.condition_video_rows
         mx.random.seed(int(s.seed))
@@ -619,21 +631,117 @@ class FastH3Pipeline:
         video = mx.random.normal((1, self.cfg.in_channels, lf, lh, lw))
         audio = mx.random.normal((al * PK.AUDIO_CHANNELS, self.cfg.audio_in_channels)).astype(mx.float32)
         video = PK.patchify(video.astype(mx.float32), self.cfg.patch_size)
+        vs, aus = self._schedules(s, pdd_plan)
+        if pdd_plan is not None:
+            video, audio = video * float(pdd_plan.sigmas["video"][0]), audio * float(pdd_plan.sigmas["audio"][0])
         if condition is not None:
             video = mx.concatenate([condition, video])
-        nodes = tuple(n / 1000.0 for n in self.contract["dmd_denoising_steps"])
-        if s.steps and s.steps != len(nodes):
-            nodes = tuple(nodes[0] * (1 - i / s.steps) for i in range(s.steps))
-            s.notes.append(f"FastH3 resampled to {s.steps} forwards (trained for {len(self.contract['dmd_denoising_steps'])})")
-        vs = Schedule(float(self.contract.get("video_scheduler_shift", 10.0)), 0, nodes=nodes)
-        aus = Schedule(float(self.contract.get("audio_scheduler_shift", 3.0)), 0, nodes=nodes)
+        return text, packed, video, audio, held, 0, vs, aus
+
+    def _prepare_references(self, s: Settings, lf: int, lh: int, lw: int, al: int, t0: float, pdd_plan=None):
+        """FastH3 Omni (Ref2VA): ordered references -> presentation, conditioning rows, the reference layout."""
+        import mlx.core as mx
+        from shutter.families.fasth3 import packing as PK
+        from shutter.families.fasth3 import ref2va as R2
+        if s.first_frame or s.last_frame:
+            raise ValueError("FastH3 Omni takes references instead of a first or last frame: use one or the other")
+        if not (self.dir / "vision").is_dir():
+            raise RuntimeError("this FastH3 build has no vision/ folder: references need the picture reader")
+        self.report(0.0, "reading the references")
+        prepared = R2.prepare(s.references, s.frames, s.reference_max_pixels)
+        self.timings["references"] = [
+            {"kind": p.kind, **({"size": f"{p.image.size[0]}x{p.image.size[1]}"} if p.image is not None else {}),
+             **({"frames": int(p.frames.shape[0]), "size": f"{p.frames.shape[2]}x{p.frames.shape[1]}"}
+                if p.frames is not None else {}),
+             **({"audio_s": round(p.audio.shape[1] / R2.AUDIO_RATE, 2)} if p.has_audio else {})} for p in prepared]
+        self.check()
+        text_side = _TextSide(self.dir, self.check, self.report)
+        text, truncated, tags = R2.encode_prompt(text_side, s.prompt, prepared)
+        del text_side
+        if truncated:
+            s.notes.append("the prompt was longer than 1024 tokens: the end was cut off")
+        self.report(0.04, "encoding the references")
+        enc = R2.encode_conditions(self.dir, prepared, self.cfg.patch_size, self.check)
+        del prepared
+        gc.collect()
+        mx.clear_cache()
+        self.timings["encode_s"] = round(time.time() - t0, 1)
+        self.check()
+        packed = PK.reference_layout(tags, enc.geometry, lf, lh, lw, al, self.cfg.patch_size)
+        held, held_audio = packed.condition_video_rows, packed.condition_audio_rows
+        self.timings["reference_rows"] = {"video": int(held), "audio": int(held_audio), "text": len(tags),
+                                          "total": int(packed.rows)}
+        mx.random.seed(int(s.seed))
+        lvl = float(np.float32(PK.KEYFRAME_NOISE))
+        rest = float(np.float32(1.0) - np.float32(PK.KEYFRAME_NOISE))
+        conds = []
+        for lat in enc.visual:                       # one draw per condition, in packed order, before the target
+            noise = mx.random.normal(lat.shape).astype(mx.float32)
+            conds.append(PK.patchify(lvl * lat.astype(mx.float32) + rest * noise, self.cfg.patch_size))
+        video = mx.random.normal((1, self.cfg.in_channels, lf, lh, lw))
+        audio = mx.random.normal((al * PK.AUDIO_CHANNELS, self.cfg.audio_in_channels)).astype(mx.float32)
+        video = PK.patchify(video.astype(mx.float32), self.cfg.patch_size)
+        vs, aus = self._schedules(s, pdd_plan)
+        if pdd_plan is not None:
+            video, audio = video * float(pdd_plan.sigmas["video"][0]), audio * float(pdd_plan.sigmas["audio"][0])
+        if conds:
+            video = mx.concatenate([*conds, video])
+        if enc.audio:
+            audio = mx.concatenate([*[a.astype(mx.float32) for a in enc.audio], audio])
+        if int(video.shape[0]) != int(packed.video_rows.shape[0]) or int(audio.shape[0]) != int(packed.audio_rows.shape[0]):
+            raise RuntimeError(f"reference rows do not match the layout: video {video.shape[0]} vs "
+                               f"{packed.video_rows.shape[0]}, audio {audio.shape[0]} vs {packed.audio_rows.shape[0]}")
+        return text, packed, video, audio, held, held_audio, vs, aus
+
+    def _pdd_heads(self, dit, plan, k: int):
+        """The step's fused output projections of a PDD student (pdd.fuse_heads)."""
+        import mlx.core as mx
+        from shutter.families.fasth3.pdd import fuse_heads
+        a, b = plan.block(k)
+        grid = int(plan.indices[-1])
+        wv, bv = fuse_heads(dit.proj_out.weight, dit.proj_out.bias, grid, a, b, plan.weights["video"])
+        wa, ba = fuse_heads(dit.audio_proj_out.weight, dit.audio_proj_out.bias, grid, a, b, plan.weights["audio"])
+        mx.eval(wv, bv, wa, ba)
+        return (wv, bv), (wa, ba)
+
+    # ---- the request
+    def generate(self, s: Settings, rung: str, out_path: Path) -> dict[str, Any]:
+        import mlx.core as mx
+        from shutter.families.fasth3 import packing as PK
+        from shutter.families.fasth3.model import Router, rotary_tables
+        from shutter.families.fasth3.schedule import Schedule
+        s = align(s)
+        lf = latent_frames(s.frames)
+        lh, lw = s.height // VAE_SPATIAL, s.width // VAE_SPATIAL
+        al = audio_latents(s.frames)
+        t0 = time.time()
+
+        # -- encode
+        self.meter.mark("encode")
+        plan = None
+        from shutter.families.fasth3 import pdd as PDD
+        pdd_plan = PDD.plan_from_contract(self.contract)
+        if s.references:
+            text, packed, video, audio, held, held_audio, vs, aus = self._prepare_references(s, lf, lh, lw, al, t0,
+                                                                                              pdd_plan)
+        else:
+            if self.contract.get("model_type") == "ref2va":
+                raise ValueError("FastH3 Omni needs at least one reference picture or video")
+            text, packed, video, audio, held, held_audio, vs, aus = self._prepare_plain(s, lf, lh, lw, al, t0, pdd_plan)
         table, plan = PK.timestep_plan(packed, vs.timesteps, aus.timesteps)
         plan_np = [np.asarray(p.tolist()) for p in plan]
         rope = rotary_tables(self.cfg, packed.position_ids)
         mx.eval(video, audio, *rope)
         sparse = 0.0 if s.dense or self.contract.get("attention_backend") != "VIDEO_SPARSE_ATTN_H3" else \
             float(self.contract.get("vsa_sparsity", 0.0))
-        router = Router(sparse, int(self.contract.get("vsa_tile_size", 64)), s.vsa_impl) if sparse > 0 else None
+        router = None
+        if sparse > 0 and s.references:
+            from shutter.families.fasth3.ref2va import RefRouter
+            keep = self.contract.get("vsa_ref_keep_rate") if self.contract.get("vsa_ref_policy") else None
+            router = RefRouter(sparse, int(self.contract.get("vsa_tile_size", 128)), keep,
+                               s.vsa_impl if s.vsa_impl in ("reference", "simd", "sdpa") else "auto")
+        elif sparse > 0:
+            router = Router(sparse, int(self.contract.get("vsa_tile_size", 64)), s.vsa_impl)
         if router is not None:
             router.prepare(packed, lf, lh, lw, self.cfg.patch_size)
 
@@ -659,10 +767,13 @@ class FastH3Pipeline:
                 self.check()
                 self.meter.mark(f"denoise:{k}")
                 ts = time.time()
-                v_out, a_out = dit.forward(video, audio, text_rows, temb, plan_np[k], packed, rope, router, blocks)
+                heads = self._pdd_heads(dit, pdd_plan, k) if pdd_plan is not None else None
+                v_out, a_out = dit.forward(video, audio, text_rows, temb, plan_np[k], packed, rope, router, blocks,
+                                           heads=heads)
                 stepped = vs.step(k, v_out[held:], video[held:])
                 video = mx.concatenate([video[:held], stepped]) if held else stepped
-                audio = aus.step(k, a_out, audio)
+                astep = aus.step(k, a_out[held_audio:], audio[held_audio:])
+                audio = mx.concatenate([audio[:held_audio], astep]) if held_audio else astep
                 mx.eval(video, audio)
                 step_s.append(time.time() - ts)
                 if hasattr(blocks, "controller"):
@@ -700,7 +811,8 @@ class FastH3Pipeline:
         lat = PK.unpatchify(video[held:], lf, lh, lw, self.cfg.in_channels, self.cfg.patch_size)
         if self.save_latents:
             mx.eval(lat, audio)
-            np.savez(self.save_latents, video=np.array(lat.astype(mx.float32)), audio=np.array(audio.astype(mx.float32)))
+            np.savez(self.save_latents, video=np.array(lat.astype(mx.float32)),
+                     audio=np.array(audio[held_audio:].astype(mx.float32)))
         self.check()
         # clip by clip (same frames, bit for bit): the decode never holds the whole clip's float32 pixels at once
         chunked = self.chunked_decode if self.chunked_decode is not None else True
@@ -723,7 +835,7 @@ class FastH3Pipeline:
         self.report(0.96, "decoding the sound")
         avae = load_audio_vae(self.dir / "audio_vae")
         acfg = avae.config
-        au = PK.unpack_audio(audio, al)
+        au = PK.unpack_audio(audio[held_audio:], al)
         amean = mx.array(np.array(acfg.latents_mean, np.float32)).reshape(1, -1, 1)
         astd = mx.array(np.array(acfg.latents_std, np.float32)).reshape(1, -1, 1)
         wave_lr = self._unclipped(avae, (au * astd + amean).astype(mx.float32))
