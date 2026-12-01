@@ -83,9 +83,9 @@ LAYERWISE_PART = int(0.35 * GB)   # what stays of the decoder then: one block (0
 def _layerwise_default() -> bool:
     """The pipeline's default: batch-1 decode (Macs under 40 GB) reads the decoder block by block."""
     try:
-        import os as _os
-        ram = _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")
-    except (ValueError, OSError, AttributeError):
+        from shutter.core.catalog import total_memory   # follows SHUTTER_TEST_TOTAL_GB like the catalog
+        ram = total_memory()
+    except Exception:
         return False
     return 0 < ram < LAYERWISE_BYTES
 

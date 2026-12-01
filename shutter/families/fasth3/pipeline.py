@@ -686,9 +686,9 @@ class FastH3Pipeline:
         batch = self.decode_batch
         if not batch:   # by Mac size, not live memory, so a Mac always gives the same frames: batch 1 saves 1.1 GB
             try:        # (native) / 4.7 GB (x2) at 864x480x124 and differs from batch 4 by at most 1/255
-                import os as _os
-                ram = _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")
-            except (ValueError, OSError, AttributeError):
+                from shutter.core.catalog import total_memory   # follows SHUTTER_TEST_TOTAL_GB like the catalog
+                ram = total_memory()
+            except Exception:
                 ram = 0
             batch = 1 if 0 < ram < 40 * GB else 4
         self.timings["decode_batch"] = batch

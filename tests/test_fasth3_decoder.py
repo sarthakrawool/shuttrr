@@ -62,3 +62,11 @@ def test_layerwise_streams_blocks_from_the_file(tmp_path):
     assert np.array_equal(got, ref)
     # every block's weights were dropped after use
     assert all(v.size == 0 for k, v in tree_flatten(dec.parameters()) if k.startswith("decoder.transformer_blocks."))
+
+
+def test_layerwise_default_follows_mac_size(monkeypatch):
+    from shutter.adapters import fasth3 as A
+    monkeypatch.setenv("SHUTTER_TEST_TOTAL_GB", "16")
+    assert A._layerwise_default()
+    monkeypatch.setenv("SHUTTER_TEST_TOTAL_GB", "64")
+    assert not A._layerwise_default()
