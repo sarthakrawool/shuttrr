@@ -60,7 +60,8 @@ struct DashboardView: View {
     } ?? .models
     @State private var query = ""
     @State private var filter: QueueFilter = .all
-    @State private var selectedJob: Job.ID?
+    /// Testing: SHUTTER_TEST_SELECT=<request id> opens with that request selected (its prompt panel open).
+    @State private var selectedJob: Job.ID? = ProcessInfo.processInfo.environment["SHUTTER_TEST_SELECT"]
     @State private var showingNewJob = false
     @State private var newJobModel: String?
     @FocusState private var searchFocused: Bool

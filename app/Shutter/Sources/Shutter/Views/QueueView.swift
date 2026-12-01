@@ -88,6 +88,7 @@ struct QueueView: View {
     private var olderCount: Int { searching ? 0 : matchingJobs.count - recentJobs.count }
 
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.s5) {
                 HStack(alignment: .center, spacing: Theme.Space.s4) {
@@ -119,6 +120,13 @@ struct QueueView: View {
         }
         // Testing: SHUTTER_TEST_SCROLL=bottom shows the end of the list (for screenshots).
         .defaultScrollAnchor(ProcessInfo.processInfo.environment["SHUTTER_TEST_SCROLL"] == "bottom" ? .bottom : .top)
+        // Testing: SHUTTER_TEST_SELECT=<id> also scrolls that request into view.
+        .task(id: visibleJobs.count) {
+            guard let id = ProcessInfo.processInfo.environment["SHUTTER_TEST_SELECT"],
+                  visibleJobs.contains(where: { $0.id == id }) else { return }
+            proxy.scrollTo(id, anchor: .center)
+        }
+        }
     }
 
     private var subtitle: String {
@@ -157,6 +165,9 @@ struct QueueView: View {
                         selectedJob = (selectedJob == job.id) ? nil : job.id
                     }
                     .contextMenu { JobMenu(job: job) { store.cancel(job) } }
+                    if selectedJob == job.id && job.hasPrompt {
+                        PromptDetail(job: job)
+                    }
                 }
             }
             olderToggle
@@ -233,6 +244,7 @@ private struct JobRow: View {
                 Text(middleTruncated(job.displayTitle, max: 90))
                     .font(job.hasPrompt ? Theme.Fonts.rowMedium : Theme.Fonts.mono)
                     .foregroundStyle(Theme.rowTitle(selected: selected))
+                    .help(job.hasPrompt ? job.request.prompt : "")
                 Text(job.detailLine)
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.rowMeta(selected: selected))
@@ -351,6 +363,9 @@ private struct JobMenu: View {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             }
         }
+        if job.hasPrompt {
+            Button("Copy Prompt") { copyToPasteboard(job.request.prompt) }
+        }
         Button("Copy Request ID") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(job.id, forType: .string)
@@ -365,5 +380,55 @@ private struct JobMenu: View {
             Divider()
             Button("Cancel Request", action: onCancel)
         }
+    }
+}
+
+private func copyToPasteboard(_ text: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+}
+
+/// Opens under the selected row: the whole prompt (selectable), the negative prompt if any,
+/// the seed, and a Copy Prompt button.
+private struct PromptDetail: View {
+    let job: Job
+
+    /// The seed the request ran with: params override the request's default.
+    private var seed: Int {
+        if case .number(let n)? = job.request.params["seed"] { return Int(n) }
+        return job.request.seed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s2) {
+            Text(job.request.prompt)
+                .font(Theme.Fonts.row)
+                .foregroundStyle(Theme.Palette.ink)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            let negative = job.request.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !negative.isEmpty {
+                (Text("Negative: ").foregroundStyle(Theme.Palette.muted) + Text(negative).foregroundStyle(Theme.Palette.ink2))
+                    .font(Theme.Fonts.meta)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: Theme.Space.s3) {
+                Text("Seed \(seed)")
+                    .font(Theme.Fonts.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.Palette.muted)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                Button("Copy Prompt") { copyToPasteboard(job.request.prompt) }
+                    .buttonStyle(.kit(.line, small: true))
+            }
+        }
+        .padding(.horizontal, Theme.Space.s3)
+        .padding(.vertical, Theme.Space.s3)
+        .background(Theme.Palette.fill.opacity(0.5))
+        .overlay(alignment: .bottom) { Hairline() }
     }
 }
