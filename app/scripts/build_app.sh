@@ -128,14 +128,52 @@ codesign --force --deep -s - "$APP"
 codesign --verify --verbose=1 "$APP" || true
 
 if (( MAKE_DMG )); then
+    # Branded installer window; layout (bounds, icon spots) in app/Resources/dmg/README.md.
     DMG="$BUILD_DIR/Shuttrr.dmg"
+    BG="$APP_ROOT/Resources/dmg/background.tiff"
+    VOL="/Volumes/Shuttrr"
+    [[ -f "$BG" ]] || { echo "error: missing $BG (see app/Resources/dmg/README.md)" >&2; exit 1; }
+    [[ -e "$VOL" ]] && { echo "error: $VOL is already mounted; eject it first" >&2; exit 1; }
     echo "==> making $DMG"
     STAGE="$(mktemp -d "${TMPDIR:-/tmp}/shuttrr-dmg.XXXXXX")"
+    RW="$STAGE.rw.dmg"
     cp -R "$APP" "$STAGE/Shuttrr.app"
     ln -s /Applications "$STAGE/Applications"
-    rm -f "$DMG"
-    hdiutil create -volname Shuttrr -srcfolder "$STAGE" -ov -format UDZO "$DMG"
-    rm -rf "$STAGE"
+    mkdir "$STAGE/.background"
+    cp "$BG" "$STAGE/.background/background.tiff"
+    rm -f "$DMG" "$RW"
+    hdiutil create -volname Shuttrr -srcfolder "$STAGE" -fs HFS+ -format UDRW -ov "$RW"
+    hdiutil attach "$RW" -readwrite -noverify -noautoopen >/dev/null
+    [[ -d "$VOL" ]] || { echo "error: image did not mount at $VOL" >&2; exit 1; }
+    # Finder writes the window layout into the volume's .DS_Store (needs Automation permission for Finder).
+    osascript <<'OSA'
+tell application "Finder"
+    tell disk "Shuttrr"
+        open
+        set current view of container window to icon view
+        set toolbar visible of container window to false
+        set statusbar visible of container window to false
+        set the bounds of container window to {200, 120, 860, 572}
+        set opts to the icon view options of container window
+        set arrangement of opts to not arranged
+        set icon size of opts to 128
+        set text size of opts to 13
+        set background picture of opts to file ".background:background.tiff"
+        set position of item "Shuttrr.app" of container window to {170, 200}
+        set position of item "Applications" of container window to {490, 200}
+        update without registering applications
+        delay 2
+        close
+    end tell
+end tell
+OSA
+    # Finder writes .DS_Store a little after close; wait for the new window size before detaching.
+    for _ in $(seq 1 30); do grep -aq '{660, 452}' "$VOL/.DS_Store" 2>/dev/null && break; sleep 0.5; done
+    grep -aq '{660, 452}' "$VOL/.DS_Store" 2>/dev/null || echo "warning: Finder did not save the window layout" >&2
+    sync
+    hdiutil detach "$VOL" >/dev/null || hdiutil detach "$VOL" -force >/dev/null
+    hdiutil convert "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG"
+    rm -rf "$STAGE" "$RW"
 fi
 
 echo "==> done: $APP"
