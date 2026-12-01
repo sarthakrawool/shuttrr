@@ -37,6 +37,9 @@ struct NewJobSheet: View {
     /// Reference pictures for models that read them (MiniMax-H3-Image), referred to as <Picture 1>, <Picture 2>, …
     @State private var refPaths: [String] = ["", "", ""]
     @State private var cleanTexture = true
+    /// FastH3 face fix: on (recommended, 1 step) / strong (2 steps) / off.
+    @State private var faceFixOn = true
+    @State private var faceFixStrong = false
     // Qwen-Image-Edit: Portrait preset (skin LoRA + Preserve face), Preserve face, skin LoRA strength
     @State private var portrait = false
     @State private var preserveFace = "off"
@@ -145,6 +148,19 @@ struct NewJobSheet: View {
                     }
                 }
 
+                if options?.faceFix == true {
+                    VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                        Toggle("Face fix (recommended)", isOn: $faceFixOn)
+                            .help("Re-draws a small face at a bigger size and puts it back: clearer eyes and teeth.")
+                        Text(faceFixOn
+                             ? "Clearer eyes and teeth when the face is small in the frame. "
+                               + (options?.faceFixNote ?? "") + " Skipped when there is no face or it is already large."
+                             : "The face as FastH3 draws it.")
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(Theme.Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 }
 
                 if showsAdvanced { advanced }
@@ -712,6 +728,7 @@ struct NewJobSheet: View {
                     loraFields
                     if isVideoUpscale { videoUpscaleAdvanced }
                     if offersUpscale || videoUpscaleMissing { upscaleAfter }
+                    if options?.faceFix == true && faceFixOn { faceFixStrength }
                     if showsMemoryStep { memoryStep }
                     HStack {
                         Spacer()
@@ -755,6 +772,9 @@ struct NewJobSheet: View {
         if showsMemoryStep && mode != recommendedModeValue { return false }
         if let o = options {
             if o.textureFix && cleanTexture != o.textureFixDefault { return false }
+            if o.faceFix && (faceFixOn != (o.faceFixDefault != "off") || faceFixStrong != (o.faceFixDefault == "strong")) {
+                return false
+            }
             if o.portrait {
                 let face = portrait ? o.portraitPreserveFace : o.preserveFaceDefault
                 if preserveFace != face || skinStrength != o.skinStrengthDefault { return false }
@@ -769,6 +789,8 @@ struct NewJobSheet: View {
         if let o = options {
             draft = RequestDraft(o.defaults, image: o.isImage)
             cleanTexture = o.textureFixDefault
+            faceFixOn = o.faceFixDefault != "off"
+            faceFixStrong = o.faceFixDefault == "strong"
             preserveFace = portrait ? o.portraitPreserveFace : o.preserveFaceDefault
             skinStrength = o.skinStrengthDefault
         }
@@ -789,6 +811,21 @@ struct NewJobSheet: View {
         vsrDecode = "canvas"
         vsrAttention = "dense"
         vsrPrecision = "auto"
+    }
+
+    private static let faceFixChoices = [KitOption(value: false, label: "Normal (recommended)"),
+                                         KitOption(value: true, label: "Stronger")]
+
+    /// FastH3 face fix strength: 1 refine step (keeps the person's look) or 2 (sharper, can add make-up).
+    private var faceFixStrength: some View {
+        LabeledField("Face fix strength") {
+            KitSegmented(options: Self.faceFixChoices, selection: $faceFixStrong)
+            Text(faceFixStrong ? "Two steps: sharper, but the face can change a little (more make-up, more contrast)."
+                 : "One step: clearer eyes and teeth, the same person.")
+                .font(Theme.Fonts.meta)
+                .foregroundStyle(Theme.Palette.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// An installed upscaler for what this model makes (task image-upscale / video-upscale).
@@ -892,6 +929,8 @@ struct NewJobSheet: View {
         if !modeTouched, !loaded.recommendedMode.isEmpty { mode = loaded.recommendedMode }
         draft = RequestDraft(loaded.defaults, image: loaded.isImage)
         cleanTexture = loaded.textureFixDefault
+        faceFixOn = loaded.faceFixDefault != "off"
+        faceFixStrong = loaded.faceFixDefault == "strong"
         portrait = loaded.portraitDefault
         preserveFace = loaded.portraitDefault ? loaded.portraitPreserveFace : loaded.preserveFaceDefault
         skinStrength = loaded.skinStrengthDefault
@@ -1067,6 +1106,9 @@ struct NewJobSheet: View {
             req.guidance = v.guidance
             if let shift = v.shift { params["shift"] = .number(shift) }
             params["vae_tile"] = .bool(draft.vaeTile)
+        }
+        if options?.faceFix == true && !isImage && !isVoice && !isUpscale && !isVideoUpscale {
+            params["face_fix"] = .string(faceFixOn ? (faceFixStrong ? "strong" : "on") : "off")
         }
         if offersUpscale && afterUpscale != "off" { params["upscale"] = .string(afterUpscale) }
         if showsMemoryStep, let settings = store.settings {

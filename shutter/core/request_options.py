@@ -382,8 +382,19 @@ def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = No
         return _image_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") == "fasth3" and model_id in cat.CATALOG:
         total = cat.total_memory() if total_bytes is None else total_bytes
+        from shutter.families.fasth3 import facerefine as FR
+        opts = dict(spec.get("options") or {})
+        offer = FR.offered(total)
+        default = "off" if not offer else ("on" if opts.get("face_fix") is None
+                                           else ["off", "on", "strong"][FR.strength_of(opts["face_fix"])])
         return {"model": model_id, "editable": False, "defaults": {}, "mac_defaults": {}, "user_defaults": {},
-                "sizes": [], "limits": {}, "estimate": _fasth3_estimate(model_id, {}, total)}
+                "sizes": [], "limits": {}, "estimate": _fasth3_estimate(model_id, {}, total),
+                # face fix: re-draws a small face at a bigger size (1 step; "strong" = 2). Offered and on where the
+                # pass's measured peak fits this Mac with headroom; the run itself checks free memory again
+                "face_fix": offer, "face_fix_default": default,
+                "face_fix_note": _face_fix_note(FR),
+                "face_fix_choices": [{"id": "off", "label": "Off"}, {"id": "on", "label": "On"},
+                                     {"id": "strong", "label": "Stronger"}] if offer else []}
     if spec.get("adapter") != "wan":
         return {"model": model_id, "editable": False, "defaults": {}, "mac_defaults": {}, "user_defaults": {},
                 "sizes": [], "limits": {}, "estimate": None}
@@ -462,6 +473,16 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
     return {"seconds": t["seconds"], "label": t["label"], "measured": t["measured"], "basis": t["basis"],
             "peak_bytes": int(peak or 0), "fit": fit or {"level": "unknown", "reason": ""},
             "warnings": warnings, "issues": issues}
+
+
+def _face_fix_note(FR) -> str:
+    """'Adds about 2 min on this Mac (estimate)' for the face fix, from the measured run scaled by GPU cores."""
+    try:
+        cores = int(cat.chip_info().get("gpu_cores") or 0)
+    except Exception:
+        cores = 0
+    sec = FR.expected_seconds(1, cores)
+    return f"Adds about {cat._seconds(sec)} on this Mac (estimate)." if sec else ""
 
 
 def _fasth3_estimate(model_id: str, body: dict[str, Any], total: int) -> dict[str, Any]:

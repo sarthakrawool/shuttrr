@@ -13,7 +13,9 @@ Request (the Imagination Studio contract, shutter-ref/sync/imagination-studio/CO
   steps         forwards (default 8, the trained count; 4 or 20 respread the rungs)
   inputs        "image" = first frame, "last_image" = last frame
   params        x2 (2x detail decoder), output_width / output_height (with x2), crop "WxH" (centre crop after the
-                decode), mode / efficiency / rung (memory steps), dense (no routed attention, test switch)
+                decode), mode / efficiency / rung (memory steps), dense (no routed attention, test switch),
+                face_fix off | on | strong (re-draws a small face at 512/768 px and pastes it back; default on
+                where the Mac has room, see facerefine.py), face_canvas 512 | 768
 
 Memory steps: resident / split keep the 8-bit transformer (~36 GB) warm, staged frees it before the decode;
 stream_wide / stream_tight read the original bf16 50-block stack from the SSD with 4 / 2 blocks (1.37 GB each) in
@@ -191,6 +193,23 @@ class FastH3Adapter(H3ImageAdapter):
                      steps=steps, first_frame=str(Path(first).expanduser()) if first else None,
                      last_frame=str(Path(last).expanduser()) if last else None, x2=x2, crop=crop, loras=loras,
                      dense=_truthy(p.get("dense", False)), vsa_impl=str(p.get("vsa_impl") or self._opt("vsa_impl", None) or "flash"))
+        # face fix (facerefine.py): on by default where a Mac this size has room for it, param / option face_fix
+        # off | on | strong (1 or 2 refine steps); face_canvas 512 / 768 forces the crop size (default: by free memory)
+        from shutter.families.fasth3 import facerefine as FR
+        ffv = p.get("face_fix", self._opt("face_fix", None))
+        if ffv is None:
+            try:
+                from shutter.core.catalog import total_memory
+                s.face_fix = 1 if FR.offered(total_memory()) else 0
+            except Exception:
+                s.face_fix = 0
+        else:
+            s.face_fix = FR.strength_of(ffv)
+        fc = p.get("face_canvas")
+        if fc:
+            if int(fc) not in FR.CANVASES:
+                raise ValueError("face_canvas must be 512 or 768")
+            s.face_canvas = int(fc)
         gs = request.guidance if request.guidance is not None else p.get("guidance")
         if gs and float(gs) > 1.0:
             s.notes.append("FastH3 runs without guidance: guidance setting not used")
@@ -362,6 +381,8 @@ class FastH3Adapter(H3ImageAdapter):
             from shutter.families.fasth3 import lora as FL
             pipe.lora_hook = FL.hook(s.loras, pipe.cfg)
             s.notes.extend(pipe.lora_hook.notes)
+        if s.face_fix and _truthy(p.get("face_fix_before", False)):     # also keep the clip as it was before
+            pipe.face_fix_before = str(out_path.with_name(out_path.stem + "_before.mp4"))
         res = pipe.generate(s, rid, out_path)
         summ = meter.summary()
         ctx.report(1.0, "done")
@@ -378,6 +399,10 @@ class FastH3Adapter(H3ImageAdapter):
                   "keyframes": s.keyframes, "rows": res["rows"], "sparsity": res["sparsity"],
                   "encode_s": res.get("encode_s"), "load_s": res.get("load_s"), "decode_s": res.get("decode_s"),
                   "step_s": steps, "per_step_s": round(sorted(steps)[len(steps) // 2], 2) if steps else None}
+        if res.get("face_fix"):
+            result["face_fix"] = res["face_fix"]
+            if pipe.face_fix_before and Path(pipe.face_fix_before).exists():
+                result["face_fix"]["before"] = pipe.face_fix_before
         if pipe.stream_stats:
             result["stream"] = pipe.stream_stats
         if rid == "adaptive":

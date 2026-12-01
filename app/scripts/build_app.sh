@@ -122,6 +122,12 @@ mkdir -p "$ENGINE_DIR"
 cp "$REPO_ROOT/pyproject.toml" "$REPO_ROOT/README.md" "$REPO_ROOT/scripts/bootstrap.sh" "$ENGINE_DIR/"
 (cd "$REPO_ROOT" && tar --exclude '__pycache__' --exclude '*.pyc' -cf - shutter) | (cd "$ENGINE_DIR" && tar -xf -)
 chmod +x "$ENGINE_DIR/bootstrap.sh"
+# The Apple Vision face helper (FastH3 face fix, Qwen preserve_face), pre-compiled so Macs without Apple's command
+# line tools get it too; the engine looks for <engine>/bin/shuttrr-facedetect first (qwenimage/face.py).
+mkdir -p "$ENGINE_DIR/bin"
+swiftc -O "$REPO_ROOT/shutter/families/qwenimage/facedetect.swift" -o "$ENGINE_DIR/bin/shuttrr-facedetect"
+strip -S -x "$ENGINE_DIR/bin/shuttrr-facedetect"
+codesign --force -s - "$ENGINE_DIR/bin/shuttrr-facedetect"
 
 echo "==> ad-hoc codesign"
 codesign --force --deep -s - "$APP"
