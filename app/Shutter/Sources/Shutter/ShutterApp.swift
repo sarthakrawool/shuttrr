@@ -58,6 +58,31 @@ enum EngineVersionCheck {
         let r = normalized(running), b = normalized(bundled)
         return !r.isEmpty && !b.isEmpty && r != b
     }
+
+    /// True when both versions are known and the running engine is older than the bundled one (0.4.1). A newer
+    /// engine (another Shuttrr build, a source checkout) is never replaced by an older app.
+    static func older(running: String, bundled: String) -> Bool {
+        let r = normalized(running), b = normalized(bundled)
+        return !r.isEmpty && !b.isEmpty && EngineUpgrader.compare(r, b) < 0
+    }
+}
+
+/// Asks the engine itself whether a request is queued, waiting for memory or running. Unknown (no answer, an
+/// error) counts as busy, so nothing is stopped on a guess.
+enum EngineIdle {
+    static func isIdle() async -> Bool {
+        guard let jobs = try? await APIClient.current().jobs(limit: 200) else { return false }
+        return !jobs.contains { $0.state == .running || $0.state == .waitingMemory || $0.state == .queued }
+    }
+
+    /// Waits (checking every 5 s) until the engine has no active request, or stops answering.
+    static func waitUntilIdle() async {
+        while true {
+            if await isIdle() { return }
+            if !(await EngineProbe.answers()) { return }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+    }
 }
 
 enum EngineStopper {
@@ -289,11 +314,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         // While the app runs, an engine answering with another version than the bundled one (left over from an
         // earlier Shuttrr, or still the old one after an update) is replaced: see engineVersionSeen.
         store.onSystem = { [weak self] sys in self?.engineVersionSeen(sys.version) }
-        if !needsOnboarding && EngineUpgrader.needsUpgrade {
+        let plan = needsOnboarding ? EngineUpgradePlan.none : EngineUpgrader.currentPlan
+        if plan == .upgrade || plan == .refreshFiles {
             engineFixInProgress = true
             Task { @MainActor in
-                // An engine from the previous version may still be on the port (started by hand): stop it first.
-                EngineStopper.stopShuttrrEngine(onPortOf: APIClient.current().base, seconds: 5)
+                if await EngineProbe.answers() {
+                    // Same version, other files (a local rebuild): never stop an engine that is already running.
+                    if plan == .refreshFiles {
+                        self.engineFixInProgress = false
+                        return
+                    }
+                    // An engine from the previous version may still be on the port (started by hand). Requests in
+                    // flight finish first; then it is stopped and replaced.
+                    await EngineIdle.waitUntilIdle()
+                    EngineStopper.stopShuttrrEngine(onPortOf: APIClient.current().base, seconds: 5)
+                }
                 EngineUpgrader.shared.run { [weak self] _ in
                     guard let self else { return }
                     self.engineFixInProgress = false
@@ -326,12 +361,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func engineVersionSeen(_ running: String) {
         guard !engineFixInProgress, !SetupRunner.needsOnboarding, !EngineUpgrader.shared.isRunning,
               let bundled = EngineUpgrader.bundledVersion,
-              EngineVersionCheck.mismatch(running: running, bundled: bundled),
+              EngineVersionCheck.older(running: running, bundled: bundled),
               !engineVersionsFixed.contains(running), !store.hasActiveJob,
               EngineStopper.installedEngineListening(onPortOf: APIClient.current().base,
                                                        home: SetupRunner.shutterHome.path) else { return }
         engineVersionsFixed.insert(running)
         engineFixInProgress = true
+        Task { @MainActor in
+            // The job list in the store can lag behind: ask the engine itself before stopping it.
+            guard await EngineIdle.isIdle() else {
+                self.engineVersionsFixed.remove(running)
+                self.engineFixInProgress = false
+                return
+            }
+            self.replaceEngine(running: running, bundled: bundled)
+        }
+    }
+
+    private func replaceEngine(running: String, bundled: String) {
         engine.append("[Engine \(running) is running but this Shuttrr ships engine \(bundled): restarting it]\n")
         engine.stopAndWait(seconds: 5)
         EngineStopper.stopShuttrrEngine(onPortOf: APIClient.current().base, seconds: 5)
@@ -341,7 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             if !self.engine.isRunning { self.engine.start() }
             self.store.refreshNow()
         }
-        if EngineUpgrader.needsUpgrade {
+        if EngineUpgrader.currentPlan == .upgrade {
             EngineUpgrader.shared.run { _ in startNew() }
         } else {
             startNew()

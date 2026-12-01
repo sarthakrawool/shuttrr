@@ -10,6 +10,11 @@ import SwiftUI
 ///
 /// If the upgrade fails, the previous engine folder is put back so the old engine keeps working, and the row in the
 /// sidebar offers Copy Diagnostics. Output goes to ~/Library/Logs/Shutter/engine-upgrade.log.
+/// What the launch-time check does with ~/.shutter/engine (see EngineUpgrader.plan).
+enum EngineUpgradePlan: Equatable, Sendable {
+    case none, upgrade, refreshFiles, newerInstalled
+}
+
 @MainActor
 final class EngineUpgrader: ObservableObject {
     static let shared = EngineUpgrader()
@@ -51,12 +56,86 @@ final class EngineUpgrader: ObservableObject {
 
     static var bundledVersion: String? { SetupRunner.bundledEngine.flatMap { version(ofEngineAt: $0) } }
 
-    /// True when the app installed the engine (~/.shutter/engine exists) and the bundled engine has another version.
-    /// An engine installed from a source checkout (scripts/install.sh, no engine folder) is left alone.
-    static var needsUpgrade: Bool {
-        guard SetupRunner.engineInstalled,
-              let installed = installedVersion, let bundled = bundledVersion else { return false }
-        return installed != bundled
+    /// What to do with ~/.shutter/engine at launch. An engine installed from a source checkout (scripts/install.sh,
+    /// no engine folder) is left alone.
+    static var currentPlan: EngineUpgradePlan {
+        guard SetupRunner.engineInstalled, let source = SetupRunner.bundledEngine,
+              let installed = installedVersion, let bundled = bundledVersion else { return .none }
+        return plan(installed: installed, bundled: bundled) {
+            filesMatch(installedEngineDir, source)
+        }
+    }
+
+    /// True when the launch-time check would copy the bundled engine into ~/.shutter (newer version, or the same
+    /// version with other files).
+    static var needsUpgrade: Bool { currentPlan == .upgrade || currentPlan == .refreshFiles }
+
+    /// Before 0.4.1 any other version (older too) and the same version reinstalled and restarted the running engine,
+    /// so a test build pointed at the user's engine replaced it. Now:
+    /// - bundled newer than installed: upgrade (a running engine finishes its requests first);
+    /// - same version, same files: nothing;
+    /// - same version, other files (a local rebuild): copy the files, but only when no engine is running;
+    /// - bundled older than installed: nothing, never a downgrade.
+    nonisolated static func plan(installed: String, bundled: String, filesMatch: () -> Bool) -> EngineUpgradePlan {
+        let c = compare(bundled, installed)
+        if c > 0 { return .upgrade }
+        if c < 0 { return .newerInstalled }
+        return filesMatch() ? .none : .refreshFiles
+    }
+
+    /// Compares dotted versions number by number ("0.4.10" > "0.4.9"); a leading "v" and anything after "-" or "+"
+    /// are ignored. Returns -1, 0 or 1.
+    nonisolated static func compare(_ a: String, _ b: String) -> Int {
+        func parts(_ v: String) -> [Int] {
+            var t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.hasPrefix("v") || t.hasPrefix("V") { t.removeFirst() }
+            let core = t.split(whereSeparator: { $0 == "-" || $0 == "+" }).first.map(String.init) ?? ""
+            return core.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        }
+        let x = parts(a), y = parts(b)
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+            if l != r { return l < r ? -1 : 1 }
+        }
+        return 0
+    }
+
+    /// Same engine files in both folders: every file bootstrap.sh copies (it skips __pycache__, *.pyc and
+    /// *.egg-info), compared by relative path, size and bytes.
+    nonisolated static func filesMatch(_ a: URL, _ b: URL) -> Bool {
+        guard let fa = engineFiles(a), let fb = engineFiles(b), fa.keys.sorted() == fb.keys.sorted() else { return false }
+        for (rel, ua) in fa {
+            guard let ub = fb[rel] else { return false }
+            let sa = (try? ua.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            let sb = (try? ub.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            if sa != sb { return false }
+        }
+        for (rel, ua) in fa {
+            guard let da = FileManager.default.contents(atPath: ua.path),
+                  let db = FileManager.default.contents(atPath: fb[rel]!.path), da == db else { return false }
+        }
+        return true
+    }
+
+    nonisolated static func engineFiles(_ dir: URL) -> [String: URL]? {
+        let root = dir.resolvingSymlinksInPath().standardizedFileURL
+        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
+                                                           options: []) else { return nil }
+        var out: [String: URL] = [:]
+        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        for case let url as URL in walker {
+            let name = url.lastPathComponent
+            if name == "__pycache__" || name.hasSuffix(".egg-info") {
+                walker.skipDescendants()
+                continue
+            }
+            if name.hasSuffix(".pyc") || name == ".DS_Store" { continue }
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
+            let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard path.hasPrefix(prefix) else { continue }
+            out[String(path.dropFirst(prefix.count))] = url
+        }
+        return out
     }
 
     nonisolated static var logURL: URL {
