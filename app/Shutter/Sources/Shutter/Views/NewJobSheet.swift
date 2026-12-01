@@ -510,7 +510,7 @@ struct NewJobSheet: View {
                             .foregroundStyle(Theme.Palette.ink)
                             .lineLimit(1)
                         Spacer(minLength: Theme.Space.s2)
-                        Text("\(c.width)×\(c.height) → \(c.outWidth)×\(c.outHeight)")
+                        Text("\(String(c.width))×\(String(c.height)) → \(String(c.outWidth))×\(String(c.outHeight))")
                             .font(Theme.Fonts.meta.monospacedDigit())
                             .foregroundStyle(Theme.Palette.ink2)
                     }
@@ -557,7 +557,9 @@ struct NewJobSheet: View {
         if let p = e.peakBytes, p > 0 {
             let gb = Double(p) / 1_073_741_824
             let plan = e.clip?.planLabel ?? ""
-            bits.append(String(format: "uses about %.1f GB at its peak", gb) + (plan.isEmpty ? "" : " (\(plan.lowercased()))"))
+            let parts = plan.components(separatedBy: ", ")
+            let what = plan.isEmpty ? "" : " (\(parts[0].lowercased()) plan" + (parts.count > 1 ? ", " + parts.dropFirst().joined(separator: ", ") : "") + ")"
+            bits.append(String(format: "uses about %.1f GB at its peak", gb) + what)
         }
         return bits.joined(separator: ", ") + "."
     }

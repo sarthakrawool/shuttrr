@@ -55,22 +55,28 @@ TILE_PX = 512 * 768
 #: memory plans, fastest first: decoder piece sizes (latent pixels: high part, low part), upscaler model precision,
 #: encode chunk, the decode's MLX peak (GB, measured) and its time relative to the default pieces (measured)
 PLANS: dict[str, dict[str, Any]] = {
-    "full": {"piece": None, "low_piece": None, "bits": 0, "encode_chunk": 4, "decode": 7.7, "decode_t": 1.0},
-    "lean": {"piece": 2048, "low_piece": 4096, "bits": 0, "encode_chunk": 4, "decode": 5.4, "decode_t": 1.15},
-    "tight": {"piece": 1024, "low_piece": 2048, "bits": 8, "encode_chunk": 1, "decode": 4.4, "decode_t": 1.3},
+    # measured on the 64 GB M5 Max (2026-12-01, MLX capped at 17 / 9 / 7 GB): decode peak 5.3-5.4 GB with the default
+    # pieces, 3.6-3.7 GB with the small ones (decode 1.6x slower); the 8-bit model costs no time
+    "full": {"piece": None, "low_piece": None, "bits": 0, "encode_chunk": 4, "decode": 5.4, "decode_t": 1.0},
+    "lean": {"piece": None, "low_piece": None, "bits": 8, "encode_chunk": 1, "decode": 5.4, "decode_t": 1.0},
+    "tight": {"piece": 1024, "low_piece": 2048, "bits": 8, "encode_chunk": 1, "decode": 3.7, "decode_t": 1.6},
 }
 PLAN_ORDER = ("full", "lean", "tight")
 #: the shared fit rules (catalog.classify_fit) read peaks per memory step: full = resident, lean = staged, tight = the
 #: lowest step (no SSD streaming happens; the names only rank the plans)
 PLAN_RUNG = {"full": "resident", "lean": "staged", "tight": "stream_tight"}
 PLAN_LABELS = {"full": "Fastest", "lean": "Less memory", "tight": "Least memory"}
+#: what each plan changes, in plain words (the app and the docs)
+PLAN_NOTES = {"full": "the upscaler model at full precision",
+              "lean": "the upscaler model in 8-bit (near identical, same speed)",
+              "tight": "the upscaler model in 8-bit and the decode in small pieces (about 1.6x slower decode)"}
 BITS = {"bf16": 0, "16bit": 0, "8bit": 8, "4bit": 4}
 #: stage peak models (GB) in latent frames tl = 1 + (frames - 1) / 4, one 512x768 tile, from the measured runs
 ENC = (3.43, 0.025)            # encode, per input area of 512x768 (encode chunk 4)
-ENC_CHUNK1 = 0.85              # encode chunk 1
+ENC_CHUNK1 = 0.62              # encode chunk 1 (121 frames: 4.2 -> 2.6 GB)
 UPS = (1.81, 0.060)            # latent upscaler x2 (per-tap convs)
 DEN = (3.38, 0.0954)           # denoise, bf16 upscaler model
-DEN_SAVE = {8: 1.14, 4: 1.72}  # less with 8 / 4-bit weights
+DEN_SAVE = {8: 1.2, 4: 1.72}   # less with 8 / 4-bit weights (121 frames: 6.34 -> 5.1 GB at 8-bit)
 DECODE_TILES = 8.3             # decode=tiles (the reference order)
 MARGIN = int(1.0 * GB)
 EVERYDAY_APPS = int(4 * GB)

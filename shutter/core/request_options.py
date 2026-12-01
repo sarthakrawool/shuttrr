@@ -368,7 +368,8 @@ def _clip_dict(a: Any, req: Any, s: dict[str, Any], c: dict[str, Any], plan: Opt
     return {"width": w, "height": h, "frames": int(c.get("frames") or 0), "frames_used": F,
             "seconds": round(F / fps, 1) if fps else None, "fps": fps, "out_width": ow, "out_height": oh,
             "plan": plan or "", "plan_label": (PLAN_LABELS.get(plan or "", "")
-                                               + (", model in 8-bit" if plan == "tight" and not s["bits_given"] else ""))}
+                                               + (", model in 8-bit" if plan in ("lean", "tight") and not s["bits_given"]
+                                                  else ""))}
 
 
 def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:

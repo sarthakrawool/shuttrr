@@ -680,8 +680,10 @@ CATALOG["kandinsky-imagesr-2.0"] = {
 _KVSR_STUDIO = {"date": "2026-12-01", "mac": "Mac Studio M5 Max", "memory_gb": 64, "mlx": "0.32.5",
                 "chip": "Apple M5 Max", "gpu_cores": 40, "steps": 2, "identical": True}
 KANDINSKY_VSR_CHECKED: list[dict[str, Any]] = [
-    dict(_KVSR_STUDIO, size="1024x1536", frames=121, peaks_gb={"resident": 9.5}, seconds={"resident": 464},
-         note="512x768 5 s clip x2, full plan (MLX peak 8.3 GB)"),
+    dict(_KVSR_STUDIO, size="1024x1536", frames=121, peaks_gb={"resident": 8.2, "staged": 7.3, "stream_tight": 7.0},
+         seconds={"resident": 490, "stream_tight": 663},
+         note="512x768 5 s clip x2 with MLX capped at 17 / 9 / 7 GB (24-32 / 16 GB profiles, emulated): MLX peaks "
+              "6.3 (full) / 5.1 (tight) GB, swap flat"),
 ]
 CATALOG["kandinsky-vsr-2.0"] = {
     "name": "Kandinsky VSR 2.0",
@@ -696,6 +698,9 @@ CATALOG["kandinsky-vsr-2.0"] = {
                     "vae/diffusion_pytorch_model.safetensors", "latent_upscaler/diffusion_pytorch_model.safetensors"],
     "checked_on": KANDINSKY_VSR_CHECKED,
     "no_rungs": True,
+    # only measured on a 64 GB Mac (16 GB emulated with a memory cap): never "Recommended" below 24 GB
+    "small_mac_fit": "Runs in a lower memory plan when other apps use memory. Checked with a 16 GB memory cap on a "
+                     "bigger Mac, not yet on a real 16 GB Mac.",
 }
 
 # Qwen-Image-Edit-2511 (picture editing; shutter/adapters/qwenimage.py, shutter/families/qwenimage). The build is made
@@ -937,6 +942,8 @@ def classify_fit(model_id: str, total_bytes: int, baseline: Optional[int] = None
     # Audio (Drama 3, measured on one big Mac): Recommended only on a Mac the size it was measured on (or bigger) and
     # when the full speed peak is at most 60% of its memory; other sizes say they are not tested yet.
     audio_ok = not audio or (fast <= total_bytes * 0.6 and (not measured_gb or measured_gb <= mac_gb + 0.5))
+    if e.get("small_mac_fit") and total_bytes < SMALL_MAC_BYTES and low <= usable:
+        return out("barely", e["small_mac_fit"], low)
     if (measured and fast and fast + EVERYDAY_APPS <= usable and audio_ok
             and (not strict or (fast <= total_bytes // 2 and (not measured_gb or measured_gb <= mac_gb + 0.5)))):
         return out("recommended", "Runs at full speed on this Mac." if fast == peaks.get("resident") else
