@@ -251,10 +251,7 @@ def load_audio_vae(folder: Path):
             t = t.transpose(0, 2, 1)
         weights[key] = t
     model.update(tree_unflatten(list(weights.items())), strict=False)
-    # only the encoder half is real: evaluating every parameter also materialised the ViT decoder's random init
-    # (~9 GB of float32 never used here; measured peak 16 GB for one 512 px crop chunk)
-    model.decoder = None
-    mx.eval(model.encoder.parameters(), model.quant_conv.parameters())
+    mx.eval(model.parameters())
     return model
 
 
