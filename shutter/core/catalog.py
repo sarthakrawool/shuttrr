@@ -628,17 +628,22 @@ CATALOG["fasth3-8step-4bit"] = {
     # stream_tight window 2, the video decoder clip by clip. `vae_tile` marks that decode here so
     # the fit and the time come from the 16 GB measurement below.
     "small_mac_options": {"vae_tile": True},
-    # the default request's peak is the 2x decode (16.1 GB measured with the bf16 package at batch 4; the 4-bit
-    # transformer needs less while generating, 6.2 GB at 864x480): to be re-measured with this package
-    "checked_on": [dict(_FASTH3_STUDIO, size="352x640", peaks_gb={"stream_tight": 16.1}, seconds={"stream_tight": 110},
-                        gen_peak_gb=6.0, note="decode-bound; 4-bit generation + x2 decode"),
+    # 0.4.1: Macs under 40 GB decode with the layer-by-layer video decoder (vae_video.frames_layerwise: one of the 36
+    # ViT blocks in memory at a time, frames identical to the batch-1 decode), so the decode is no longer the peak:
+    # 640x352 decode 10.54 -> 1.35 GB, 640x352 + x2 14.4 -> under the 4.2 GB generation peak (Studio, 2026-12-01).
+    # Macs of 40 GB and more keep the batch-4 decode (16.1 GB at 352x640 + x2), well inside their memory.
+    "checked_on": [dict(_FASTH3_STUDIO, size="352x640", peaks_gb={"stream_tight": 4.22}, seconds={"stream_tight": 97},
+                        gen_peak_gb=4.22, date="2026-12-01",
+                        note="4-bit stream_tight + x2, layer-by-layer decode (24-32 GB Macs); batch-4 decode on "
+                             "40 GB+ Macs peaks 16.1 GB"),
                    dict(_FASTH3_STUDIO, size="480x864", peaks_gb={"stream_tight": 13.6}, seconds={"stream_tight": 218},
                         gen_peak_gb=6.2, note="4-bit stream_tight, 22.6 s/step"),
-                   # the 16 GB profile under a 16 GB-like cap (MLX limit 10.5 GB): byte-identical to the uncapped run,
-                   # swap flat; float32 decoder (the profile's default)
-                   dict(_FASTH3_STUDIO, size="352x640", vae_tile=True, peaks_gb={"stream_tight": 10.5},
-                        seconds={"stream_tight": 100}, gen_peak_gb=4.2,
-                        note="16 GB profile: 640x352, no x2, 4-bit stream_tight window 2, 10.35 s/step")],
+                   # the 16 GB profile under a 16 GB-like cap (MLX limit 10.5 GB): 640x352, no x2; generation peak
+                   # 4.2 GB, layer-by-layer decode 1.35 GB (was 10.54 GB with the whole float32 decoder), swap flat
+                   dict(_FASTH3_STUDIO, size="352x640", vae_tile=True, peaks_gb={"stream_tight": 4.22},
+                        seconds={"stream_tight": 100}, gen_peak_gb=4.2, date="2026-12-01",
+                        note="16 GB profile: 640x352, no x2, 4-bit stream_tight window 2, 10.35 s/step, "
+                             "layer-by-layer decode 1.35 GB")],
 }
 CATALOG["fasth3-8step-bf16"] = {
     **_FASTH3_COMMON, "coming_soon": True,          # its repo is not uploaded (separate approval)

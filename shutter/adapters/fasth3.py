@@ -45,7 +45,8 @@ DEFAULT_PARTS = {"te_layer": 372_000_000, "te_layers": 50, "dit": 37_500_000_000
 ALLOWED_STEPS = range(1, 41)
 
 
-def stage_needs(width: int, height: int, frames: int, keyframes: int = 0, x2: bool = False) -> P.StageNeeds:
+def stage_needs(width: int, height: int, frames: int, keyframes: int = 0, x2: bool = False,
+                layerwise: bool = False) -> P.StageNeeds:
     """Working memory per stage (bytes): from the packed sequence length (measured constants, see REPORT.md)."""
     from shutter.families.fasth3.pipeline import sequence_rows
     rows = sequence_rows(width, height, frames, 300, keyframes)
@@ -53,7 +54,10 @@ def stage_needs(width: int, height: int, frames: int, keyframes: int = 0, x2: bo
     encode = int(1.0 * GB + (3.2 * GB if keyframes else 0))
     up = 2 if x2 else 1
     pixels = frames * height * width * up * up * 3
-    decode = int(3.5 * GB + pixels * 4 * 2.5 + (0.9 * GB if x2 else 0))   # measured: 15.6-16.2 GB at 864x480x124 (stream_wide)
+    if layerwise:   # one ViT block at a time + every tile's tokens: measured 2.84 GB in all at 864x480x124
+        decode = int(1.0 * GB + pixels * 10)
+    else:
+        decode = int(3.5 * GB + pixels * 4 * 2.5 + (0.9 * GB if x2 else 0))   # measured: 15.6-16.2 GB at 864x480x124 (stream_wide)
     return P.StageNeeds(encode=encode, denoise=denoise, decode=decode, carried=int(rows * 5376 * 2 * 3))
 
 
@@ -72,6 +76,18 @@ def _protected_running() -> bool:
 
 
 PROFILE16_BYTES = 24 * GB     # Macs under this get the 16 GB profile
+LAYERWISE_BYTES = 40 * GB     # Macs under this decode one tile at a time, the ViT read block by block (pipeline)
+LAYERWISE_PART = int(0.35 * GB)   # what stays of the decoder then: one block (0.23 GB) + embedder and head
+
+
+def _layerwise_default() -> bool:
+    """The pipeline's default: batch-1 decode (Macs under 40 GB) reads the decoder block by block."""
+    try:
+        import os as _os
+        ram = _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError, AttributeError):
+        return False
+    return 0 < ram < LAYERWISE_BYTES
 
 
 def _small_mac() -> bool:
@@ -194,9 +210,14 @@ class FastH3Adapter(H3ImageAdapter):
 
     def rung_estimates(self, request: JobRequest, s=None) -> dict[str, MemoryEstimate]:
         s = s or self.settings_for(request)
-        needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2)
+        p = request.params or {}
+        lw = p.get("layerwise_decode", self._opt("layerwise_decode", None))
+        layerwise = _layerwise_default() if lw is None else _truthy(lw)
+        needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2, layerwise)
         ps = self.part_sizes()
-        if s.x2:
+        if layerwise:
+            ps[2] = P.PartSize("vae", "decoder", LAYERWISE_PART)
+        elif s.x2:
             ps[2] = P.PartSize("vae", "decoder", self.parts()["vae"] + int(self.parts().get("x2") or 0))
         data = M.load_measured(self._opt("measured_path", None))
         size = f"{s.height}x{s.width}x{s.frames}"
@@ -330,6 +351,10 @@ class FastH3Adapter(H3ImageAdapter):
         # 10.84 GB at 864x480, 2026-11-30), so it is not used by the 16 GB profile until that is fixed.
         dp = str(p.get("decoder_precision") or self._opt("decoder_precision", None) or "fp32")
         pipe.decoder_bf16 = dp.lower() in ("bf16", "bfloat16", "16")
+        # the decoder's ViT blocks read one at a time (same frames as the batch-1 decode; default on Macs under 40 GB)
+        lw = p.get("layerwise_decode", self._opt("layerwise_decode", None))
+        if lw is not None:
+            pipe.layerwise_decode = _truthy(lw)
         sw = p.get("stream_window") or self._opt("stream_window", None)
         if sw:
             pipe.stream_window = max(1, min(16, int(sw)))
