@@ -1039,6 +1039,16 @@ def makes_line(model_id: str, total_bytes: int) -> str:
             est = "" if t["measured"] else " (estimate)"
             return f"Makes {clip}, about {_minutes(t['seconds'])} each on this Mac{est}"
         return f"Makes {clip} on this Mac"
+    if e["adapter"] == "fasth3":
+        # Macs under 24 GB: 640x352 without the 2x decoder (adapters/fasth3.py _small_mac); bigger Macs: 1280x704
+        small = 0 < total_bytes < 24 * GB
+        ow, oh = (w, h) if small else (2 * w, 2 * h)
+        clip = f"{f / 24:.0f} s {ow}x{oh} clips"
+        t = expected_time(model_id, total_bytes)
+        if t.get("seconds"):
+            est = "" if t["measured"] else " (estimate)"
+            return f"Makes {clip} with sound, about {_minutes(t['seconds'])} each on this Mac{est}"
+        return f"Makes {clip} with sound on this Mac"
     return f"Makes {h}x{w} clips on this Mac"
 
 
