@@ -12,6 +12,14 @@ struct QueueView: View {
     let onNewJob: () -> Void
     let onShowAll: () -> Void
 
+    /// Testing: SHUTTER_TEST_OLDER=1 opens the page with older requests shown.
+    @State private var showOlder = ProcessInfo.processInfo.environment["SHUTTER_TEST_OLDER"] == "1"
+
+    /// Finished requests stay in the list for this long...
+    static let recentWindow: Double = 24 * 60 * 60
+    /// ...and the list never shows fewer finished ones than this (if there are that many).
+    static let recentMinimum = 20
+
     init(query: String, filter: QueueFilter, selectedJob: Binding<Job.ID?>,
          onNewJob: @escaping () -> Void, onShowAll: @escaping () -> Void) {
         self.query = query
@@ -49,11 +57,38 @@ struct QueueView: View {
         }
     }
 
-    private var visibleJobs: [Job] {
+    private var matchingJobs: [Job] {
         sortedJobs.filter { filter.includes($0.state) && QueueView.matches($0, query) }
     }
 
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// Live requests always show. Finished ones show if they ended in the last 24 h, and never fewer than
+    /// the newest 20. A search always looks through everything.
+    static func recent(_ jobs: [Job], now: Double = Date().timeIntervalSince1970) -> [Job] {
+        var finishedShown = 0
+        return jobs.filter { job in
+            if job.state.isLive { return true }
+            let ended = job.finishedAt ?? job.createdAt
+            if finishedShown < recentMinimum || ended >= now - recentWindow {
+                finishedShown += 1
+                return true
+            }
+            return false
+        }
+    }
+
+    private var recentJobs: [Job] { QueueView.recent(matchingJobs) }
+
+    private var visibleJobs: [Job] {
+        (searching || showOlder) ? matchingJobs : recentJobs
+    }
+
+    /// How many finished requests the recent view leaves out (0 while searching).
+    private var olderCount: Int { searching ? 0 : matchingJobs.count - recentJobs.count }
+
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.s5) {
                 HStack(alignment: .center, spacing: Theme.Space.s4) {
@@ -82,6 +117,15 @@ struct QueueView: View {
             .padding(.horizontal, Theme.Space.s6)
             .padding(.top, Theme.Space.s5)
             .padding(.bottom, Theme.Space.s6)
+        }
+        // Testing: SHUTTER_TEST_SCROLL=bottom shows the end of the list (for screenshots).
+        .defaultScrollAnchor(ProcessInfo.processInfo.environment["SHUTTER_TEST_SCROLL"] == "bottom" ? .bottom : .top)
+        // Testing: SHUTTER_TEST_SELECT=<id> also scrolls that request into view.
+        .task(id: visibleJobs.count) {
+            guard let id = ProcessInfo.processInfo.environment["SHUTTER_TEST_SELECT"],
+                  visibleJobs.contains(where: { $0.id == id }) else { return }
+            proxy.scrollTo(id, anchor: .center)
+        }
         }
     }
 
@@ -121,8 +165,33 @@ struct QueueView: View {
                         selectedJob = (selectedJob == job.id) ? nil : job.id
                     }
                     .contextMenu { JobMenu(job: job) { store.cancel(job) } }
+                    if selectedJob == job.id && job.hasPrompt {
+                        PromptDetail(job: job)
+                    }
                 }
             }
+            olderToggle
+        }
+    }
+}
+
+extension QueueView {
+    /// "Show 53 Older Requests" under the recent list, "Show Only Recent" once they are shown.
+    @ViewBuilder
+    fileprivate var olderToggle: some View {
+        if olderCount > 0 {
+            HStack(spacing: Theme.Space.s3) {
+                Button(showOlder ? "Show Only Recent" : (olderCount == 1 ? "Show 1 Older Request" : "Show \(olderCount) Older Requests")) {
+                    showOlder.toggle()
+                }
+                .buttonStyle(.kit(.line, small: true))
+                Text(showOlder ? "Showing all \(matchingJobs.count) requests." : "Finished more than a day ago.")
+                    .font(Theme.Fonts.meta)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.top, Theme.Space.s1)
         }
     }
 }
@@ -143,10 +212,13 @@ private extension View {
 }
 
 private struct QueueHeaderRow: View {
+    /// Wide enough for "Z-Image Turbo" over "Fast · Lowest memory" without cutting either.
+    static let modelColumn: CGFloat = 176
+
     var body: some View {
         HStack(spacing: 0) {
             Text("Request").column(nil)
-            Text("Model").column(Theme.Metric.colModel)
+            Text("Model").column(Self.modelColumn)
             Text("Status").column(Theme.Metric.colStatus)
             Text("Time").column(Theme.Metric.colTime, .trailing)
             Text("Peak").column(Theme.Metric.colPeak, .trailing)
@@ -172,7 +244,8 @@ private struct JobRow: View {
                 Text(middleTruncated(job.displayTitle, max: 90))
                     .font(job.hasPrompt ? Theme.Fonts.rowMedium : Theme.Fonts.mono)
                     .foregroundStyle(Theme.rowTitle(selected: selected))
-                Text(job.hasPrompt ? "\(job.id) · \(job.detailLine)" : job.detailLine)
+                    .help(job.hasPrompt ? job.request.prompt : "")
+                Text(job.detailLine)
                     .font(Theme.Fonts.meta)
                     .foregroundStyle(Theme.rowMeta(selected: selected))
                     .help(job.message)
@@ -182,7 +255,7 @@ private struct JobRow: View {
             .column(nil)
 
             VStack(alignment: .leading, spacing: 0) {
-                Text(job.request.model)
+                Text(store.models.first { $0.id == job.request.model }?.displayName ?? job.request.model)
                     .font(Theme.Fonts.row)
                     .foregroundStyle(Theme.rowTitle(selected: selected))
                 Text(store.modeText(for: job) ?? job.request.kindLabel)
@@ -191,7 +264,7 @@ private struct JobRow: View {
             }
             .lineLimit(1)
             .truncationMode(.middle)
-            .column(Theme.Metric.colModel)
+            .column(QueueHeaderRow.modelColumn)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: Theme.Space.s2) {
@@ -290,6 +363,9 @@ private struct JobMenu: View {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             }
         }
+        if job.hasPrompt {
+            Button("Copy Prompt") { copyToPasteboard(job.request.prompt) }
+        }
         Button("Copy Request ID") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(job.id, forType: .string)
@@ -304,5 +380,55 @@ private struct JobMenu: View {
             Divider()
             Button("Cancel Request", action: onCancel)
         }
+    }
+}
+
+private func copyToPasteboard(_ text: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+}
+
+/// Opens under the selected row: the whole prompt (selectable), the negative prompt if any,
+/// the seed, and a Copy Prompt button.
+private struct PromptDetail: View {
+    let job: Job
+
+    /// The seed the request ran with: params override the request's default.
+    private var seed: Int {
+        if case .number(let n)? = job.request.params["seed"] { return Int(n) }
+        return job.request.seed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s2) {
+            Text(job.request.prompt)
+                .font(Theme.Fonts.row)
+                .foregroundStyle(Theme.Palette.ink)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            let negative = job.request.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !negative.isEmpty {
+                (Text("Negative: ").foregroundStyle(Theme.Palette.muted) + Text(negative).foregroundStyle(Theme.Palette.ink2))
+                    .font(Theme.Fonts.meta)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: Theme.Space.s3) {
+                Text("Seed \(seed)")
+                    .font(Theme.Fonts.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.Palette.muted)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                Button("Copy Prompt") { copyToPasteboard(job.request.prompt) }
+                    .buttonStyle(.kit(.line, small: true))
+            }
+        }
+        .padding(.horizontal, Theme.Space.s3)
+        .padding(.vertical, Theme.Space.s3)
+        .background(Theme.Palette.fill.opacity(0.5))
+        .overlay(alignment: .bottom) { Hairline() }
     }
 }

@@ -24,6 +24,7 @@ struct ModelsView: View {
                     Button("Reload") { store.reloadModels() }
                         .buttonStyle(.kit(.line))
                         .disabled(!store.connection.isConnected)
+                        .help("Read the model folder again (after adding a model by hand)")
                     Button("Download a Model") { showingDownloads = true }
                         .buttonStyle(.kit(.ink))
                         .disabled(store.catalog.isEmpty)
@@ -42,8 +43,10 @@ struct ModelsView: View {
                             .disabled(entries.isEmpty)
                     }
                     if entries.isEmpty {
-                        EmptyStateView(title: "Nothing loaded",
-                                       message: "A model loads when a request needs it and unloads after it sits idle, so memory goes back to your other apps.")
+                        Text("A model loads when a request needs it and unloads after it sits idle, so memory goes back to your other apps.")
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(Theme.Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else {
                         VStack(spacing: 0) {
                             header(["Component", "Size", "Idle", "State"])
@@ -52,9 +55,11 @@ struct ModelsView: View {
                             }
                         }
                     }
-                    Text(gpuLine)
-                        .font(Theme.Fonts.meta)
-                        .foregroundStyle(Theme.Palette.muted)
+                    if store.system?.gpuLock.held == true {
+                        Text(gpuLine)
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(Theme.Palette.muted)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: Theme.Space.s3) {
@@ -201,8 +206,7 @@ private struct AvailableHeader: View {
     var body: some View {
         HStack(spacing: 0) {
             Text("Model").modelColumn(nil)
-            Text("Family").modelColumn(ModelColumns.family)
-            Text("Kind").modelColumn(ModelColumns.kind)
+            Text("Makes").modelColumn(ModelColumns.kind)
             Color.clear.frame(height: 1).modelColumn(ModelColumns.loadActions)
         }
         .font(Theme.Fonts.metaMedium)
@@ -240,8 +244,7 @@ private struct AvailableRow: View {
             }
             .padding(.vertical, Theme.Space.s2)
             .modelColumn(nil)
-            Text(model.family).foregroundStyle(Theme.Palette.ink).lineLimit(1).modelColumn(ModelColumns.family)
-            Text(model.kind.isEmpty ? "–" : model.kind.capitalized).foregroundStyle(Theme.Palette.ink)
+            Text(makesText).foregroundStyle(Theme.Palette.ink2).lineLimit(1)
                 .modelColumn(ModelColumns.kind)
             HStack(spacing: Theme.Space.s2) {
                 primary
@@ -301,6 +304,18 @@ private struct AvailableRow: View {
                         .help("Fetches only the missing files; the rest of the model stays")
                 }
             }
+        }
+    }
+
+    /// "Pictures", "Videos", "Speech", "Upscales" — what the model makes, in plain words.
+    private var makesText: String {
+        if model.task.hasSuffix("upscale") { return "Upscales" }
+        switch model.kind {
+        case "image": return "Pictures"
+        case "video": return "Videos"
+        case "audio": return "Speech"
+        case "": return "–"
+        default: return model.kind.capitalized
         }
     }
 
@@ -367,14 +382,15 @@ private struct AvailableRow: View {
 
     private var more: some View {
         Menu {
+            Button("New Request…", action: onNewJob)
+                .disabled(!model.installed)
+            Button("Defaults…", action: onDefaults)
+                .disabled(!store.connection.isConnected)
+            Divider()
             Button("View in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: model.dir)])
             }
             .disabled(!folderExists)
-            Button("Defaults…", action: onDefaults)
-                .disabled(!store.connection.isConnected)
-            Button("Test", action: onNewJob)
-                .disabled(!model.installed)
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 13, weight: .semibold))

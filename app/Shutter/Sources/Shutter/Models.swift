@@ -807,6 +807,7 @@ enum JobState: String, Sendable {
 struct JobRequestInfo: Decodable, Sendable {
     var model: String = ""
     var prompt: String = ""
+    var negativePrompt: String = ""
     var image: String?
     var audio: String?
     var output: String?
@@ -817,7 +818,7 @@ struct JobRequestInfo: Decodable, Sendable {
     var params: [String: JSONValue] = [:]
 
     enum CodingKeys: String, CodingKey {
-        case model, prompt, image, audio, output, framing, durationS = "duration_s", seed, priority, params
+        case model, prompt, negativePrompt = "negative_prompt", image, audio, output, framing, durationS = "duration_s", seed, priority, params
     }
 
     init() {}
@@ -825,6 +826,7 @@ struct JobRequestInfo: Decodable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         model = c.value(.model, "")
         prompt = c.value(.prompt, "")
+        negativePrompt = c.value(.negativePrompt, "")
         image = c.optional(.image)
         audio = c.optional(.audio)
         output = c.optional(.output)

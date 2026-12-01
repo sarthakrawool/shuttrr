@@ -186,7 +186,8 @@ final class EngineStore: ObservableObject {
         let api = APIClient.current()
         do {
             let sys = try await api.system()
-            let list = try await api.jobs(limit: 50)
+            // 200 so the Requests page can offer older ones behind "Show Older Requests" (it shows recent ones by default)
+            let list = try await api.jobs(limit: 200)
             system = sys
             jobs = list.filter { !$0.isModelOperation }
             markCancelling()

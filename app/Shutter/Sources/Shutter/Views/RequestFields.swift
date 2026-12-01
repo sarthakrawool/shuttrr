@@ -117,8 +117,11 @@ struct RequestValueFields: View {
                         .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
                     }
                 }
+                // Fixed-width number fields so the long size names ("512x640 (portrait, fastest)") show whole.
                 LabeledField("Width") { TextField("", text: $draft.width).kitField() }
+                    .frame(width: options.sizes.isEmpty ? nil : 96)
                 LabeledField("Height") { TextField("", text: $draft.height).kitField() }
+                    .frame(width: options.sizes.isEmpty ? nil : 96)
             }
             if options.isImage {
                 row(issues: ["steps", "guidance"]) {
