@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN
+from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -381,11 +381,11 @@ def _estimates_any(model_id: str, total_bytes: int, h: int, w: int, f: int, tile
     if e["adapter"] == "longcat-avatar":
         return _longcat_estimates(total_bytes)
     if e["adapter"] == "kandinsky-vsr":
-        from shutter.adapters.kandinsky_vsr import KandinskyVSRAdapter
+        from shutter.adapters.kandinsky_vsr import KandinskyVSRAdapter, PLAN_RUNG
         from shutter.types import JobRequest
-        est = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {}).estimate(
-            JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f}))
-        return {"staged": int(est.peak)}
+        a = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {})
+        req = JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f})
+        return {PLAN_RUNG[p]: int(a.plan_peak(req, p)) for p in PLAN_RUNG}
     return {}
 
 
@@ -657,8 +657,7 @@ AUDIO_FRAMES_PER_S = 44100 / 2048
 
 # Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
 # (shutter/adapters/kandinsky_isr.py, kandinsky_vsr.py; MIT). The official Diffusers bundles are downloaded as they
-# are and read directly (no conversion), pinned and checked file by file. ImageSR is listed in Download a Model;
-# VSR stays hidden unless installed (slow decode, only measured on a 64 GB M5 Max).
+# are and read directly (no conversion), pinned and checked file by file. Both are listed in Download a Model.
 # Numbers come from the Mac Studio M5 Max runs in shutter-ref/sync/kandinsky-sr/REPORT.md once measured.
 KANDINSKY_SR_CHECKED: list[dict[str, Any]] = []
 CATALOG["kandinsky-imagesr-2.0"] = {
@@ -675,19 +674,33 @@ CATALOG["kandinsky-imagesr-2.0"] = {
     "checked_on": KANDINSKY_SR_CHECKED,
     "image_default_size": (2048, 2048), "image_default_steps": 1,
 }
-KANDINSKY_VSR_CHECKED: list[dict[str, Any]] = []
+# Measured: 64 GB M5 Max Mac Studio (engine-less staged runner and engine requests), 16 GB MacBook Pro M5 (real run).
+# peaks_gb are whole-process peaks per memory plan ("resident" = full, "staged" = lean, "stream_tight" = tight, so the
+# shared fit rules read them); seconds per plan.
+_KVSR_STUDIO = {"date": "2026-12-01", "mac": "Mac Studio M5 Max", "memory_gb": 64, "mlx": "0.32.5",
+                "chip": "Apple M5 Max", "gpu_cores": 40, "steps": 2, "identical": True}
+KANDINSKY_VSR_CHECKED: list[dict[str, Any]] = [
+    dict(_KVSR_STUDIO, size="1024x1536", frames=121, peaks_gb={"resident": 8.2, "staged": 7.3, "stream_tight": 7.0},
+         seconds={"resident": 490, "stream_tight": 663},
+         note="512x768 5 s clip x2 with MLX capped at 17 / 9 / 7 GB (24-32 / 16 GB profiles, emulated): MLX peaks "
+              "6.3 (full) / 5.1 (tight) GB, swap flat"),
+]
 CATALOG["kandinsky-vsr-2.0"] = {
     "name": "Kandinsky VSR 2.0",
-    "summary": "Makes a clip bigger and sharper: SD to Full HD or 2K, twice or four times its size. Give it a clip.",
+    "summary": "Makes a clip bigger and sharper: twice (or four times) its size, sound kept. Give it a clip.",
     "kind": "video", "adapter": "kandinsky-vsr", "family": "kandinsky-vsr", "variant": "kandinsky-6.0-vsr-2.0",
     "task": "video-upscale",
     "repo": "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers", "folder": "Kandinsky-6.0-VSR-2.0",
-    "size_gb": 17.5, "min_memory_gb": 16, "min_total_gb": 16,
+    "revision": KANDINSKY_VSR["revision"], "files": KANDINSKY_VSR["files"], "download_skip": ["assets"],
+    "size_gb": round(sum(f["size"] for f in KANDINSKY_VSR["files"]) / GB, 1), "min_memory_gb": 16, "min_total_gb": 16,
     "needs": ["huggingface_hub>=0.34"],
     "check_files": ["model_index.json", "transformer/diffusion_pytorch_model.safetensors",
                     "vae/diffusion_pytorch_model.safetensors", "latent_upscaler/diffusion_pytorch_model.safetensors"],
     "checked_on": KANDINSKY_VSR_CHECKED,
-    "no_rungs": True, "hidden": True,
+    "no_rungs": True,
+    # only measured on a 64 GB Mac (16 GB emulated with a memory cap): never "Recommended" below 24 GB
+    "small_mac_fit": "Runs in a lower memory plan when other apps use memory. Checked with a 16 GB memory cap on a "
+                     "bigger Mac, not yet on a real 16 GB Mac.",
 }
 
 # Qwen-Image-Edit-2511 (picture editing; shutter/adapters/qwenimage.py, shutter/families/qwenimage). The build is made
@@ -929,6 +942,8 @@ def classify_fit(model_id: str, total_bytes: int, baseline: Optional[int] = None
     # Audio (Drama 3, measured on one big Mac): Recommended only on a Mac the size it was measured on (or bigger) and
     # when the full speed peak is at most 60% of its memory; other sizes say they are not tested yet.
     audio_ok = not audio or (fast <= total_bytes * 0.6 and (not measured_gb or measured_gb <= mac_gb + 0.5))
+    if e.get("small_mac_fit") and total_bytes < SMALL_MAC_BYTES and low <= usable:
+        return out("barely", e["small_mac_fit"], low)
     if (measured and fast and fast + EVERYDAY_APPS <= usable and audio_ok
             and (not strict or (fast <= total_bytes // 2 and (not measured_gb or measured_gb <= mac_gb + 0.5)))):
         return out("recommended", "Runs at full speed on this Mac." if fast == peaks.get("resident") else
@@ -1026,6 +1041,11 @@ def makes_line(model_id: str, total_bytes: int) -> str:
         return f"Makes {w}x{h} images on this Mac"
     if e["adapter"] == "longcat-avatar":
         return f"Makes {'480p' if h < 700 else '720p'} talking videos on this Mac"
+    if e["adapter"] == "kandinsky-vsr":
+        t = expected_time(model_id, total_bytes)
+        est = "" if t.get("measured") else " (estimate)"
+        return (f"Makes a 5 s {w // 2}x{h // 2} clip twice as big in about {_minutes(t['seconds'])} on this Mac{est}"
+                if t.get("seconds") else "Makes clips twice or four times as big")
     if e["adapter"] == "wan" and e.get("shape"):
         fps = _wan_fps(e)
         t = expected_time(model_id, total_bytes)
@@ -1082,6 +1102,8 @@ def expected_time(model_id: str, total_bytes: int, h: Optional[int] = None, w: O
     image = e.get("kind") == "image"
     if e.get("adapter") == "fasth3":
         return _fasth3_time(e, total_bytes, h, w, f, tiled)
+    if e.get("adapter") == "kandinsky-vsr":
+        return _vsr_time(model_id, total_bytes, h, w, f)
     if not image and (e.get("adapter") != "wan" or not e.get("shape")):
         return none
     if h is None:
@@ -1138,6 +1160,28 @@ def expected_time(model_id: str, total_bytes: int, h: Optional[int] = None, w: O
     label = (f"About {_seconds(seconds) if image else _minutes(seconds)} on this Mac"
              + ("" if measured else " (estimate)"))
     return {"seconds": round(seconds), "label": label, "measured": measured, "basis": basis}
+
+
+def _vsr_time(model_id: str, total_bytes: int, h: Optional[int], w: Optional[int], f: Optional[int]) -> dict[str, Any]:
+    """Kandinsky VSR: seconds for a clip of output h x w (2x) and f frames on this Mac, from the adapter's time model
+    (measured on a 64 GB M5 Max, scaled by tiles, frames, pixels, GPU cores and chip generation)."""
+    from shutter.adapters.kandinsky_vsr import KandinskyVSRAdapter
+    from shutter.types import JobRequest
+    if h is None:
+        h, w, f = default_request_any(model_id, total_bytes)
+    a = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {})
+    req = JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f,
+                                             "total_bytes": total_bytes})
+    try:
+        plan = a.choose_plan(req)["plan"]
+    except ValueError:
+        plan = "tight"
+    t = a.seconds_for(req, plan)
+    me = chip_info()
+    measured = me.get("name") == "Apple M5 Max" and (me.get("gpu_cores") or 0) == 40 and (h, w, f) == (1024, 1536, 121)
+    return {"seconds": t["seconds"], "label": f"About {_minutes(t['seconds'])} on this Mac"
+            + ("" if measured else " (estimate)"), "measured": measured,
+            "basis": "measured on a 64 GB Mac Studio M5 Max" if measured else "scaled from runs on a 64 GB Mac Studio"}
 
 
 def _fasth3_time(e: dict[str, Any], total_bytes: int, h: Optional[int], w: Optional[int], f: Optional[int],

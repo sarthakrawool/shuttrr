@@ -71,6 +71,7 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
                  report: Callable[[float, str], None] = lambda p, s: None, check: Callable[[], None] = lambda: None,
                  stages: Optional[Stages] = None, canvas_dir: Optional[Path] = None,
                  decode_mode: str = "canvas", piece_area: Optional[int] = None, dit_bits: int = 0,
+                 low_piece_area: Optional[int] = None,
                  latents_out: Optional[Path] = None, latents_in: Optional[Path] = None):
     """frames_u8 [F, H, W, 3] uint8 (F = 1 + 4k) -> (number of frames, (H*s, W*s), an iterator of uint8 frames).
     The blend canvas (F x H*s x W*s x 3 float32: 4.6 GB for 121 frames at 1536x2048) lives in a file in
@@ -85,7 +86,8 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
                  weights) in spatial pieces with an exact halo (its receptive field), written straight to uint8.
                  Not bit-identical to "tiles" (latent vs pixel blending of the tile overlaps); see the report.
     piece_area: largest decoder piece (latent pixels, halo included) for the canvas high part; None = the memory of
-    one diffusers tile at the old decode step. latents_out / latents_in: save the denoised tiles (npz) / load them
+    one diffusers tile at the old decode step. low_piece_area: the same for the low part (default 16384; smaller
+    pieces lower the decode peak on small Macs, at a little more decoder work for the halos). latents_out / latents_in: save the denoised tiles (npz) / load them
     and skip encode, upscale and denoise (decode experiments)."""
     import mlx.core as mx
     from shutter.families.kandinsky_vsr import pipeline as VP
@@ -126,7 +128,7 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
         outs = [mx.array(z[f"t{i}"]).view(mx.bfloat16) for i in range(n)]
         return _finish(
             d, vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
-            decode_mode, piece_area, decode_chunk)
+            decode_mode, piece_area, decode_chunk, low_piece_area)
 
     # 1. encode the whole clip (K-VAE convention: (v + 1) * 127.5/128 - 1)
     st.mark("encode")
@@ -197,7 +199,7 @@ def upscale_clip(model_dir: Path, frames_u8: np.ndarray, scale: float, *, seed: 
     if latents_out is not None:
         np.savez(str(latents_out), **{f"t{i}": np.array(o.view(mx.uint16)) for i, o in enumerate(outs)})
     return _finish(d, vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
-                   decode_mode, piece_area, decode_chunk)
+                   decode_mode, piece_area, decode_chunk, low_piece_area)
 
 
 def _to_u8(vid):
@@ -208,7 +210,7 @@ def _to_u8(vid):
 
 
 def _finish(d, vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
-            decode_mode, piece_area, decode_chunk):
+            decode_mode, piece_area, decode_chunk, low_piece_area):
     import mlx.core as mx
     from shutter.families.kandinsky_vsr import pipeline as VP
     from shutter.families.kandinsky_vsr.kvae import KVAE
@@ -219,7 +221,7 @@ def _finish(d, vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, rep
     n = len(grid)
     if decode_mode == "canvas":
         return _decode_canvas(vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check,
-                              canvas_dir, piece_area, decode_chunk)
+                              canvas_dir, piece_area, decode_chunk, low_piece_area)
     if decode_mode != "tiles":
         raise ValueError(f"decode_mode must be 'tiles' or 'canvas', got {decode_mode!r}")
 
@@ -294,7 +296,7 @@ def plan_pieces(h: int, w: int, max_area: int, halo: int):
 
 
 def _decode_canvas(vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st, report, check, canvas_dir,
-                   piece_area, decode_chunk):
+                   piece_area, decode_chunk, low_piece_area=None):
     import mlx.core as mx
     from shutter.families.kandinsky_vsr import pipeline as VP
     from shutter.families.kandinsky_vsr.kvae import KVAE
@@ -331,16 +333,16 @@ def _decode_canvas(vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st,
     st.mark("decode_low")
     report(0.70, "decoding (1 of 2)")
     low = KVAE(vae_cfg, dtype=mx.bfloat16, parts=("decoder",))
-    load_kvae(low, vae_file, dtype=mx.bfloat16)
     top = len(low.decoder.up) - 1
-    for i in range(top):                                    # the high levels are not needed here: free them
+    for i in range(top):                                    # the high levels are not needed here: never loaded
         low.decoder.up[i] = None
     low.decoder.up[top].upsample = None
     low.decoder.norm_out = low.decoder.conv_out = None
+    load_kvae(low, vae_file, dtype=mx.bfloat16, subset=True)
     _free()
     ctop = low.cfg.decoder_block_out_channels[-1]
     feats = mm("kvsr_lowfeat.npy", np.uint16, (Tl, Hl, Wl, ctop))
-    pieces, _ = plan_pieces(Hl, Wl, LOW_PIECE_AREA, LOW_HALO)
+    pieces, _ = plan_pieces(Hl, Wl, int(low_piece_area or LOW_PIECE_AREA), LOW_HALO)
     for (y0, y1, x0, x1, p0, p1, q0, q1) in pieces:
         for f0, y in low.decode_low(z[None, :, p0:p1, q0:q1], decode_chunk):
             check()
@@ -352,11 +354,11 @@ def _decode_canvas(vae_cfg, vae_file, sf, outs, plan, F, H, W, out_h, out_w, st,
     # 4c. high part in pieces with an exact halo, straight to uint8
     st.mark("decode_high")
     hi = KVAE(vae_cfg, dtype=mx.bfloat16, parts=("decoder",))
-    load_kvae(hi, vae_file, dtype=mx.bfloat16)
-    hi.decoder.mid = None                                   # the low part is done: free it
+    hi.decoder.mid = None                                   # the low part is done: never loaded here
     for i in range(len(hi.decoder.up[top].block)):
         hi.decoder.up[top].block[i] = None
     hi.decoder.conv_in = None
+    load_kvae(hi, vae_file, dtype=mx.bfloat16, subset=True)
     _free()
     area = piece_area or lh * lw + 512
     pieces, total = plan_pieces(Hl, Wl, area, HIGH_HALO)

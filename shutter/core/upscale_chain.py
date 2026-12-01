@@ -70,7 +70,7 @@ def follow_up(job: Any, adapter: Any, registry: Any) -> list[dict[str, Any]]:
     model = pick_upscaler(registry, kind, p.get("upscale_model"))
     if model is None:
         raise ValueError(f"Upscale {factor}x needs an upscaler for {'pictures' if kind == 'image' else 'clips'}: "
-                         f"download Kandinsky {'ImageSR' if kind == 'image' else 'VideoSR'} 2.0 from Download a Model")
+                         f"download Kandinsky {'ImageSR' if kind == 'image' else 'VSR'} 2.0 from Download a Model")
     params: dict[str, Any] = dict(p.get("upscale_params") or {})
     params["upscale_factor"] = factor
     if kind == "image" and p.get("upscale_creativity") is not None:

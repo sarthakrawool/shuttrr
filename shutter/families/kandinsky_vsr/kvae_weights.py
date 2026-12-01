@@ -19,6 +19,10 @@ import mlx.core as mx
 from mlx.utils import tree_flatten, tree_unflatten
 
 
+#: cache MLX may keep while weights load (bytes); more is given back after each tensor
+CACHE_KEEP = 256 * 1024 * 1024
+
+
 class KVAEWeightError(ValueError):
     pass
 
@@ -83,15 +87,22 @@ def plan(model, src_shapes: dict, strict: bool = True, prefixes=None):
     return convs
 
 
-def load_state_dict(model, state: dict, dtype=None, strict: bool = True, eval_each: bool = True):
-    """Load {name: mx.array} (diffusers layout) into the model, casting to `dtype` (default: model.dtype)."""
+def load_state_dict(model, state: dict, dtype=None, strict: bool = True, eval_each: bool = True,
+                    consume: bool = False):
+    """Load {name: mx.array} (diffusers layout) into the model, casting to `dtype` (default: model.dtype).
+    consume=True empties `state` as it goes, so each source tensor is freed once converted."""
     dtype = dtype or getattr(model, "dtype", mx.float32)
     convs = plan(model, {k: v.shape for k, v in state.items()}, strict=strict)
     out = []
     for k, f in convs.items():
-        a = f(state[k]).astype(dtype)
+        # pop: once converted, the float32 source tensor must not stay referenced (the decoder's would add 4 GB)
+        a = f(state.pop(k) if consume else state[k]).astype(dtype)
         if eval_each:
             mx.eval(a)
+            # each tensor is read as float32 and transposed: the freed buffers would pile up in MLX's cache (6 GB
+            # for the decoder) and set the decode stage's peak; give them back as we go
+            if mx.get_cache_memory() > CACHE_KEEP:
+                mx.clear_cache()
         out.append((k, a))
     model.update(tree_unflatten(out))
     return model
@@ -105,16 +116,24 @@ def safetensors_header(path) -> dict:
     return h
 
 
-def load_safetensors(model, path, dtype=None, strict: bool = True):
+def load_safetensors(model, path, dtype=None, strict: bool = True, subset: bool = False):
     """Lazy load: mx.load keeps tensors unmaterialised; each one is converted, cast and evaluated in turn, so peak
-    extra memory is about one tensor. Only the parts present on the model (encoder/decoder) are read."""
+    extra memory is about one tensor. Only the parts present on the model (encoder/decoder) are read.
+
+    subset=True: the model had some of its modules set to None before loading (a split decode that needs only part
+    of the decoder); only the tensors of the modules still present are read, every one of them must be found."""
     path = Path(path)
     header = safetensors_header(path)
-    plan(model, {k: v["shape"] for k, v in header.items()}, strict=strict)  # fail before reading data
+    shapes = {k: v["shape"] for k, v in header.items()}
+    if subset:
+        target = set(dict(tree_flatten(model.parameters())))
+        shapes = {k: v for k, v in shapes.items() if k in target}
+    plan(model, shapes, strict=strict)  # fail before reading data
     state = mx.load(str(path))
     prefixes = tuple(sorted({k.split(".", 1)[0] + "." for k in dict(tree_flatten(model.parameters()))}))
-    state = {k: v for k, v in state.items() if k.startswith(prefixes)}
-    return load_state_dict(model, state, dtype=dtype, strict=strict)
+    state = {k: v for k, v in state.items() if k.startswith(prefixes) and k in shapes}
+    return load_state_dict(model, state, dtype=dtype, strict=strict, consume=True)
+
 
 
 def torch_state_dict_to_mx(sd) -> dict:
