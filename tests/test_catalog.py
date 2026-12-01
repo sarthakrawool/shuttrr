@@ -501,8 +501,9 @@ def test_fasth3_16gb_profile_fit_and_time(monkeypatch):
     from shutter.core import catalog as C
     monkeypatch.setattr(C, "chip_info", lambda: {"name": "Apple M5 Max", "gpu_cores": 40, "tier": "max"})
     f16 = C.classify_fit("fasth3-8step-4bit", 16 * C.GB, baseline=3 * C.GB)
-    assert f16["level"] == "barely" and f16["measured"]          # the 16 GB profile measurement (10.5 GB)
-    assert abs(f16["peak_bytes"] - 10.5 * C.GB) < 0.1 * C.GB
+    # the 16 GB profile measurement: 4.2 GB generation peak, layer-by-layer decode 1.35 GB (0.4.0: 10.5 GB, barely)
+    assert f16["level"] == "recommended" and f16["measured"]
+    assert abs(f16["peak_bytes"] - 4.22 * C.GB) < 0.1 * C.GB
     assert C._default_tiled(C.CATALOG["fasth3-8step-4bit"], 16 * C.GB)
     assert not C._default_tiled(C.CATALOG["fasth3-8step-4bit"], 32 * C.GB)
     t = C.expected_time("fasth3-8step-4bit", 16 * C.GB)          # same chip, same request: the measured 100 s
@@ -541,3 +542,12 @@ def test_remote_ready_small_files_without_hub_sha(monkeypatch):
     hub[0] = dict(hub[0], size=hub[0]["size"] + 1)
     assert not C.remote_ready(mid, files_of=lambda repo: hub)
     C._remote_cache.pop(mid, None)
+
+
+def test_fasth3_makes_line_by_mac_size(monkeypatch):
+    from shutter.core import catalog as C
+    monkeypatch.setattr(C, "chip_info", lambda: {"name": "Apple M5", "gpu_cores": 10, "tier": "base"})
+    # 16 GB profile: 640x352 without the 2x decoder; the 100 s Studio run scaled to a 10-core M5
+    assert C.makes_line("fasth3-8step-4bit", 16 * C.GB) == \
+        "Makes 5 s 640x352 clips with sound, about 7 min each on this Mac (estimate)"
+    assert C.makes_line("fasth3-8step-4bit", 32 * C.GB).startswith("Makes 5 s 1280x704 clips with sound, about ")

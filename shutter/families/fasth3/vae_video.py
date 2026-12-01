@@ -169,8 +169,8 @@ class ViT(nn.Module):
         self.proj_out = nn.Linear(
             config.dim, config.out_channels * config.temporal_ratio * config.spatial_ratio * config.spatial_ratio)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        """(B, D, H, W, C) latents to (B, D * 4, H * 16, W * 16, 3) pixels."""
+    def embed(self, x: mx.array):
+        """(B, D, H, W, C) latents to (tokens, rotary, shape): the input of the first block."""
 
         config = self.config
         batch, depth, height, width, channels = x.shape
@@ -187,13 +187,27 @@ class ViT(nn.Module):
                               mx.broadcast_to(grids[2].reshape(1, 1, width), shape)], axis=-1)
         positions = mx.broadcast_to(positions.reshape(1, voxels, 3), (batch, voxels, 3))
         rotary = _rotary(config, mx.concatenate([positions, mx.zeros((batch, extra, 3))], axis=1))
-        for block in self.transformer_blocks:
-            tokens = block(tokens, rotary)
+        return tokens, rotary, (batch, depth, height, width)
+
+    def head(self, tokens: mx.array, shape) -> mx.array:
+        """Tokens after the last block to (B, D * 4, H * 16, W * 16, C) pixels."""
+
+        config = self.config
+        batch, depth, height, width = shape
+        voxels = depth * height * width
         tokens = self.proj_out(self.norm_out(tokens.astype(mx.float32)).astype(tokens.dtype))[:, :voxels]
         p, pt = config.spatial_ratio, config.temporal_ratio
         out = tokens.reshape(batch, depth, height, width, config.out_channels, pt, p, p)
         return out.transpose(0, 1, 5, 2, 6, 3, 7, 4).reshape(batch, depth * pt, height * p, width * p,
                                                                config.out_channels)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        """(B, D, H, W, C) latents to (B, D * 4, H * 16, W * 16, 3) pixels."""
+
+        tokens, rotary, shape = self.embed(x)
+        for block in self.transformer_blocks:
+            tokens = block(tokens, rotary)
+        return self.head(tokens, shape)
 
 
 def _blend(a: mx.array, b: mx.array, extent: int, axis: int) -> mx.array:
@@ -238,6 +252,8 @@ class VideoDecoder(nn.Module):
         self.batch = batch
         self.post_quant = PostQuant(config.latent_channels)
         self.decoder = ViT(config)
+        self._run = None                        # frames_layerwise: tile tokens already through every ViT block
+        self.streams_layers = False             # load_video_decoder(stream_layers=True): blocks read one at a time
 
     def _tiles(self, length: int) -> tuple[list[int], list[int]]:
         """(tile starts, overlaps) covering ``length`` pixels; slack goes to the overlaps in latent steps."""
@@ -257,8 +273,8 @@ class VideoDecoder(nn.Module):
             starts.append(starts[-1] + config.tile - overlap)
         return starts, overlaps
 
-    def _clip(self, z: mx.array) -> mx.array:
-        """One clip of latent frames (B, D, H, W, C) to pixels, tiled."""
+    def _layout(self, z: mx.array):
+        """Tile layout of one clip of latents: (latent pieces in row-major order, ys, xs, y overlaps, x overlaps)."""
 
         ratio, tile = self.config.spatial_ratio, self.config.tile
         height, width = z.shape[2] * ratio, z.shape[3] * ratio
@@ -266,12 +282,11 @@ class VideoDecoder(nn.Module):
         xs, x_overlaps = self._tiles(width)
         tile_h, tile_w = min(tile, height) // ratio, min(tile, width) // ratio
         pieces = [z[:, :, y // ratio : y // ratio + tile_h, x // ratio : x // ratio + tile_w] for y in ys for x in xs]
-        decoded = []
-        for start in range(0, len(pieces), max(self.batch, 1)):
-            part = pieces[start : start + max(self.batch, 1)]
-            out = self.decoder(self.post_quant(mx.concatenate(part, axis=0)))
-            mx.eval(out)
-            decoded.extend(out[i * z.shape[0] : (i + 1) * z.shape[0]] for i in range(len(part)))
+        return pieces, ys, xs, y_overlaps, x_overlaps
+
+    def _join(self, decoded: list, ys, xs, y_overlaps, x_overlaps) -> mx.array:
+        """Decoded tiles (row-major) blended into one clip of pixels."""
+
         rows = []  # each tile blends against its neighbours as decoded, not as already blended
         for i in range(len(ys)):
             row = []
@@ -288,6 +303,26 @@ class VideoDecoder(nn.Module):
                 row.append(piece)
             rows.append(mx.concatenate(row, axis=3))
         return mx.concatenate(rows, axis=2)
+
+    def _clip(self, z: mx.array) -> mx.array:
+        """One clip of latent frames (B, D, H, W, C) to pixels, tiled."""
+
+        pieces, ys, xs, y_overlaps, x_overlaps = self._layout(z)
+        if self._run is not None:      # layer by layer: these tiles' tokens went through every block already
+            decoded = []
+            for _ in pieces:
+                tokens, shape = self._run.tiles.pop(0)
+                out = self.decoder.head(tokens, shape)
+                mx.eval(out)
+                decoded.append(out)
+            return self._join(decoded, ys, xs, y_overlaps, x_overlaps)
+        decoded = []
+        for start in range(0, len(pieces), max(self.batch, 1)):
+            part = pieces[start : start + max(self.batch, 1)]
+            out = self.decoder(self.post_quant(mx.concatenate(part, axis=0)))
+            mx.eval(out)
+            decoded.extend(out[i * z.shape[0] : (i + 1) * z.shape[0]] for i in range(len(part)))
+        return self._join(decoded, ys, xs, y_overlaps, x_overlaps)
 
     def decode(self, z: mx.array) -> mx.array:
         """(B, C, F, H, W) latents to (B, 3, frames, height, width) normalized pixels.
@@ -381,6 +416,10 @@ class VideoDecoder(nn.Module):
         mean = mx.array(np.array(config.latents_mean, np.float32)).reshape(1, -1, 1, 1, 1)
         std = mx.array(np.array(config.latents_std, np.float32)).reshape(1, -1, 1, 1, 1)
         z = (latents * std + mean).astype(mx.float32)
+        return self._frames_from_pieces(z)
+
+    def _frames_from_pieces(self, z: mx.array) -> np.ndarray:
+        config = self.config
         up = config.upscale
         pstd = np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1, 1)
         pmean = np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1, 1)
@@ -403,6 +442,56 @@ class VideoDecoder(nn.Module):
         out = np.concatenate(parts, axis=0)
         return out[: out.shape[0] - cut] if cut else out
 
+    def _clip_latents(self, z: mx.array) -> list:
+        """The latent clips `_pieces` decodes, in order (same slicing and end padding)."""
+        config = self.config
+        z = z.transpose(0, 2, 3, 4, 1)
+        ratio = config.temporal_ratio
+        chunk = math.ceil(config.clip_length / ratio)
+        token_overlap = (-config.token_drop) % chunk
+        tokens = z.shape[1] + config.token_drop
+        pad = (-tokens) % chunk
+        clips = (tokens + pad) // chunk - int(config.token_drop > 0)
+        if pad:
+            z = mx.concatenate([z, mx.broadcast_to(z[:, -1:], (z.shape[0], pad, *z.shape[2:]))], axis=1)
+        return [z[:, index * chunk : index * chunk + chunk + token_overlap] for index in range(max(clips, 0))]
+
+    def frames_layerwise(self, latents: mx.array) -> np.ndarray:
+        """`frames_chunked`, with the ViT run one block at a time over every tile of the clip: each block's weights
+        are read, used on all tiles and freed before the next (with `stream_layers=True` at load), so the decode
+        holds one block (0.2 GB) and every tile's tokens (~0.6 GB at 640x352x124) instead of the whole 9 GB
+        float32 decoder. Each tile goes through the same ops as a batch-1 decode: same frames, bit for bit."""
+        from mlx.utils import tree_map
+        config = self.config
+        mean = mx.array(np.array(config.latents_mean, np.float32)).reshape(1, -1, 1, 1, 1)
+        std = mx.array(np.array(config.latents_std, np.float32)).reshape(1, -1, 1, 1, 1)
+        z = (latents * std + mean).astype(mx.float32)
+        mx.eval(z)
+        tiles = []
+        for clip in self._clip_latents(z):
+            for piece in self._layout(clip)[0]:
+                tokens, rotary, shape = self.decoder.embed(self.post_quant(piece))
+                mx.eval(tokens, *rotary)
+                tiles.append([tokens, rotary, shape])
+        empty = mx.zeros((0,))
+        for block in self.decoder.transformer_blocks:
+            if self.streams_layers:
+                mx.eval(block.parameters())
+            for t in tiles:
+                t[0] = block(t[0], t[1])
+                mx.eval(t[0])
+            if self.streams_layers:     # drop the block's weights: this decoder is used once
+                block.update(tree_map(lambda _: empty, block.parameters()))
+                mx.clear_cache()
+        run = type("LayerRun", (), {})()
+        run.tiles = [(t[0], t[2]) for t in tiles]
+        del tiles
+        self._run = run
+        try:
+            return self._frames_from_pieces(z)
+        finally:
+            self._run = None
+
     def frames(self, latents: mx.array) -> np.ndarray:
         """Normalized (B, C, F, H, W) latents, as the transformer leaves them, to (F, H, W, 3) uint8 frames."""
 
@@ -420,7 +509,8 @@ class VideoDecoder(nn.Module):
         return (np.clip(pixels, 0.0, 1.0)[0].transpose(1, 2, 3, 0) * 255.0 + 0.5).astype(np.uint8)
 
 
-def load_video_decoder(model_dir, int8: bool = False, batch: int = 8, upscale_decoder=None, dtype=None) -> VideoDecoder:
+def load_video_decoder(model_dir, int8: bool = False, batch: int = 8, upscale_decoder=None, dtype=None,
+                       stream_layers: bool = False) -> VideoDecoder:
     """The video decoder from a released pipeline folder; the encoder half of the checkpoint is not read.
 
     ``upscale_decoder`` is a safetensors file holding a replacement ViT decoder whose output head packs
@@ -430,6 +520,9 @@ def load_video_decoder(model_dir, int8: bool = False, batch: int = 8, upscale_de
     ``dtype`` (e.g. ``mx.bfloat16``) casts the weights while they load, before anything is read into memory: the
     float32 decoder holds 9.0 GB, bfloat16 4.5 GB. Measured at 864x480x124: 56.9 dB PSNR against float32, at most
     7/255 on any pixel (10/255 with x2). Used by the 16 GB profile; the default keeps the checkpoint's dtype.
+
+    ``stream_layers`` leaves the 36 ViT blocks' weights unread (mapped from the file) until `frames_layerwise` reads
+    them one block at a time; the decoder then decodes once.
 
     ``int8`` runs the ViT's SwiGLU, QKV and output projections through the tensor-unit kernels (about 47 dB
     against the float32 decode); it is ignored where those operations are unavailable.
@@ -472,5 +565,9 @@ def load_video_decoder(model_dir, int8: bool = False, batch: int = 8, upscale_de
     if missing:
         raise KeyError(f"{len(missing)} decoder parameters are not in the checkpoint, e.g. {missing[:3]}")
     model.update(tree_unflatten(list(found.items())))
-    mx.eval(model.parameters())
+    if stream_layers:
+        model.streams_layers = True
+        mx.eval([v for k, v in tree_flatten(model.parameters()) if not k.startswith("decoder.transformer_blocks.")])
+    else:
+        mx.eval(model.parameters())
     return model

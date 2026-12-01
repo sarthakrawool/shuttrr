@@ -334,6 +334,10 @@ class FastH3Pipeline:
         self.chunked_decode: Optional[bool] = None  # None = default (clip by clip); False = the whole clip at once
         self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
         self.decoder_bf16: bool = False           # load the video decoder in bfloat16 (4.5 GB instead of 9.0; 16 GB profile)
+        # read the video decoder's 36 ViT blocks one at a time during the decode (vae_video.frames_layerwise): same
+        # frames as a batch-1 decode, the decoder's 9 GB of float32 weights never in memory at once.
+        # None = on whenever the decode runs one tile at a time (Macs under 40 GB); False = off
+        self.layerwise_decode: Optional[bool] = None
 
     @staticmethod
     def _stack_precision(folder: Path) -> str:
@@ -682,15 +686,17 @@ class FastH3Pipeline:
         batch = self.decode_batch
         if not batch:   # by Mac size, not live memory, so a Mac always gives the same frames: batch 1 saves 1.1 GB
             try:        # (native) / 4.7 GB (x2) at 864x480x124 and differs from batch 4 by at most 1/255
-                import os as _os
-                ram = _os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")
-            except (ValueError, OSError, AttributeError):
+                from shutter.core.catalog import total_memory   # follows SHUTTER_TEST_TOTAL_GB like the catalog
+                ram = total_memory()
+            except Exception:
                 ram = 0
             batch = 1 if 0 < ram < 40 * GB else 4
         self.timings["decode_batch"] = batch
         self.timings["decoder_dtype"] = "bf16" if self.decoder_bf16 else "fp32"
+        layerwise = self.layerwise_decode if self.layerwise_decode is not None else int(batch) == 1
+        self.timings["decode_layerwise"] = bool(layerwise)
         dec = load_video_decoder(self.dir, upscale_decoder=x2, batch=int(batch),
-                                 dtype=mx.bfloat16 if self.decoder_bf16 else None)
+                                 dtype=mx.bfloat16 if self.decoder_bf16 else None, stream_layers=bool(layerwise))
         lat = PK.unpatchify(video[held:], lf, lh, lw, self.cfg.in_channels, self.cfg.patch_size)
         if self.save_latents:
             mx.eval(lat, audio)
@@ -699,7 +705,10 @@ class FastH3Pipeline:
         # clip by clip (same frames, bit for bit): the decode never holds the whole clip's float32 pixels at once
         chunked = self.chunked_decode if self.chunked_decode is not None else True
         self.timings["decode_chunked"] = bool(chunked)
-        frames = dec.frames_chunked(lat) if chunked else dec.frames(lat)
+        if layerwise:
+            frames = dec.frames_layerwise(lat)
+        else:
+            frames = dec.frames_chunked(lat) if chunked else dec.frames(lat)
         del dec
         gc.collect()
         mx.clear_cache()
