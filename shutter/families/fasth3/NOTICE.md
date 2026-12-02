@@ -5,6 +5,8 @@ Apache License 2.0 unless noted; the licence texts ship with the sources named h
 | File | From | Changes |
 |---|---|---|
 | `vendor/fastvideo_vsa.py`, `vendor/fastvideo_vsa_simd.py` | FastVideo (hao-ai-lab/FastVideo, revision 33d8173), `fastvideo/mlx_runtime/minimax_h3_vsa*.py`, as vendored by TensorFold 0.6.5 | none (TensorFold's header kept) |
+| `vendor/fastvideo_vsa_omni_nax.py` | FastVideo (Apache-2.0, with MLX code under MIT), `fastvideo/mlx_runtime/minimax_h3_vsa_nax.py` | accepts the MLX 0.32.5 `integral_constant.h`; `nax_available` check added |
+| `refkv.py` | after FastVideo `minimax_h3_prefix_kv*.py`, `minimax_h3_vsa_target.py` (Apache-2.0) | rewritten on Shuttrr's routers and streamed blocks |
 | `packing.py`, `schedule.py` | TensorFold 0.6.5 `tensorfold/families/h3/` (itself adapted from minimax-h3-mlx, revision 7919020) | none |
 | `vae_video.py` | TensorFold 0.6.5 `tensorfold/families/h3/vae_video.py` | build folder as root, no int8 kernels |
 | `vsa_fast.py` (`_TF_SOURCE`, `h3_vsa_attention_tf`) | TensorFold (Copyright 2026 TensorFold contributors, https://github.com/ashhart/TensorFold, Apache-2.0 since 0.6.0), commit 9af0a64, `zig/kernels/metal/h3/h3_attention.metal` | head and slot counts made runtime values; buffer names; wrapped as an MLX custom kernel |

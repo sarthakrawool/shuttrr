@@ -65,6 +65,14 @@ def stage_needs(width: int, height: int, frames: int, keyframes: int = 0, x2: bo
 PROTECTED_NAMES = ("omlx-server", "omlx", "tensorfold-native", "Splash")
 
 
+def reuse_bytes(s, ref_rows: int, ref_text_rows: int) -> int:
+    """What the reference K/V hold during the denoise (refkv)."""
+    if not getattr(s, "reuse_refs", False):
+        return 0
+    from shutter.families.fasth3.refkv import cache_bytes
+    return cache_bytes(ref_rows + 300 + ref_text_rows, s.reuse_refs_storage)
+
+
 def _protected_running() -> bool:
     """Whether a protected service (oMLX, a TensorFold server, Splash) has a process: Adaptive then keeps more free."""
     import subprocess
@@ -228,6 +236,11 @@ class FastH3Adapter(H3ImageAdapter):
             s.reference_max_pixels = R2.max_pixels_of(p.get("reference_max_pixels",
                                                             self._opt("reference_max_pixels", None)), w, h)
             s.notes.extend(ref_notes)
+            s.reuse_refs = _truthy(p.get("reuse_refs", self._opt("reuse_refs", False)))
+            s.reuse_refs_every = max(0, int(p.get("reuse_refs_every") or 0))
+            s.reuse_refs_storage = str(p.get("reuse_refs_storage") or "int8").lower()
+            if s.reuse_refs_storage not in ("int8", "bf16"):
+                raise ValueError("reuse_refs_storage must be int8 or bf16")
         gs = request.guidance if request.guidance is not None else p.get("guidance")
         if gs and float(gs) > 1.0:
             s.notes.append("FastH3 runs without guidance: guidance setting not used")
@@ -255,6 +268,7 @@ class FastH3Adapter(H3ImageAdapter):
             from shutter.families.fasth3.ref2va import estimate_rows
             rr, rt = estimate_rows(s.references, s.frames, s.reference_max_pixels)
         needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2, layerwise, rr, rt)
+        needs.denoise += reuse_bytes(s, rr, rt)
         ps = self.part_sizes()
         if layerwise:
             ps[2] = P.PartSize("vae", "decoder", LAYERWISE_PART)
@@ -389,7 +403,7 @@ class FastH3Adapter(H3ImageAdapter):
                 from shutter.families.fasth3.ref2va import estimate_rows
                 rr, rt = estimate_rows(s.references, s.frames, s.reference_max_pixels)
             needs = stage_needs(s.width, s.height, s.frames, len(s.keyframes), s.x2, ref_rows=rr, ref_text_rows=rt)
-            pipe.adaptive_pending = int(needs.denoise)
+            pipe.adaptive_pending = int(needs.denoise) + reuse_bytes(s, rr, rt)
             pipe.adaptive_protected = _protected_running
         # Video decoder precision: float32 by default everywhere. bfloat16 (param/option decoder_precision "bf16")
         # halves the weights (9.0 -> 4.5 GB, 56.9 dB vs float32) but the measured decode peak went UP (13.55 vs
@@ -416,7 +430,7 @@ class FastH3Adapter(H3ImageAdapter):
                   "steps": res["forwards"], "guidance": 0.0, "seed": s.seed,
                   "seconds": round(time.time() - t0, 1), "peak_memory_bytes": summ["peak_bytes"],
                   "peak_bytes": summ["peak_bytes"], "mode": pick["choice"].mode,
-                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": True, "precision": pipe.stream_precision if rid.startswith("stream") or rid == "adaptive" else "8-bit",
+                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": not s.reuse_refs, "precision": pipe.stream_precision if rid.startswith("stream") or rid == "adaptive" else "8-bit",
                   "estimate_peak_bytes": pick["estimates"][rid].peak, "budget_bytes": pick["budget"],
                   "stages": meter.records, **summ, "size_key": f"{s.height}x{s.width}x{s.frames}",
                   "variant": self.variant(), "notes": s.notes, "x2": s.x2,
@@ -429,6 +443,10 @@ class FastH3Adapter(H3ImageAdapter):
             result["references"] = res.get("references")
             result["reference_rows"] = res.get("reference_rows")
             result["reference_max_pixels"] = s.reference_max_pixels
+            result["reference_cache_hits"] = res.get("reference_cache_hits")
+            result["reuse_refs"] = s.reuse_refs
+            result["reference_kv_bytes"] = res.get("reference_kv_bytes")
+            result["attention"] = res.get("attention")
         if rid == "adaptive":
             result["adaptive"] = pipe.adaptive_summary
             result["step_pinned"] = res.get("step_pinned")

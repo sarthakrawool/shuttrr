@@ -97,6 +97,9 @@ class Settings:
     notes: list[str] = field(default_factory=list)
     references: list = field(default_factory=list)       # ref2va.Ref, in order (FastH3 Omni)
     reference_max_pixels: Optional[int] = None           # ref2va.max_pixels_of; None = the trained sizes
+    reuse_refs: bool = False                             # refkv: text + reference K/V recorded once (lossy, opt-in)
+    reuse_refs_every: int = 0                            # record again every N steps (0 = only on step 1)
+    reuse_refs_storage: str = "int8"
 
     @property
     def keyframes(self) -> list[str]:
@@ -661,7 +664,8 @@ class FastH3Pipeline:
         if truncated:
             s.notes.append("the prompt was longer than 1024 tokens: the end was cut off")
         self.report(0.04, "encoding the references")
-        enc = R2.encode_conditions(self.dir, prepared, self.cfg.patch_size, self.check)
+        enc = R2.encode_conditions(self.dir, prepared, self.cfg.patch_size, self.check, cache_dir=self.text_cache_dir)
+        self.timings["reference_cache_hits"] = int(getattr(enc, "cache_hits", 0))
         del prepared
         gc.collect()
         mx.clear_cache()
@@ -739,11 +743,17 @@ class FastH3Pipeline:
             from shutter.families.fasth3.ref2va import RefRouter
             keep = self.contract.get("vsa_ref_keep_rate") if self.contract.get("vsa_ref_policy") else None
             router = RefRouter(sparse, int(self.contract.get("vsa_tile_size", 128)), keep,
-                               s.vsa_impl if s.vsa_impl in ("reference", "simd", "sdpa") else "auto")
+                               s.vsa_impl if s.vsa_impl in ("reference", "simd", "sdpa", "nax") else "auto")
         elif sparse > 0:
             router = Router(sparse, int(self.contract.get("vsa_tile_size", 64)), s.vsa_impl)
         if router is not None:
             router.prepare(packed, lf, lh, lw, self.cfg.patch_size)
+        kv = None
+        if s.reuse_refs and s.references:
+            from shutter.families.fasth3.refkv import RefKV
+            kv = RefKV(router, packed, self.n_blocks, s.reuse_refs_storage, s.reuse_refs_every)
+        self.timings["attention"] = getattr(router, "used", getattr(router, "impl", "")) if router is not None \
+            else "dense"
 
         # -- denoise
         self.meter.mark("load")
@@ -768,11 +778,20 @@ class FastH3Pipeline:
                 self.meter.mark(f"denoise:{k}")
                 ts = time.time()
                 heads = self._pdd_heads(dit, pdd_plan, k) if pdd_plan is not None else None
-                v_out, a_out = dit.forward(video, audio, text_rows, temb, plan_np[k], packed, rope, router, blocks,
-                                           heads=heads)
-                stepped = vs.step(k, v_out[held:], video[held:])
+                if kv is not None and kv.begin(k):
+                    v_t, a_t = dit.forward_target(video[held:], audio[held_audio:], temb, plan_np[k], packed, rope, kv,
+                                                  blocks, heads=heads)
+                    kv.end()
+                else:
+                    v_out, a_out = dit.forward(video, audio, text_rows, temb, plan_np[k], packed, rope,
+                                               kv if kv is not None else router, blocks, heads=heads)
+                    if kv is not None:
+                        kv.end()
+                        self.timings["reference_kv_bytes"] = kv.nbytes
+                    v_t, a_t = v_out[held:], a_out[held_audio:]
+                stepped = vs.step(k, v_t, video[held:])
                 video = mx.concatenate([video[:held], stepped]) if held else stepped
-                astep = aus.step(k, a_out[held_audio:], audio[held_audio:])
+                astep = aus.step(k, a_t, audio[held_audio:])
                 audio = mx.concatenate([audio[:held_audio], astep]) if held_audio else astep
                 mx.eval(video, audio)
                 step_s.append(time.time() - ts)
@@ -781,6 +800,7 @@ class FastH3Pipeline:
                 self.report(0.08 + 0.8 * (k + 1) / steps, f"step {k + 1} of {steps}")
         finally:
             release()
+        kv = None
         del dit, blocks
         gc.collect()
         mx.clear_cache()

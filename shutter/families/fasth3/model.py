@@ -362,6 +362,35 @@ class FastH3DiT(nn.Module):
         return lin(self.proj_out, h[packed.video_rows]), lin(self.audio_proj_out, h[packed.audio_rows])
 
 
+    def forward_target(self, video: mx.array, audio: mx.array, temb: mx.array, plan_rows, packed, rope, kv,
+                       blocks=None, heads=None) -> tuple[mx.array, mx.array]:
+        """One step on the target rows only (refkv.RefKV holds the K/V of the text and reference rows). `video`,
+        `audio`: the noisy target rows without the reference rows; returns the velocity of those rows."""
+        import numpy as np
+        f, na = kv.frozen, kv.audio
+        x = mx.concatenate([lin(self.audio_proj_in, audio.astype(mx.float32)).astype(mx.bfloat16),
+                            lin(self.proj_in, video.astype(mx.float32)).astype(mx.bfloat16)])[None]
+        tags = np.maximum(np.asarray(packed.tags.tolist()), 0)[f:]
+        rows = np.asarray(plan_rows)[f:]
+        segs = Segments.of(rows * MODALITIES + tags)
+        rope = tuple(r[f:] for r in rope)
+        if blocks is None:
+            for b in self.transformer_blocks:
+                x = b(x, temb, segs, rope, kv)
+                mx.eval(x)
+        else:
+            x = blocks(x, temb, segs, rope, kv)
+        fm = lin(self.norm_out.linear, nn.silu(temb)).astype(mx.bfloat16)
+        hs = self.cfg.hidden_size
+        h = self.norm_out.norm(x)
+        h = mx.concatenate([h[:, a:b] * (1.0 + fm[r, hs:]) + fm[r, :hs] for a, b, r in Segments.of(rows)], axis=1)
+        h = h.astype(mx.float32)[0]
+        if heads is not None:
+            (wv, bv), (wa, ba) = heads
+            return h[na:] @ wv.T + bv, h[:na] @ wa.T + ba
+        return lin(self.proj_out, h[na:]), lin(self.audio_proj_out, h[:na])
+
+
 _VSA_BEST: dict = {}
 
 

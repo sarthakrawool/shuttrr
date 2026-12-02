@@ -485,7 +485,40 @@ def encode_prompt(text_side, prompt: str, prepared: list[Prepared]):
 # VAE conditioning
 # ---------------------------------------------------------------------------------------------------------------------
 
-def encode_conditions(model_dir: Path, prepared: list[Prepared], patch=(1, 2, 2), check=None) -> Encoded:
+def _image_key(cache_dir, model_dir: Path, image):
+    """Cache file of one picture's latents (its exact pixels + the encoder it went through)."""
+    import hashlib
+    if cache_dir is None:
+        return None
+    h = hashlib.sha256(f"v1|{ENCODE_SEED}|{image.size}|{Path(model_dir).resolve()}|".encode())
+    for f in sorted((Path(model_dir) / "video_vae").glob("*")):
+        st = f.stat()
+        h.update(f"{f.name}:{st.st_size}:{int(st.st_mtime)}|".encode())
+    h.update(np.ascontiguousarray(np.asarray(image)).tobytes())
+    return Path(cache_dir) / f"ref-{h.hexdigest()[:32]}.npy"
+
+
+def _read_latents(key):
+    try:
+        return np.load(key) if key is not None and key.exists() else None
+    except Exception:
+        return None
+
+
+def _write_latents(key, lat) -> None:
+    import os
+    if key is None:
+        return
+    try:
+        key.parent.mkdir(parents=True, exist_ok=True)
+        tmp = key.with_name(f"{key.stem}.{os.getpid()}.tmp.npy")
+        np.save(tmp, np.array(lat))
+        os.replace(tmp, key)
+    except Exception:
+        pass
+
+
+def encode_conditions(model_dir: Path, prepared: list[Prepared], patch=(1, 2, 2), check=None, cache_dir=None) -> Encoded:
     """Picture / video latents (video VAE) and sound rows (audio VAE), in packed order, plus their geometry."""
     import mlx.core as mx
     from shutter.families.fasth3 import packing as PK
@@ -494,14 +527,21 @@ def encode_conditions(model_dir: Path, prepared: list[Prepared], patch=(1, 2, 2)
     enc = Encoded()
     visual_needed = any(r.kind in ("image", "video") for r in prepared)
     sound_needed = any(r.has_audio for r in prepared)
+    keys = [_image_key(cache_dir, model_dir, r.image) if r.kind == "image" else None for r in prepared]
+    cached = [_read_latents(k) for k in keys]
+    enc.cache_hits = sum(c is not None for c in cached)
+    visual_needed = any(r.kind in ("image", "video") and c is None for r, c in zip(prepared, cached))
     vae = load_video_vae(Path(model_dir) / "video_vae") if visual_needed else None
     pmean = np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1, 1)
     pstd = np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1, 1)
     lat_by_ref: list = []
-    for r in prepared:
+    for r, key, hit in zip(prepared, keys, cached):
         check()
         if r.kind == "audio":
             lat_by_ref.append(None)
+            continue
+        if hit is not None:
+            lat_by_ref.append(mx.array(hit))
             continue
         cfg = vae.config
         lmean = mx.array(np.array(cfg.latents_mean, np.float32)).reshape(1, -1, 1, 1, 1)
@@ -533,6 +573,7 @@ def encode_conditions(model_dir: Path, prepared: list[Prepared], patch=(1, 2, 2)
         lat = mean + mx.exp(0.5 * logvar) * mx.random.normal(mean.shape)
         lat = (lat.astype(mx.float16).astype(mx.float32) - lmean) / lstd
         mx.eval(lat)
+        _write_latents(key, lat)
         lat_by_ref.append(lat)
         del moments, mean, logvar
         mx.clear_cache()
@@ -591,8 +632,17 @@ class RefRouter:
 
     def __init__(self, sparsity: float, tile: int = 128, ref_keep_rate: Optional[float] = 0.1, impl: str = "auto"):
         self.sparsity, self.tile, self.keep = float(sparsity), int(tile), ref_keep_rate
-        self.impl = impl if impl in ("auto", "reference", "simd", "sdpa") else "auto"
+        self.impl = impl if impl in ("auto", "reference", "simd", "sdpa", "nax") else "auto"
         self.geometry = None
+        self.used = self.impl
+
+    def _pick(self) -> str:
+        """"auto" on an M5 = the tensor-unit kernel (same output as the reference path, ~5x the SIMD kernel's speed);
+        anywhere it does not compile, or after an explicit choice, the vendored path."""
+        if self.impl != "auto":
+            return self.impl
+        from shutter.families.fasth3.vendor.fastvideo_vsa_omni_nax import nax_available
+        return "nax" if self.tile in (64, 128) and nax_available() else "auto"
 
     def prepare(self, packed, latent_frames: int, latent_h: int, latent_w: int, patch=(1, 2, 2)) -> None:
         import mlx.core as mx
@@ -600,6 +650,25 @@ class RefRouter:
         self.geometry = vsa.build_h3_segment_geometry(vsa_segments(packed, latent_frames, latent_h, latent_w, patch),
                                                       self.tile)
         mx.eval(self.geometry.tile_gather_index, self.geometry.untile_index)
+        self.used = self._pick()
+
+    def target(self, attn, x, q, k, v, frozen: int, audio: int):
+        """Attention of the target rows [audio | video] (q, x) over the whole sequence (k, v), refkv.RefKV."""
+        import mlx.core as mx
+        from shutter.families.fasth3.model import lin
+        from shutter.families.fasth3.vendor import fastvideo_vsa_omni as vsa
+        g, rows, total = self.geometry, q.shape[2], k.shape[2]
+        if g is None or g.total_seq_length != total or self.sparsity <= 0:
+            return attn.dense(q, k, v)
+        heads, dim = attn.heads, attn.head_dim
+        gate = lin(attn.to_gate_compress, x[0]).astype(x.dtype).reshape(rows, heads, dim)
+        keep = self.keep if len(g.video_tile_spans) > 1 else None
+        pad = mx.zeros((frozen, heads, dim), dtype=q.dtype)
+        out = vsa.h3_vsa_attention(mx.concatenate([pad, q[0].transpose(1, 0, 2)]), k[0].transpose(1, 0, 2),
+                                   v[0].transpose(1, 0, 2), g, sparsity=self.sparsity, exempt=True,
+                                   gate_compress=mx.concatenate([pad.astype(gate.dtype), gate]), impl=self.used,
+                                   ref_keep_rate=keep, dense_query_rows=(frozen, frozen + audio))
+        return out[frozen:].reshape(1, rows, heads * dim)
 
     def __call__(self, attn, x, q, k, v):
         from shutter.families.fasth3.model import lin
@@ -612,7 +681,7 @@ class RefRouter:
         compress = lin(attn.to_gate_compress, x[0]).astype(x.dtype).reshape(rows, heads, dim)
         keep = self.keep if len(g.video_tile_spans) > 1 else None
         out = vsa.h3_vsa_attention(q[0].transpose(1, 0, 2), k[0].transpose(1, 0, 2), v[0].transpose(1, 0, 2), g,
-                                   sparsity=self.sparsity, exempt=True, gate_compress=compress, impl=self.impl,
+                                   sparsity=self.sparsity, exempt=True, gate_compress=compress, impl=self.used,
                                    ref_keep_rate=keep)
         return out.reshape(1, rows, heads * dim)
 

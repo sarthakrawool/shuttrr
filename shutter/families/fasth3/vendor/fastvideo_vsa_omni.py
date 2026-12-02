@@ -889,7 +889,7 @@ def _gate_compress_output(scores, v_tiled, gate_tiled, geometry: MiniMaxH3VSAGeo
 
 def resolve_impl(requested: VSAImpl, head_dim: int, tile_elems: int) -> str:
     if requested == "nax":
-        raise ValueError("NAX VSA is not vendored in Shuttrr")
+        from .fastvideo_vsa_omni_nax import NAX_HEAD_DIM, NAX_TILE_SIZES
 
         if tile_elems not in NAX_TILE_SIZES or head_dim != NAX_HEAD_DIM:
             raise ValueError("NAX VSA requires tile 64 or 128 and head dimension 128 "
@@ -933,6 +933,7 @@ def h3_vsa_attention(
     impl: VSAImpl = "auto",
     stats: MiniMaxH3VSAStats | None = None,
     ref_keep_rate: float | None = None,
+    dense_query_rows: tuple[int, int] | None = None,  # Shuttrr: only these dense rows are queries (K/V reuse)
 ):
     """Packed ``[S, H, D]`` VSA attention. Falls back to dense SDPA when sparsity is 0.
 
@@ -996,6 +997,14 @@ def h3_vsa_attention(
                                            geometry.tile_elems not in (64, 128) or dim != 128 else simd_kernel_error())
         if not geometry.prefix_length:
             prefix_out = query[:0]
+        elif dense_query_rows is not None:
+            # Shuttrr: the other dense rows' outputs are never read by the caller
+            pos = geometry.dense_rows
+            lo, hi = dense_query_rows
+            at = np.flatnonzero((pos >= lo) & (pos < hi))
+            prefix_out = mx.zeros((geometry.prefix_length, heads, dim), dtype=query.dtype)
+            if at.size:
+                prefix_out[mx.array(at.astype(np.int32))] = _dense_sdpa(query[lo:hi], key, value, scale)
         else:
             dense_query = (query[:geometry.prefix_length]
                            if geometry.dense_rows_lead else query[geometry.dense_row_index])
@@ -1017,7 +1026,7 @@ def h3_vsa_attention(
                     stats.dense_fallback_reason = f"simd kernel failed: {error}"
                 video_tiled = _reference_gather_sdpa(q_tiled, k_tiled, v_tiled, block_idx, geometry, scale)
         elif chosen == "nax":
-            raise ValueError("NAX VSA is not vendored in Shuttrr")
+            from .fastvideo_vsa_omni_nax import nax_block_sparse
 
             video_tiled = nax_block_sparse(q_tiled, k_tiled, v_tiled, block_idx, block_num, geometry,
                                            scale)[n_prefix_pad:]
