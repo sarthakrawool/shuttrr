@@ -128,6 +128,11 @@ struct APIClient: Sendable {
         return r.released
     }
 
+    /// POST /v1/queue/force-stop: ends every request, stuck ones included; none of them runs again.
+    func forceStopAll() async throws {
+        let _: JSONValue = try await send("POST", "/v1/queue/force-stop", body: Data("{}".utf8))
+    }
+
     /// Not in the documented API yet: POST /v1/queue/pause and /v1/queue/resume.
     /// The UI offers it only when /v1/system reports `queue.paused`.
     func setQueuePaused(_ paused: Bool) async throws {

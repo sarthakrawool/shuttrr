@@ -409,6 +409,9 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         engine.pause()
         return JSONResponse({"paused": True})
 
+    async def force_stop(request: Request) -> Response:
+        return JSONResponse(await asyncio.to_thread(engine.force_stop_all))
+
     async def resume(request: Request) -> Response:
         engine.resume()
         return JSONResponse({"paused": False})
@@ -871,6 +874,7 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         Route("/v1/queue", clear_queue, methods=["DELETE"]),
         Route("/v1/queue/pause", pause, methods=["POST"]),
         Route("/v1/queue/resume", resume, methods=["POST"]),
+        Route("/v1/queue/force-stop", force_stop, methods=["POST"]),
         Route("/v1/pool/release", release, methods=["POST"]),
         Route("/v1/events", events),
         Mount("/static", app=StaticFiles(directory=STATIC, check_dir=False), name="static"),

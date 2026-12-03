@@ -321,7 +321,7 @@ final class EngineStore: ObservableObject {
             if let p = event.data["progress"]?.doubleValue { jobs[i].progress = p }
             if let s = event.data["stage"]?.stringValue { jobs[i].stage = s }
             if let e = event.data["eta_s"]?.doubleValue { jobs[i].etaS = e }
-            jobs[i].stateRaw = JobState.running.rawValue
+            if jobs[i].state.isLive { jobs[i].stateRaw = JobState.running.rawValue }
         } else if event.kind == "settings.changed" {
             if let mode = event.data["mode"]?.stringValue, let eff = event.data["efficiency"]?.doubleValue {
                 applyBrief(mode: mode, efficiency: eff)
@@ -449,6 +449,26 @@ final class EngineStore: ObservableObject {
                 markCancelling()
                 lastError = error.localizedDescription
             }
+            refreshNow()
+        }
+    }
+
+    @Published private(set) var forceStopping = false
+
+    /// Ends every waiting and running request, also ones stuck on Cancelling…
+    func forceStopAll() {
+        guard !forceStopping else { return }
+        forceStopping = true
+        Task {
+            do {
+                try await APIClient.current().forceStopAll()
+                cancelling = []
+            } catch APIError.http(404, _) {
+                lastError = "Update the engine to use Force Stop All."
+            } catch {
+                lastError = error.localizedDescription
+            }
+            forceStopping = false
             refreshNow()
         }
     }

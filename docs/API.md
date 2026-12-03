@@ -224,6 +224,9 @@ Unchanged routes:
 - `GET /v1/models`: `{"models": [{id, family, kind: "video"|"image"|…, dir, installed, error, options}]}`
 - `GET`/`POST /v1/settings`
 - `POST /v1/queue/pause`, `POST /v1/queue/resume`
+- `POST /v1/queue/force-stop`: cancels every waiting and running request at once, stuck ones included, and none of
+  them runs again after a restart. If the running one has not let go after 3 seconds, the engine restarts itself
+  (same pid). Returns `{"stopped": [ids], "restarting": bool}` (`restarting`: a running request may cause one).
 - `POST /v1/pool/release` with body `{"key": null | "<key>"}`, returning `{"released": [...]}`
 - `GET /v1/events` (SSE; job events now include `client` on `job.queued`)
 
