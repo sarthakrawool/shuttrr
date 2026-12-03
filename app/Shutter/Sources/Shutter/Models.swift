@@ -1273,7 +1273,6 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         case portraitPreserveFace = "portrait_preserve_face", skinStrengthDefault = "skin_strength_default"
         case skinStrengthMin = "skin_strength_min", skinStrengthMax = "skin_strength_max"
         case skinLoraInstalled = "skin_lora_installed"
-        case sizes, limits, estimate
         case audio, fixedFrames = "fixed_frames", clipSeconds = "clip_seconds", memoryStep = "memory_step"
         case faceFix = "face_fix", faceFixDefault = "face_fix_default", faceFixNote = "face_fix_note"
     }
