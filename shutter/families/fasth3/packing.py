@@ -33,6 +33,9 @@ class Layout:
     text_rows: mx.array
     condition_video_rows: int
     condition_audio_rows: int = 0
+    #: Ref2VA: (kind, rows, (latent frames, latent h, latent w)) per packed reference block, in packed order; a video
+    #: with a soundtrack is two blocks, ("audio", ...) then ("video", ...). Routed attention reads it.
+    reference_segments: tuple = ()
 
 
 AUDIO_CONDITION_TIMESTEP = 1.0  # reference audio rows are clean and held at this timestep for every step
@@ -206,6 +209,7 @@ def reference_layout(text_tags, references, latent_frames: int, latent_height: i
     positions[:text, 0] = np.arange(text)
     frame, width_grid = _frame_grid(latent_height, latent_width, patch)
     video_index, audio_index = [], []
+    segments = []
     cursor, clock = text, float(text)
     for reference in references:
         if reference.kind not in ("image", "video", "audio"):
@@ -215,6 +219,7 @@ def reference_layout(text_tags, references, latent_frames: int, latent_height: i
                 raise ValueError("an audio reference needs at least one audio latent")
             _place_audio(positions, cursor, reference.audio_latents, clock, width_grid)
             audio_index.append(np.arange(cursor, cursor + reference.audio_rows))
+            segments.append(("audio", reference.audio_rows, (0, 0, 0)))
             cursor += reference.audio_rows
             clock += float(reference.audio_latents)
             continue
@@ -225,17 +230,20 @@ def reference_layout(text_tags, references, latent_frames: int, latent_height: i
             positions[cursor:cursor + own.shape[0], 0] = clock
             positions[cursor:cursor + own.shape[0], 1:] = own
             video_index.append(np.arange(cursor, cursor + own.shape[0]))
+            segments.append(("image", own.shape[0], (1, reference.latent_height, reference.latent_width)))
             cursor += own.shape[0]
             clock += 1.0  # a picture takes one whole unit, not a latent frame's 5/3
             continue
         if reference.audio_latents:
             _place_audio(positions, cursor, reference.audio_latents, clock, own_width)
             audio_index.append(np.arange(cursor, cursor + reference.audio_rows))
+            segments.append(("audio", reference.audio_rows, (0, 0, 0)))
             cursor += reference.audio_rows
         count = reference.latent_frames * own.shape[0]
         positions[cursor:cursor + count, 0] = np.repeat(_frame_times(reference.latent_frames, clock), own.shape[0])
         positions[cursor:cursor + count, 1:] = np.tile(own, (reference.latent_frames, 1))
         video_index.append(np.arange(cursor, cursor + count))
+        segments.append(("video", count, (reference.latent_frames, reference.latent_height, reference.latent_width)))
         cursor += count
         # summed in sequence here, unlike the keyframe anchor's pairwise sum: the reference keeps both
         span = sum(_FRAME_RESCALE * _FRAMES_PER_LATENT[i % 5] for i in range(reference.latent_frames))
@@ -253,7 +261,7 @@ def reference_layout(text_tags, references, latent_frames: int, latent_height: i
     tags[video_rows] = TAG_VIDEO
     return Layout(rows, mx.array(positions.astype(np.float32)), mx.array(tags.astype(np.int32)),
                   mx.array(video_rows.astype(np.int32)), mx.array(audio_rows.astype(np.int32)),
-                  mx.array(np.arange(text, dtype=np.int32)), held_video, held_audio)
+                  mx.array(np.arange(text, dtype=np.int32)), held_video, held_audio, tuple(segments))
 
 
 def timestep_plan(packed: Layout, video_timesteps, audio_timesteps) -> tuple[mx.array, list[mx.array]]:

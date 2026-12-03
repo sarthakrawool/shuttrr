@@ -15,6 +15,8 @@ struct QueueView: View {
     /// Testing: SHUTTER_TEST_OLDER=1 opens the page with older requests shown.
     @State private var showOlder = ProcessInfo.processInfo.environment["SHUTTER_TEST_OLDER"] == "1"
 
+    @State private var confirmForceStop = false
+
     /// Finished requests stay in the list for this long...
     static let recentWindow: Double = 24 * 60 * 60
     /// ...and the list never shows fewer finished ones than this (if there are that many).
@@ -101,6 +103,12 @@ struct QueueView: View {
                         .buttonStyle(.kit(.line))
                         .disabled(!store.connection.isConnected)
                     }
+                    if store.jobs.contains(where: { $0.state.isLive }) {
+                        Button("Force Stop All Requests") { confirmForceStop = true }
+                            .buttonStyle(.kit(.line))
+                            .help("End every waiting and running request now, also stuck ones")
+                            .disabled(!store.connection.isConnected || store.forceStopping)
+                    }
                     Button("New Request", action: onNewJob)
                         .buttonStyle(.kit(.ink))
                         .disabled(!store.connection.isConnected)
@@ -117,6 +125,13 @@ struct QueueView: View {
             .padding(.horizontal, Theme.Space.s6)
             .padding(.top, Theme.Space.s5)
             .padding(.bottom, Theme.Space.s6)
+        }
+        .sheet(isPresented: $confirmForceStop) {
+            ConfirmSheet(title: "Force stop all requests?",
+                         message: "Every waiting and running request ends now, from every app, and none of them starts again. If one is stuck, the engine restarts to end it.",
+                         confirmTitle: "Force Stop All", destructive: true,
+                         onCancel: { confirmForceStop = false },
+                         onConfirm: { confirmForceStop = false; store.forceStopAll() })
         }
         // Testing: SHUTTER_TEST_SCROLL=bottom shows the end of the list (for screenshots).
         .defaultScrollAnchor(ProcessInfo.processInfo.environment["SHUTTER_TEST_SCROLL"] == "bottom" ? .bottom : .top)

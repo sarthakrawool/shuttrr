@@ -15,6 +15,7 @@ import collections
 import json
 import sqlite3
 import threading
+import time
 from typing import Iterable, Optional
 
 from shutter.types import Event, Job, JobState
@@ -76,11 +77,16 @@ class JobStore:
         try:
             for (data,) in rows:
                 job = Job.from_dict(json.loads(data))
-                job.state = JobState.QUEUED
-                job.message = REQUEUE_MESSAGE
-                job.started_at = None
-                job.progress = 0.0
-                job.stage = ""
+                if job.cancel_requested:        # cancelled, but the process ended first: do not run it again
+                    job.state = JobState.CANCELLED
+                    job.message = "cancelled while running"
+                    job.finished_at = time.time()
+                else:
+                    job.state = JobState.QUEUED
+                    job.message = REQUEUE_MESSAGE
+                    job.started_at = None
+                    job.progress = 0.0
+                    job.stage = ""
                 self._db.execute(
                     "UPDATE jobs SET state=?, priority=?, created_at=?, data=? WHERE id=?",
                     self._row_values(job)[1:] + (job.id,),

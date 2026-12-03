@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.adapters.base import RunContext
+from shutter.core import force_stop as _force_stop
 from shutter.core.cache import ContentCache
 from shutter.core.config import Config
 from shutter.core.dirlock import DirLocks
@@ -469,6 +470,7 @@ class Engine:
         self._lease_expired: dict[str, float] = {}
         self._lease_thread: Optional[threading.Thread] = None
         self.lease_check_s = 1.0
+        self.force_stop_grace_s = _force_stop.GRACE_S
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -721,6 +723,7 @@ class Engine:
                 self._running.message = "cancelling"
                 self._running.cancel_requested = True
                 self._running.eta_s = None
+                self.store.update(self._running)    # a restart must not run it again
                 self._publish("job.cancelling", self._running)
                 return self._copy(self._running)
             job = self.store.get(job_id)
@@ -728,6 +731,7 @@ class Engine:
                 return None
             if job.state in (JobState.QUEUED, JobState.WAITING_MEMORY):
                 job.state = JobState.CANCELLED
+                job.cancel_requested = True
                 job.finished_at = time.time()
                 job.message = (lease_message(self._lease_expired.pop(job.id)) if job.id in self._lease_expired
                                else "cancelled before it started")
@@ -832,6 +836,13 @@ class Engine:
                 out.append(jid)
         return out
 
+    def force_stop_all(self) -> dict[str, Any]:
+        """End every request now, stuck ones included; none of them runs again (shutter/core/force_stop.py)."""
+        return _force_stop.force_stop_all(self, self.force_stop_grace_s)
+
+    def restart_process(self) -> None:  # pragma: no cover - replaces the process
+        _force_stop.restart_process(self)
+
     def pause(self) -> None:
         self._paused = True
         self.bus.publish(Event("queue.paused"))
@@ -923,14 +934,14 @@ class Engine:
         Raises UnloadRefused while a request for the model is running."""
         if model_id not in self.registry:
             raise SubmitError(str(UnknownModel(model_id, self.registry.model_ids())))
+        for j in self.store.list([JobState.QUEUED, JobState.WAITING_MEMORY], limit=500):
+            if j.request.model == model_id and is_load(j.request):
+                self.cancel(j.id)   # the waiting load ends even when the unload itself is refused
         with self._lock:
             r = self._running
             if r is not None and r.request.model == model_id:
                 what = "loading it" if is_load(r.request) else "running a request for it"
                 raise UnloadRefused(f"Shuttrr is {what} right now. Unload it when that is done.")
-        for j in self.store.list([JobState.QUEUED, JobState.WAITING_MEMORY], limit=500):
-            if j.request.model == model_id and is_load(j.request):
-                self.cancel(j.id)
         self._load_errors.pop(model_id, None)
         keys = self._model_keys(model_id)
         before = set(self.pool.keys())
@@ -1297,7 +1308,7 @@ class Engine:
     def _set_waiting(self, job: Job, reason: str) -> None:
         with self._lock:
             cur = self.store.get(job.id)
-            if cur is None or cur.state not in (JobState.QUEUED, JobState.WAITING_MEMORY):
+            if cur is None or cur.state not in (JobState.QUEUED, JobState.WAITING_MEMORY) or cur.cancel_requested:
                 return
             changed = self._wait_reasons.get(job.id) != reason
             if cur.state != JobState.WAITING_MEMORY or cur.message != reason:
@@ -1411,6 +1422,8 @@ class Engine:
                 self._wait(0.5)
 
     def _step(self, job: Job) -> None:
+        if job.cancel_requested or job.state == JobState.CANCELLED:
+            return
         req = job.request
         try:
             adapter = self.registry.adapter_for(req.model)
@@ -1468,7 +1481,7 @@ class Engine:
         try:
             with self._lock:
                 cur = self.store.get(job.id)
-                if cur is None or cur.state not in (JobState.QUEUED, JobState.WAITING_MEMORY):
+                if cur is None or cur.state not in (JobState.QUEUED, JobState.WAITING_MEMORY) or cur.cancel_requested:
                     return  # cancelled meanwhile
                 job = cur
                 job.state = JobState.RUNNING
@@ -1690,6 +1703,8 @@ class Engine:
                 if not callable(warm):
                     raise LoadUnsupported(f"{model_name(req.model, getattr(adapter, 'family', ''))} loads when a "
                                           f"request needs it; it cannot be loaded ahead of time.")
+                if job.cancel_requested or self._cancel.is_set():
+                    raise Cancelled("cancelled before the model loaded")
                 result = warm(run_job, ctx) or {}
                 held = self._model_keys(req.model)
                 for k in held:
@@ -1698,12 +1713,14 @@ class Engine:
                 result["loaded_bytes"] = int(sum(e["size_bytes"] for e in self.pool.stats()["entries"]
                                                  if e["key"] in held))
             else:
+                if job.cancel_requested or self._cancel.is_set():
+                    raise Cancelled("cancelled before the request started")
                 result = adapter.run(run_job, ctx) or {}
                 if metal_info is not None and isinstance(result, dict):
                     result.setdefault("metal_ceiling", metal_info)
             if self._abort_reason:  # adapter swallowed the Cancelled
                 raise Cancelled(self._abort_reason)
-            if self._cancel.is_set() and not self._stopping.is_set():
+            if (self._cancel.is_set() or job.cancel_requested) and not self._stopping.is_set():
                 raise Cancelled("cancelled")
             note = ""
             if result.get("stepped_down_from") and result.get("rung"):
@@ -1791,6 +1808,10 @@ class Engine:
             self.pool.release_all()
         with self._lock:
             job.result = result
+            if job.state == JobState.CANCELLED:             # force stopped: whatever the run ended with
+                state_, message = JobState.CANCELLED, _force_stop.MESSAGE
+            elif job.cancel_requested and state_ in (JobState.QUEUED, JobState.WAITING_MEMORY):
+                state_, message = JobState.CANCELLED, "cancelled while running"     # never back to the queue
             if state_ in (JobState.QUEUED, JobState.WAITING_MEMORY):
                 job.state = state_
                 job.message = message

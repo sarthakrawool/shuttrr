@@ -193,6 +193,10 @@ PATHS: dict[str, dict[str, Any]] = {
         "Pause queue", "Finish the running request, start nothing new.", {"200": _json(OBJ)}, tags=("queue",))},
     "/v1/queue/resume": {"post": _op("Resume queue", "Start queued requests again.", {"200": _json(OBJ)},
                                      tags=("queue",))},
+    "/v1/queue/force-stop": {"post": _op(
+        "Force stop all", "Cancel every waiting and running request at once; none of them runs again, also after a "
+        "restart. If the running one has not let go after 3 seconds the engine restarts itself. Returns the ids.",
+        {"200": _json(OBJ)}, tags=("queue",))},
     "/v1/pool/release": {"post": _op(
         "Release memory", "Unload one loaded part ({\"key\": \"...\"} from /v1/system pool.entries) or all "
         "({\"key\": null}).", {"200": _json(OBJ)}, body=_body(OBJ, False), tags=("models",))},

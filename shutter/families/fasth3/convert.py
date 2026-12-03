@@ -3,6 +3,9 @@
     python -m shutter.families.fasth3.convert --fasth3 <FastH3-8-Step-V2> --fl2va <MiniMax-H3/FL2VA> \
         --h3image <a Shuttrr MiniMax-H3-Image build> [--x2 <MiniMax-H3-X2-Detail-v1.safetensors>] --out <folder>
 
+    python -m shutter.families.fasth3.convert omni --src <FastVideo-FastH3-Omni-8-Step-V1> \
+        --base <a Shuttrr FastH3 build> --out <folder> [--bits 4|8]          (FastH3 Omni, see build_omni)
+
 What it writes:
 
     transformer-bf16/  the released bf16 shards, hard-linked: what the SSD streaming steps read (faster per step and
@@ -196,7 +199,54 @@ def build(fasth3: Path, fl2va: Path, h3image: Path, out: Path, x2: Path | None =
     return info
 
 
+def build_omni(src: Path, base: Path, out: Path, bits=4, log=print) -> dict:
+    """A FastH3 Omni build: the released Ref2VA PDD transformer (`transformer_ref/`, bf16) converted to `transformer/`
+    (4-bit by default: attention / FFN 4-bit, modulation, compression gate and text embedder 8-bit; the widened
+    output heads stay float32), everything else hard-linked from an existing Shuttrr FastH3 build (`base`): the
+    text encoder, tokenizer, vision tower, VAEs and 2x decoder are MiniMax H3's own and shared."""
+    out.mkdir(parents=True, exist_ok=True)
+    tr = out / "transformer"
+    info: dict = {"format": "shuttrr-fasth3-1", "family": "fasth3", "variant": "fasth3-omni-8-step-v1",
+                  "task": "ref2va",
+                  "sources": {"transformer": f"FastVideo/FastVideo-FastH3-Omni-8-Step-V1 transformer_ref (bf16) -> "
+                                             f"MLX {bits}-bit g64",
+                              "shared": f"hard links to {base} (text encoder, tokenizer, vision, VAEs, x2)"}}
+    if not (tr / "model.safetensors.index.json").exists():
+        info["transformer"] = convert_transformer(src / "transformer_ref", tr, log, bits=bits)
+    for sub in ("scheduler", "audio_scheduler"):
+        if (src / sub).is_dir():
+            _link(src / sub, out / sub)
+    for f in ("fastvideo_inference.json", "README.md", "checkpoint-identity.json"):
+        if (src / f).exists():
+            _link(src / f, out / f)
+    for f in ("LICENSE", "NOTICE"):
+        if (base / f).exists():
+            _link(base / f, out / f)
+    for sub in ("text_encoder", "tokenizer", "vision", "video_vae", "audio_vae", "x2"):
+        if (base / sub).is_dir():
+            _link(base / sub, out / sub)
+    bi = json.loads((base / "fasth3.json").read_text()) if (base / "fasth3.json").exists() else {}
+    info["text_encoder"] = bi.get("text_encoder")
+    if bi.get("x2"):
+        info["x2"] = bi["x2"]
+    old = json.loads((out / "fasth3.json").read_text()) if (out / "fasth3.json").exists() else {}
+    info = {**old, **info}
+    (out / "fasth3.json").write_text(json.dumps(info, indent=1))
+    return info
+
+
 def main() -> None:
+    if len(__import__("sys").argv) > 1 and __import__("sys").argv[1] == "omni":
+        ap = argparse.ArgumentParser(description="FastH3 Omni: convert transformer_ref and link the shared parts")
+        ap.add_argument("omni")
+        ap.add_argument("--src", required=True, type=Path, help="FastVideo-FastH3-Omni-8-Step-V1 download")
+        ap.add_argument("--base", required=True, type=Path, help="an existing Shuttrr FastH3 build (shared parts)")
+        ap.add_argument("--out", required=True, type=Path)
+        ap.add_argument("--bits", default="4", choices=["4", "8"])
+        a = ap.parse_args()
+        print(json.dumps(build_omni(a.src.expanduser(), a.base.expanduser(), a.out.expanduser(), int(a.bits)),
+                         indent=1), flush=True)
+        return
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fasth3", required=True, type=Path)
     ap.add_argument("--fl2va", required=True, type=Path)
