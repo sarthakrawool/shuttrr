@@ -286,6 +286,8 @@ class Magi2Pipeline:
             step_times.append(time.time() - ts)
             self.log(f"step {i + 1}/{len(timesteps)} t={int(tstep)} {step_times[-1]:.1f}s "
                      f"peak {mx.get_peak_memory() / 2**30:.2f} GB")
+        if hasattr(src, "stats"):
+            self.log(f"stream: {json.dumps(src.stats())}")
         src.close()
         del model, aw, src, texts, ropes
         gc.collect()

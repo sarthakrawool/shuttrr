@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import DRAMA3_Q8, H3IMAGE_Q8, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
+from shutter.core.pinned_files import DRAMA3_Q8, H3IMAGE_Q8, MAGI2_PREVIEW, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8
 
 GB = 1024**3
 
@@ -548,32 +548,42 @@ CATALOG["minimax-h3-image-8bit"] = {
     "sample": {"prompt": "A friendly cartoon robot holding a big white sign that reads HELLO, clean 3D animation "
                          "style, soft studio lighting", "width": 512, "height": 640, "seed": 42},
 }
-# MAGI-2 preview (Sand AI; text to a 10 s video with sound; shutter/adapters/magi2.py, shutter/families/magi2). No
-# Shuttrr build is published yet: `local_only` lists it as "Coming soon" (never downloadable, remote_ready False) and a
-# build made on this Mac by shutter/families/magi2/convert.py is used through config models
-# {"magi2-preview": {"adapter": "magi2", "dir": ...}}. Apache-2.0 (Sand AI): no click-through needed.
+# MAGI-2 preview (Sand AI; text to a 10 s video with sound; shutter/adapters/magi2.py, shutter/families/magi2).
+# The Shuttrr build is published and pinned; a build made on this Mac by shutter/families/magi2/convert.py can still be
+# used through config models {"magi2-preview": {"adapter": "magi2", "dir": ...}}. Apache-2.0 (Sand AI) with a
+# Stability-licensed audio decoder: no click-through needed, but the licence points explain both.
 MAGI2_LICENCE = {
-    "name": "Apache License 2.0",
+    "name": "Apache License 2.0 (Sand AI; audio decoder: Stability AI Community License)",
     "url": "https://huggingface.co/sand-ai/MAGI-2-preview",
     "click_through": False,
     "points": [
         "MAGI-2 preview is made by Sand AI and released under the Apache License 2.0.",
         "Free for personal and commercial use; keep the licence and Sand AI's notices with copies of the model.",
+        "The audio_vae/ decoder is Stable Audio Open 1.0 under the Stability AI Community License: research, personal "
+        "and non-commercial use are free; commercial use requires under USD 1M annual revenue. See the model repo's "
+        "NOTICE and https://stability.ai/license.",
         "Shuttrr's build repacks Sand AI's weights for Apple silicon; it is not made or endorsed by Sand AI.",
     ],
 }
+# Public download: repo, folder, pinned revision and 116 files are set from the uploaded build. `check_remote` makes
+# the engine verify every pinned file before it says the model is available. Manifest sha256s cover the LFS weights;
+# small files stay None because Hugging Face reports no sha256 for non-LFS siblings (verified after upload for
+# merges.txt and vocab.json).
 CATALOG["magi2-preview"] = {
     "name": "MAGI-2 preview (Beta)",
     "summary": "10 second videos with sound from a text prompt: picture and audio made together. By Sand AI.",
     "beta": True,
     "kind": "video", "adapter": "magi2", "family": "magi2", "variant": "magi2-preview",
-    "repo": "", "source": "sand-ai/MAGI-2-preview", "folder": "MAGI-2-preview-Shuttrr",
-    # transformer 67 GB (NVFP4 experts) + text encoder 52 GB + Wan2.2 VAE + Stable Audio decoder
-    "size_gb": 121.0, "size_approximate": True, "min_memory_gb": 16,
-    "local_only": True, "licence": MAGI2_LICENCE,
-    "needs": ["mlx>=0.31", "tokenizers>=0.20", "soundfile"],
+    "repo": "SarthakRawool/MAGI-2-preview-MLX-LowMem", "source": "sand-ai/MAGI-2-preview",
+    "folder": "MAGI-2-preview-MLX-LowMem",
+    # transformer 66.9 GiB (NVFP4 experts) + text encoder 46.3 GiB + Wan2.2 VAE + Stable Audio decoder
+    "size_gb": round(sum(f["size"] for f in MAGI2_PREVIEW["files"]) / GB, 1),
+    "min_memory_gb": 16,
+    "revision": MAGI2_PREVIEW["revision"], "files": MAGI2_PREVIEW["files"], "check_remote": True,
+    "licence": MAGI2_LICENCE,
+    "needs": ["mlx>=0.31", "tokenizers>=0.20", "huggingface_hub>=0.34"],
     "check_files": ["shuttrr.json", "transformer", "text_encoder", "vae", "audio_vae"],
-    "default_size": (448, 256), "default_steps": 40, "frames": 125, "fps": 12.5, "audio": True,
+    "default_size": (448, 256), "default_steps": 50, "frames": 125, "fps": 12.5, "audio": True,
 }
 LOCAL_ONLY_NOTE = "Coming soon: no download yet. A build made on this Mac can be added in config.json."
 AUDIO_FRAMES_PER_S = 44100 / 2048
@@ -875,7 +885,7 @@ def makes_line(model_id: str, total_bytes: int) -> str:
         return f"Makes {'480p' if h < 700 else '720p'} talking videos on this Mac"
     if e["adapter"] == "magi2":
         from shutter.adapters.magi2 import seconds_per_step
-        sec = seconds_per_step(h, w) * int(e.get("default_steps", 40))
+        sec = seconds_per_step(h, w) * int(e.get("default_steps", 50))
         return f"Makes 10 s {w}x{h} clips with sound, about {_minutes(sec)} each on this Mac (estimate)"
     if e["adapter"] == "wan" and e.get("shape"):
         fps = _wan_fps(e)

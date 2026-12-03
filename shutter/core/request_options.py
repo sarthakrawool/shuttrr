@@ -233,8 +233,9 @@ def _clean_values(body: dict[str, Any]) -> dict[str, Any]:
 # guidance (picture), audio guidance (sound) and shift can be set: frames are fixed, there is no tiled decode and no
 # memory step (the model always streams its layers from the SSD; `chunk` follows this Mac's memory).
 MAGI2_FIELDS = ("width", "height", "steps", "guidance", "audio_guidance", "shift")
-MAGI2_DEFAULTS = {"width": 256, "height": 448, "frames": 125, "fps": 12.5, "steps": 40, "guidance": 5.0,
-                  "audio_guidance": 7.0, "shift": 7.0}
+MAGI2_DEFAULTS = {"width": 256, "height": 448, "frames": 125, "fps": 12.5,
+                  "steps": 50,   # 30-step samples looked rough; 50 is the recommended default
+                  "guidance": 5.0, "audio_guidance": 7.0, "shift": 7.0}
 LIMITS_MAGI2 = {"min_side": 128, "max_side": 1088, "size_multiple": 16, "frames_min": 125, "frames_max": 125,
                 "frames_rule": "fixed", "steps_min": 1, "steps_max": 200, "guidance_min": 1.0, "guidance_max": 20.0,
                 "audio_guidance_min": 1.0, "audio_guidance_max": 20.0, "shift_min": 0.5, "shift_max": 20.0,

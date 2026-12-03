@@ -49,3 +49,11 @@ LongCat-Video-Avatar model card from Meituan. Check those terms before commercia
 Z-Image Turbo (Tongyi-MAI, Apache License 2.0, https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) is downloaded on
 request as the mflux-community 8-bit build (https://huggingface.co/mflux-community/z-image-turbo-mflux-q8,
 Apache License 2.0), pinned to one revision and checked file by file against its SHA-256.
+
+MAGI-2 preview (Sand AI, Apache License 2.0, https://huggingface.co/sand-ai/MAGI-2-preview) weights are staged
+for SarthakRawool/MAGI-2-preview-MLX-LowMem but are not downloadable yet (the catalog entry stays "Coming soon"
+until the owner approves the upload). A Shuttrr build made with `shutter/families/magi2/convert.py` repacks
+https://huggingface.co/colinb83/MAGI-2-preview-NVFP4 (Apache License 2.0, a quantised repack of Sand AI's model:
+its MoE experts are NVFP4, everything else bf16) together with the Wan2.2 VAE (Apache-2.0, Wan-AI / Alibaba, see
+`docs/WAN.md`) and the Stable Audio Open 1.0 (Stability AI Community License, https://huggingface.co/stabilityai/stable-audio-open-1.0). Check those terms
+before commercial use.

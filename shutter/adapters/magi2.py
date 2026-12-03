@@ -8,6 +8,8 @@ The folder holds transformer/ (40 layer files, experts in NVFP4, ~67 GB), text_e
 layers bf16, ~52 GB), vae/ (Wan2.2) and audio_vae/ (Stable Audio Open decoder).
 
 Request fields: prompt, negative_prompt (default: Sand AI's), width / height (multiples of 16), steps, seed.
+Recommended defaults: 448x256, 50 steps, shift 7.0, video guidance 5.0, audio guidance 7.0, stream residency,
+chunk chosen from this Mac's memory. 30 steps is allowed but is not recommended: its output looked rough.
 Clips are always 10 seconds (the only length the model supports): 125 frames at 12.5 fps plus a 44.1 kHz stereo track.
 Params:
 
@@ -38,7 +40,7 @@ from shutter.adapters.base import Adapter, RunContext
 from shutter.types import GB, Job, JobRequest, MemoryEstimate
 
 DEFAULT_SIZE = (448, 256)  # height, width (portrait, the model's own 896x512 shape at half size)
-DEFAULT_STEPS = 40
+DEFAULT_STEPS = 50   # 30 steps looked rough; 50 is the recommended default (estimated ~20 min at 448x256)
 LAYER_SLOT = 1_920_000_000
 TEXT_SLOT = 900_000_000
 
@@ -49,12 +51,11 @@ def tokens_for(h: int, w: int) -> int:
 
 def seconds_per_step(h: int, w: int) -> float:
     """Two forward passes per step, fitted on an M5 Max (attention ~ tokens^2, the rest ~ tokens); scaled for other
-    chips later from measurements."""
+    chips later from measurements. The SSD streaming is overlapped and never in the step time."""
     t = tokens_for(h, w)
     attn = 40 * 1.0 * (t / 57900) ** 2
     rest = 40 * 1.3 * (t / 57900)
-    io = 67 / 12.0
-    return round(2 * (attn + rest) + io * 0, 1)
+    return round(2 * (attn + rest), 1)
 
 
 def activation_bytes(tokens: int, chunk: int = 8192) -> int:
@@ -120,7 +121,8 @@ class Magi2Adapter(Adapter):
     def describe(self) -> dict[str, Any]:
         d = super().describe()
         d.update(label="MAGI-2 preview (Beta)", variant="magi2-preview", task="t2v", audio=True, seconds=10,
-                 fps=12.5, licence="Apache-2.0 (Sand AI)")
+                 fps=12.5,
+                 licence="Apache-2.0 (Sand AI; audio decoder: Stability AI Community License)")
         return d
 
     # ---- request -> settings

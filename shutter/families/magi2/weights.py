@@ -263,6 +263,9 @@ class MixedLayers(LayerSource):
             with self.stream.layer(i) as w:
                 yield w
 
+    def stats(self) -> dict:
+        return self.stream.stats() if self.stream else {"read_s": 0.0, "wait_s": 0.0, "gb_read": 0.0, "slot_gb": 0.0}
+
     def close(self):
         self.res.close()
         if self.stream:

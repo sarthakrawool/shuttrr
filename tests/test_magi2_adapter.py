@@ -34,7 +34,7 @@ def test_chunk_follows_this_macs_memory():
 @pytest.mark.parametrize("total,chunk", [(16, 2048), (36, 4096), (128, 8192)])
 def test_settings_defaults(monkeypatch, total, chunk):
     s = adapter(total=total * GB, monkeypatch=monkeypatch).settings_for(req())
-    assert (s.height, s.width, s.steps) == (448, 256, 40)
+    assert (s.height, s.width, s.steps) == (448, 256, 50)   # 30 steps is allowed but not recommended
     assert s.chunk == chunk and s.resident_layers == 0
     assert (s.video_guidance, s.audio_guidance, s.shift) == (5.0, 7.0, 7.0)
 
@@ -116,7 +116,7 @@ def test_request_options_shape(cfg):
     o = ro.request_options(cfg, MID, 16 * GB)
     assert o["editable"] and o["kind"] == "video" and o["audio"] is True
     assert o["fixed_frames"] == 125 and o["clip_seconds"] == 10.0 and o["memory_step"] is False
-    assert o["defaults"] == {"width": 256, "height": 448, "frames": 125, "fps": 12.5, "steps": 40, "guidance": 5.0,
+    assert o["defaults"] == {"width": 256, "height": 448, "frames": 125, "fps": 12.5, "steps": 50, "guidance": 5.0,
                              "audio_guidance": 7.0, "shift": 7.0}
     assert [(s["width"], s["height"]) for s in o["sizes"]] == [(256, 448), (448, 256), (512, 896), (896, 512)]
     assert o["limits"]["frames_rule"] == "fixed" and o["limits"]["size_multiple"] == 16
@@ -152,27 +152,33 @@ def test_save_and_reset_defaults(cfg):
     assert ro.request_options(Config.load(), MID, 16 * GB)["user_defaults"] == {}
 
 
-def test_catalog_entry_is_coming_soon(cfg):
+def test_catalog_entry_is_downloadable(cfg):
     e = cat.CATALOG[MID]
-    assert e["adapter"] == "magi2" and e["min_memory_gb"] == 16 and e["local_only"]
-    assert e["licence"]["name"] == "Apache License 2.0" and any("Sand AI" in p for p in e["licence"]["points"])
+    assert e["adapter"] == "magi2" and e["min_memory_gb"] == 16 and not e.get("local_only")
+    assert e["licence"]["name"].startswith("Apache License 2.0") and any("Sand AI" in p for p in e["licence"]["points"])
+    assert any("Stability AI Community License" in p for p in e["licence"]["points"])
+    assert e["repo"] == "SarthakRawool/MAGI-2-preview-MLX-LowMem" and e["check_remote"]
+    assert e["revision"] == "30ac98b02cedeb971a6e5e7bc942f6d9e5efee06"
+    assert len(e["files"]) == 116 and e["size_gb"] == 116.2
     assert cat.licence_accepted(cfg, MID)            # Apache: no click-through
-    assert not cat.remote_ready(MID)
+    # the live HF API reports these exact sizes and sha256s; small non-LFS files have sha256 None
+    have = [{"path": f["path"], "size": f["size"], "sha256": f["sha256"]} for f in e["files"]]
+    cat._remote_cache.pop(MID, None)
+    assert cat.remote_ready(MID, files_of=lambda repo: have)
     assert cat.default_request_any(MID, 16 * GB) == (448, 256, 125)
     f = cat.classify_fit(MID, 16 * GB, baseline=3 * GB)
     assert f["level"] == "barely" and not f["measured"]
     assert "10 s 256x448 clips with sound" in cat.makes_line(MID, 16 * GB)
     assert "estimate" in cat.memory_line(MID, 16 * GB)
-    with pytest.raises(cat.DownloadError):
-        cat.download(MID, Config.load())
 
 
 def test_catalog_row(cfg, monkeypatch):
     monkeypatch.setattr(cat, "total_memory", lambda: 16 * GB)
+    monkeypatch.setattr(cat, "remote_ready", lambda mid, *a, **k: True)
     c = Config.load()
     c.models.pop(MID)
     row = next(r for r in cat.catalog_rows(c) if r["id"] == MID)
-    assert not row["installed"] and not row["available"] and "Coming soon" in row["availability_note"]
+    assert not row["installed"] and row["available"] and row["availability_note"] == ""
     assert row["source"] == "sand-ai/MAGI-2-preview" and row["audio"] is True and row["beta"]
     # a local build in config counts as installed
     d = Path(cfg.models[MID]["dir"])
@@ -190,6 +196,7 @@ def test_api_refuses_the_download(cfg, monkeypatch):
     from shutter.core.memory import FakeProbe
     from shutter.server.api import create_app
     monkeypatch.setattr(cat, "total_memory", lambda: 16 * GB)
+    monkeypatch.setattr(cat, "remote_ready", lambda mid, *a, **k: False)   # never start a real 116 GB download
     eng = Engine(Config.load(), probe=FakeProbe(), protected=[], watch_interval_s=0, sample_interval_s=0.01)
     c = TestClient(create_app(eng))
     assert c.post(f"/v1/catalog/{MID}/download").status_code == 409
