@@ -33,8 +33,21 @@ HERE = Path(__file__).resolve().parent
 MODES = ("full", "detail")
 
 
+def bundled_helper() -> Optional[Path]:
+    """The face helper the app build ships pre-compiled (app/scripts/build_app.sh: <engine>/bin/shuttrr-facedetect),
+    so Macs without Apple's command line tools (no swiftc) still get face tracking."""
+    exe = HERE.parent.parent.parent / "bin" / "shuttrr-facedetect"
+    if exe.is_file() and os.access(exe, os.X_OK):
+        return exe
+    return None
+
+
 def helper_path() -> Optional[Path]:
-    """The compiled face helper, built with swiftc into <shutter home>/bin on first use (None if it can't be)."""
+    """The face helper: the app's pre-compiled one, else built with swiftc into <shutter home>/bin on first use (None
+    if neither is possible)."""
+    exe = bundled_helper()
+    if exe is not None:
+        return exe
     home = Path(os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser()
     src = HERE / "facedetect.swift"
     out = home / "bin" / "qwen-facedetect"

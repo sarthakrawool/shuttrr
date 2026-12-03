@@ -94,6 +94,8 @@ class Settings:
     loras: list = field(default_factory=list)            # [(path, strength)]
     dense: bool = False
     vsa_impl: str = "flash"
+    face_fix: int = 0                                    # face fix refine steps: 0 off, 1 (default on), 2 stronger
+    face_canvas: Optional[int] = None                    # 512 / 768; None = by free memory (facerefine.pick_canvas)
     notes: list[str] = field(default_factory=list)
     references: list = field(default_factory=list)       # ref2va.Ref, in order (FastH3 Omni)
     reference_max_pixels: Optional[int] = None           # ref2va.max_pixels_of; None = the trained sizes
@@ -344,6 +346,7 @@ class FastH3Pipeline:
         self.decode_batch: Optional[int] = None   # ViT tiles per batch in the video decode (default 4)
         self.chunked_decode: Optional[bool] = None  # None = default (clip by clip); False = the whole clip at once
         self.save_latents: Optional[str] = None   # .npz path: keep the denoised latents (decode tests)
+        self.face_fix_before: Optional[str] = None  # .mp4 path: also write the clip as it was before the face fix
         self.decoder_bf16: bool = False           # load the video decoder in bfloat16 (4.5 GB instead of 9.0; 16 GB profile)
         # read the video decoder's 36 ViT blocks one at a time during the decode (vae_video.frames_layerwise): same
         # frames as a batch-1 decode, the decoder's 9 GB of float32 weights never in memory at once.
@@ -852,7 +855,17 @@ class FastH3Pipeline:
                 frames = np.ascontiguousarray(frames[:, top:top + ch, left:left + cw])
             else:
                 s.notes.append(f"crop {cw}x{ch} is larger than the {fw}x{fh} frames: not cropped")
-        self.report(0.96, "decoding the sound")
+        if s.face_fix:
+            from shutter.families.fasth3 import facerefine as FR
+            before = frames
+            fr_rung = rung if rung in ("resident", "split") else "stream_tight"
+            ff = FR.run(self, s.prompt, frames, audio, fr_rung, s.seed, steps=int(s.face_fix), want=s.face_canvas)
+            frames = ff.frames
+            s.notes.append(ff.note)
+            self.timings["face_fix"] = dict(ff.info, applied=ff.applied, rung=fr_rung)
+            gc.collect()
+            mx.clear_cache()
+        self.report(0.99, "decoding the sound")
         avae = load_audio_vae(self.dir / "audio_vae")
         acfg = avae.config
         au = PK.unpack_audio(audio[held_audio:], al)
@@ -869,6 +882,8 @@ class FastH3Pipeline:
         wav = out_path.with_suffix(".wav")
         write_wav(wav, wave_lr, rate)
         write_mp4(out_path, frames, wav)
+        if s.face_fix and self.face_fix_before:
+            write_mp4(Path(self.face_fix_before), before, wav)
         self.meter.close()
         return {"output": str(out_path), "audio": str(wav), "frames": int(frames.shape[0]),
                 "width": int(frames.shape[2]), "height": int(frames.shape[1]), "rows": int(packed.rows),

@@ -1255,6 +1255,11 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     var decodeChoices: [StylePreset] = []
     var attentionChoices: [StylePreset] = []
     var precisionChoices: [StylePreset] = []
+    /// FastH3: the Face fix setting is offered (this Mac has room for it) and where it starts: "on" (recommended,
+    /// 1 refine step), "strong" (2 steps) or "off".
+    var faceFix: Bool = false
+    var faceFixDefault: String = "off"
+    var faceFixNote: String = ""
 
     enum CodingKeys: String, CodingKey {
         case videoUpscale = "video_upscale", factors, memoryChoices = "memory_choices",
@@ -1270,7 +1275,7 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         case skinLoraInstalled = "skin_lora_installed"
         case sizes, limits, estimate
         case audio, fixedFrames = "fixed_frames", clipSeconds = "clip_seconds", memoryStep = "memory_step"
-        case audio, fixedFrames = "fixed_frames", clipSeconds = "clip_seconds", memoryStep = "memory_step"
+        case faceFix = "face_fix", faceFixDefault = "face_fix_default", faceFixNote = "face_fix_note"
     }
 
     var isImage: Bool { kind == "image" }
@@ -1303,6 +1308,9 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         portraitDefault = c.value(.portraitDefault, false)
         preserveFaceChoices = c.value(.preserveFaceChoices, [])
         preserveFaceDefault = c.value(.preserveFaceDefault, "off")
+        faceFix = c.value(.faceFix, false)
+        faceFixDefault = c.value(.faceFixDefault, "off")
+        faceFixNote = c.value(.faceFixNote, "")
         portraitPreserveFace = c.value(.portraitPreserveFace, "full")
         skinStrengthDefault = c.value(.skinStrengthDefault, 0.6)
         skinStrengthMin = c.value(.skinStrengthMin, 0)
