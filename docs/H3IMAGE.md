@@ -45,7 +45,7 @@ Register it:
 
 ## Request
 
-`POST /v1/jobs` with `model`, `prompt`, `width` / `height` (multiples of 32, 256..4096 (16 MP), default 1024x1024), `seed`.
+`POST /v1/jobs` with `model`, `prompt`, `width` / `height` (multiples of 32, 256..4096 (16 MP), default 2048x2048 (4 MP)), `seed`.
 Params: `count` (1..8), `style` (`"3d-animated"`), `mode` / `efficiency` / `rung`. `steps`, `guidance` and
 `negative_prompt` are not used (the model runs its own 6 steps, CFG 1); a note in the result says so. The seed gives
 the same starting noise as `sd-cli --rng cpu` (PyTorch's CPU generator).

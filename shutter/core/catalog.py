@@ -579,7 +579,9 @@ CATALOG["minimax-h3-image-8bit"] = {
     # added in 0.3.5 (HF revision 2640fe93): an install from 0.3.3 / 0.3.4 lacks them and is offered just these
     "update_parts": {"folders": ["vision", "vae_encoder"], "label": "picture reader for reference pictures"},
     "checked_on": H3IMAGE_CHECKED,
-    "image_default_size": (640, 512), "image_default_steps": 6,
+    # (height, width): 2048x2048 = 4 MP is the default for text to image. Measured on a 16 GB M5 at stream_tight
+    # (165 s, 4.76 GB peak; see H3IMAGE_CHECKED), so it fits without giving up the 512x640 quick option.
+    "image_default_size": (2048, 2048), "image_default_steps": 6,
     "sample": {"prompt": "A friendly cartoon robot holding a big white sign that reads HELLO, clean 3D animation "
                          "style, soft studio lighting", "width": 512, "height": 640, "seed": 42},
 }
