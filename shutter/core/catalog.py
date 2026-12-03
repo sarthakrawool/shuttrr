@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, MAGI2_PREVIEW, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN
+from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, MAGI2_PREVIEW, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN, FASTH3_OMNI
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -703,6 +703,39 @@ CATALOG["magi2-preview"] = {
     "default_size": (448, 256), "default_steps": 50, "frames": 125, "fps": 12.5, "audio": True,
 }
 LOCAL_ONLY_NOTE = "Coming soon: no download yet. A build made on this Mac can be added in config.json."
+
+# FastH3 Omni 8-Step V1 (shutter/adapters/fasth3.py): FastVideo's reference-conditioned ref2va distill of MiniMax
+# H3. The adapter reads fastvideo_inference.json and recognises model_type ref2va. The HF card labels the licence
+# "minimax-h3-community", the short form of the same agreement. LICENSE and this entry use the full name returned
+# by the upstream HF API as license_name. The package is public; no local_only or coming_soon flag applies.
+CATALOG["fasth3-omni-8step-4bit"] = {
+    "name": "FastH3 Omni (MiniMax H3) (Beta)", "variant_label": "4-bit, low memory",
+    "kind": "video", "adapter": "fasth3", "family": "fasth3", "variant": "fasth3-omni-8-step-v1",
+    "group": "fasth3", "beta": True, "check_remote": True, "licence": FASTH3_LICENCE,
+    "repo": "SarthakRawool/FastH3-Omni-8-Step-V1-MLX-4bit-LowMem",
+    "folder": "FastH3-Omni-8-Step-V1-MLX-4bit-LowMem",
+    "revision": FASTH3_OMNI["revision"], "files": FASTH3_OMNI["files"],
+    "size_gb": round(sum(f["size"] for f in FASTH3_OMNI["files"]) / GB, 1),
+    "min_memory_gb": 24, "min_total_gb": 24,
+    "needs": ["mlx>=0.31", "tokenizers>=0.20", "huggingface_hub>=0.34"],
+    "check_files": ["fasth3.json", "fastvideo_inference.json", "transformer/model.safetensors.index.json",
+                    "text_encoder", "vision", "video_vae", "audio_vae", "tokenizer", "x2"],
+    "default_request": (352, 640, 124),
+    "summary": "Video with sound from a text prompt plus ordered picture, video and sound references, in 8 steps. "
+               "Licensed by MiniMax, not for use in the EU, the UK, South Korea or the USA.",
+    "checked_on": [
+        dict(_FASTH3_STUDIO, date="2026-12-03", size="352x640",
+             peaks_gb={"stream_tight": 16.5}, seconds={"stream_tight": 228}, gen_peak_gb=16.5,
+             note="adaptive, dense attention, 25.4 s/step, swap flat; picture checked"),
+        dict(_FASTH3_STUDIO, date="2026-12-03", size="352x640",
+             peaks_gb={"stream_tight": 16.5}, seconds={"stream_tight": 272}, gen_peak_gb=16.5,
+             note="shipped default: NAX sparse kernel, 30.8 s/step, swap flat; picture checked"),
+        dict(_FASTH3_STUDIO, date="2026-12-03", size="352x640",
+             peaks_gb={"stream_tight": 22.1}, seconds={"stream_tight": 185}, gen_peak_gb=22.1,
+             note="opt-in reference K/V reuse, 18.3 s/step, swap flat; approximate picture"),
+    ],
+}
+
 AUDIO_FRAMES_PER_S = 44100 / 2048
 
 # Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
