@@ -4,7 +4,7 @@ Configure a model with the folder `python -m shutter.families.h3image.convert` b
 
     "models": {"minimax-h3-image": {"adapter": "h3-image", "dir": "~/.shutter/models/MiniMax-H3-Image-Shuttrr"}}
 
-Request fields: prompt, width / height (multiples of 32, 256..4096 = 16 MP, default 1024x1024), seed. The model always runs
+Request fields: prompt, width / height (multiples of 32, 256..4096 = 16 MP, default 2048x2048 = 4 MP), seed. The model always runs
 its own six steps without guidance, so `steps`, `guidance` and `negative_prompt` are not used (a note says so).
 Reference pictures: inputs "image", "image_2", "image_3" or params "images" (paths on this Mac), referred to in the
 prompt as <Picture 1>, <Picture 2>, <Picture 3> (shutter/families/h3image/refs.py; needs the build's vision/ and
@@ -172,10 +172,13 @@ class H3ImageAdapter(ZImageAdapter):
 
     # ---- request -> settings
     def settings_for(self, request: JobRequest):
+        from shutter.core.catalog import CATALOG
         from shutter.core.request_options import IMAGE_STYLES, styled_prompt
         from shutter.families.h3image.pipeline import Settings, align
         p = request.params or {}
-        dh, dw = self._opt("default_size", None) or (1024, 1024)
+        # the catalog's 4 MP starting size, kept here for requests that omit width / height entirely
+        mac_default = (CATALOG.get(self.model_id) or {}).get("image_default_size") or (1024, 1024)
+        dh, dw = self._opt("default_size", None) or mac_default
         h = int(request.height or p.get("height") or dh)
         w = int(request.width or p.get("width") or dw)
         count = int(p.get("count", 1) or 1)

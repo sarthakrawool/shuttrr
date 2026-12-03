@@ -321,7 +321,7 @@ def test_catalog_entry_pinned_with_licence_gate():
     assert any("MiniMax-H3-Image" in p for p in e["licence"]["points"])
     fit = C.classify_fit("minimax-h3-image-8bit", 16 * GB, baseline=3 * GB)
     assert fit["level"] == "recommended" and fit["measured"]
-    assert C.default_request_any("minimax-h3-image-8bit", 16 * GB)[:2] == (640, 512)
+    assert C.default_request_any("minimax-h3-image-8bit", 16 * GB)[:2] == (2048, 2048)   # 4 MP
 
 
 def test_vae_tiles_every_supported_size():
