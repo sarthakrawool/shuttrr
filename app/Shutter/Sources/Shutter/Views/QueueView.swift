@@ -324,6 +324,8 @@ private struct JobRow: View {
                     PlayButton(files: job.audioOutputs)
                 } else if job.state == .done && !job.imageOutputs.isEmpty {
                     ImageThumbButton(files: job.imageOutputs)
+                } else if job.state == .done && !job.videoOutputs.isEmpty {
+                    VideoThumbButton(files: job.videoOutputs, sound: job.videoHasSound)
                 } else {
                     Color.clear.frame(height: 1)
                 }
@@ -356,6 +358,11 @@ private struct JobMenu: View {
         if job.imageOutputs.count > 1 {
             Button("Open Pictures") {
                 for f in job.imageOutputs { NSWorkspace.shared.open(URL(fileURLWithPath: f)) }
+            }
+        }
+        if let clip = job.videoOutputs.first {
+            Button(job.videoHasSound ? "Play Clip (with Sound)" : "Play Clip") {
+                NSWorkspace.shared.open(URL(fileURLWithPath: clip))
             }
         }
         if let path = job.outputPath {

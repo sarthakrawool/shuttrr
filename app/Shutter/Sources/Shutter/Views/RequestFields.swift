@@ -13,11 +13,23 @@ struct RequestDraft: Equatable {
     var fps: Double = 0
     /// An image model: no frames, duration, shift or tiled decode.
     var image = false
+    /// Sound guidance (MAGI-2); empty for models without a sound track.
+    var audioGuidance = ""
+    /// The model always makes this many frames (MAGI-2): no frames, duration or tiled decode fields.
+    var fixedFrames: Int?
 
     init() {}
 
+    /// The draft for these values with the fields `options` offers.
+    init(_ v: RequestValues, options: RequestOptions) {
+        self.init(v, image: options.isImage)
+        fixedFrames = options.fixedFrames
+        if let f = fixedFrames { frames = String(f) }
+    }
+
     init(_ v: RequestValues, image: Bool = false) {
         self.image = image
+        audioGuidance = v.audioGuidance.map(RequestValues.text) ?? ""
         width = v.width.map(String.init) ?? ""
         height = v.height.map(String.init) ?? ""
         frames = v.frames.map(String.init) ?? ""
@@ -42,9 +54,10 @@ struct RequestDraft: Equatable {
         v.steps = Self.int(steps)
         v.guidance = Self.number(guidance)
         if image { return v }
-        v.frames = Self.int(frames)
+        v.frames = fixedFrames ?? Self.int(frames)
         v.shift = Self.number(shift)
-        v.vaeTile = vaeTile
+        if !audioGuidance.isEmpty { v.audioGuidance = Self.number(audioGuidance) }
+        if fixedFrames == nil { v.vaeTile = vaeTile }
         return v
     }
 
@@ -56,6 +69,7 @@ struct RequestDraft: Equatable {
         if v.steps == nil { return "Steps must be a whole number." }
         if !guidance.isEmpty, v.guidance == nil { return "Guidance must be a number." }
         if !shift.isEmpty, v.shift == nil { return "Shift must be a number." }
+        if !audioGuidance.isEmpty, v.audioGuidance == nil { return "Audio guidance must be a number." }
         return nil
     }
 
@@ -83,12 +97,13 @@ struct RequestDraft: Equatable {
         case "steps": steps = String(Int(fix))
         case "guidance": guidance = RequestValues.text(fix)
         case "shift": shift = RequestValues.text(fix)
+        case "audio_guidance": audioGuidance = RequestValues.text(fix)
         default: return false
         }
         return true
     }
 
-    static let fields = ["width", "height", "frames", "steps", "guidance", "shift"]
+    static let fields = ["width", "height", "frames", "steps", "guidance", "shift", "audio_guidance"]
 }
 
 /// Size, length, steps, guidance, shift and tiled decode: the same fields in the new request sheet and in a
@@ -132,6 +147,8 @@ struct RequestValueFields: View {
                                   + "takes about twice as long.")
                     }
                 }
+            } else if let fixed = options.fixedFrames {
+                fixedLengthFields(frames: fixed)
             } else {
             row(issues: ["frames", "duration", "steps"]) {
                 LabeledField("Frames") {
@@ -170,7 +187,46 @@ struct RequestValueFields: View {
     }
 
     private static let shown: Set<String> = ["width", "height", "size", "frames", "duration", "steps",
-                                             "guidance", "shift", "vae_tile"]
+                                             "guidance", "shift", "vae_tile", "audio_guidance"]
+
+    /// A model that always makes clips of one length (MAGI-2, 10 s with sound): the length is shown, not asked;
+    /// the sound's own guidance sits next to the picture's.
+    @ViewBuilder
+    private func fixedLengthFields(frames: Int) -> some View {
+        row(issues: ["frames", "steps"]) {
+            LabeledField("Length") {
+                HStack(spacing: Theme.Space.s2) {
+                    Image(systemName: options.audio ? "speaker.wave.2.fill" : "film")
+                        .foregroundStyle(Theme.Palette.violet)
+                    Text(lengthText(frames: frames))
+                        .font(Theme.Fonts.row)
+                        .foregroundStyle(Theme.Palette.ink)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: Theme.Metric.fieldHeight, alignment: .leading)
+                .help("This model always makes clips of this length (\(frames) frames).")
+            }
+            LabeledField("Steps") { TextField("", text: $draft.steps).kitField() }
+        }
+        row(issues: ["guidance", "audio_guidance", "shift"]) {
+            LabeledField(options.audio ? "Picture guidance" : "Guidance") {
+                TextField("", text: $draft.guidance).kitField()
+            }
+            if options.defaults.audioGuidance != nil {
+                LabeledField("Sound guidance") {
+                    TextField("", text: $draft.audioGuidance).kitField()
+                        .help("How closely the sound follows the prompt.")
+                }
+            }
+            LabeledField("Shift") { TextField("", text: $draft.shift).kitField() }
+        }
+    }
+
+    private func lengthText(frames: Int) -> String {
+        let secs = options.clipSeconds ?? (draft.fps > 0 ? Double(frames - 1) / draft.fps : 0)
+        let len = secs > 0 ? "\(RequestValues.text(secs)) s" : "\(frames) frames"
+        return options.audio ? "\(len), with sound" : len
+    }
 
     private var sizeChoice: Binding<String> {
         Binding(

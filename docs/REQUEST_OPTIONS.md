@@ -70,3 +70,28 @@ portrait controls: `portrait` (offer the Portrait switch), `portrait_default`, `
 `params.preset` ("portrait" / "none"), `params.preserve_face` and, with the preset on, `params.skin_strength`.
 The Rust engine (shutterd) answers the same `GET /v1/models/<id>/request-options` for Qwen-Image-Edit models
 (`daemon/src/qwen.rs`; other models 404 there) and checks these params and the picture count (at most 3) at submit.
+## MAGI-2 preview (video with sound)
+
+`magi2` models (Sand AI's MAGI-2 preview, Beta) always make 10 second clips: 125 frames at 12.5 fps plus a 44.1 kHz
+stereo track in the same mp4. Their request options say so, and the app shows "10 s, with sound" instead of the frames,
+duration and tiled decode fields, and leaves out the memory step (the model always streams its layers from the SSD):
+
+```json
+{"kind": "video", "audio": true, "fixed_frames": 125, "clip_seconds": 10.0, "memory_step": false,
+ "defaults": {"width": 256, "height": 448, "frames": 125, "fps": 12.5, "steps": 50, "guidance": 5.0,
+              "audio_guidance": 7.0, "shift": 7.0},
+ "sizes": [256x448, 448x256, 512x896, 896x512], "limits": {"frames_rule": "fixed", "size_multiple": 16, ...}}
+```
+
+- Editable: width / height (multiples of 16, 128 to 1088), steps, `guidance` (picture), `audio_guidance` (sound) and
+  `shift`. A job sends `audio_guidance` and `shift` in `params`; frames, duration and `vae_tile` are ignored.
+- Saved defaults keep only those fields (`default_audio_guidance` in the model's options); the adapter reads them when
+  a request leaves a field out.
+- The estimate uses the same peak as the adapter (`shutter.adapters.magi2.peak_bytes`) with the chunk this Mac's memory
+  picks (`chunk_for`: under 24 GB 2048 tokens, under 64 GB 4096, else 8192; `params.chunk` or the model's `chunk`
+  option override it). Times are scaled from forward passes measured on an M5 Max and always say "(estimate)".
+- The catalog lists `magi2-preview` as a downloadable beta (public Shuttrr build, pinned revision). A build made on
+  this Mac can still be used through config.json:
+  `"models": {"magi2-preview": {"adapter": "magi2", "dir": "~/.shutter/models/MAGI-2-preview-Shuttrr"}}`.
+- `GET /v1/models` rows carry `"audio": true` for it (the Models page says "Video + sound"); a finished job's result has
+  `"audio": true`, and the Requests list plays the clip with its sound in a popover.

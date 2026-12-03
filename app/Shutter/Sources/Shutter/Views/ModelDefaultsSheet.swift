@@ -55,7 +55,7 @@ struct ModelDefaultsSheet: View {
                     Button("Save") { save() }
                         .buttonStyle(.kit(.ink))
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(busy || options.map { draft == RequestDraft($0.defaults, image: $0.isImage) } ?? true)
+                        .disabled(busy || options.map { draft == RequestDraft($0.defaults, options: $0) } ?? true)
                 }
             }
             .padding(.horizontal, Theme.Space.s5)
@@ -192,7 +192,7 @@ struct ModelDefaultsSheet: View {
     private func adopt(_ o: RequestOptions) {
         options = o
         vaePick = o.vae?.selected ?? ""
-        draft = RequestDraft(o.defaults, image: o.isImage)
+        draft = RequestDraft(o.defaults, options: o)
         estimate = o.estimate
         phase = .ready
     }
@@ -211,7 +211,7 @@ struct ModelDefaultsSheet: View {
 
     private func refreshEstimate() async {
         guard let options, options.editable else { return }
-        if draft == RequestDraft(options.defaults, image: options.isImage), let e = options.estimate {
+        if draft == RequestDraft(options.defaults, options: options), let e = options.estimate {
             estimate = e
             return
         }
@@ -240,6 +240,7 @@ struct ModelDefaultsSheet: View {
         if v.steps != mac.steps || mine.steps != nil { body.steps = v.steps }
         if v.guidance != mac.guidance || mine.guidance != nil { body.guidance = v.guidance }
         if v.shift != mac.shift || mine.shift != nil { body.shift = v.shift }
+        if v.audioGuidance != mac.audioGuidance || mine.audioGuidance != nil { body.audioGuidance = v.audioGuidance }
         if v.vaeTile != mac.vaeTile || mine.vaeTile != nil { body.vaeTile = v.vaeTile }
         guard !body.isEmpty else {
             onDone()

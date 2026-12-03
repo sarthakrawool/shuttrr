@@ -380,6 +380,8 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
     /// While a request runs on this model: the memory step it uses and whether most of it streams from the SSD.
     var inUseRung: String = ""
     var inUseResidency: String = ""
+    /// A video model whose clips carry sound (MAGI-2).
+    var audio: Bool = false
 
     struct InUse: Decodable {
         var rung: String?
@@ -387,7 +389,7 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, family, kind, task, dir, installed, state, waiting, name
+        case id, family, kind, task, dir, installed, state, waiting, name, audio
         case loadedBytes = "loaded_bytes"
         case loadRequest = "load_request"
         case loadError = "load_error"
@@ -414,6 +416,7 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
         canLoad = c.value(.canLoad, true)
         loadHint = c.value(.loadHint, "")
         loadedResidency = c.value(.loadedResidency, "")
+        audio = c.value(.audio, false)
         if let u = try? c.decodeIfPresent(InUse.self, forKey: .inUse) {
             inUseRung = u.rung ?? ""
             inUseResidency = u.residency ?? ""
@@ -997,8 +1000,12 @@ struct RequestValues: Codable, Equatable, Sendable {
     var shift: Double?
     var fps: Double?
     var vaeTile: Bool?
+    /// Guidance of the sound track (MAGI-2: video with sound); nil for models without one.
+    var audioGuidance: Double?
 
-    enum CodingKeys: String, CodingKey { case width, height, frames, steps, guidance, shift, fps, vaeTile = "vae_tile" }
+    enum CodingKeys: String, CodingKey {
+        case width, height, frames, steps, guidance, shift, fps, vaeTile = "vae_tile", audioGuidance = "audio_guidance"
+    }
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -1011,6 +1018,7 @@ struct RequestValues: Codable, Equatable, Sendable {
         shift = c.optional(.shift)
         fps = c.optional(.fps)
         vaeTile = c.optional(.vaeTile)
+        audioGuidance = c.optional(.audioGuidance)
     }
 
     var isEmpty: Bool { self == RequestValues() }
@@ -1022,6 +1030,7 @@ struct RequestValues: Codable, Equatable, Sendable {
         if let frames { parts.append("\(frames) frames") }
         if let steps { parts.append("\(steps) steps") }
         if let guidance { parts.append("guidance \(Self.text(guidance))") }
+        if let audioGuidance { parts.append("audio guidance \(Self.text(audioGuidance))") }
         if let shift { parts.append("shift \(Self.text(shift))") }
         if let vaeTile { parts.append("tiled decode \(vaeTile ? "on" : "off")") }
         return parts.joined(separator: " · ")
@@ -1205,6 +1214,14 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     /// MiniMax-H3-Image: the "Cleaner texture" switch is offered, and whether it starts on (recommended).
     var textureFix: Bool = false
     var textureFixDefault: Bool = false
+    /// The clips carry a sound track (MAGI-2).
+    var audio: Bool = false
+    /// The model always makes this many frames (MAGI-2: 125, a 10 s clip): no frames or duration field.
+    var fixedFrames: Int?
+    /// Length of every clip when frames are fixed, in seconds.
+    var clipSeconds: Double?
+    /// False when the Fast / Low memory step does not apply (MAGI-2 always streams its layers from the SSD).
+    var memoryStep: Bool = true
     var editable: Bool = false
     var defaults = RequestValues()
     var macDefaults = RequestValues()
@@ -1251,6 +1268,9 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         case portraitPreserveFace = "portrait_preserve_face", skinStrengthDefault = "skin_strength_default"
         case skinStrengthMin = "skin_strength_min", skinStrengthMax = "skin_strength_max"
         case skinLoraInstalled = "skin_lora_installed"
+        case sizes, limits, estimate
+        case audio, fixedFrames = "fixed_frames", clipSeconds = "clip_seconds", memoryStep = "memory_step"
+        case audio, fixedFrames = "fixed_frames", clipSeconds = "clip_seconds", memoryStep = "memory_step"
     }
 
     var isImage: Bool { kind == "image" }
@@ -1264,6 +1284,10 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         references = c.value(.references, 0)
         textureFix = c.value(.textureFix, false)
         textureFixDefault = c.value(.textureFixDefault, false)
+        audio = c.value(.audio, false)
+        fixedFrames = c.optionalInt(.fixedFrames)
+        clipSeconds = c.optional(.clipSeconds)
+        memoryStep = c.value(.memoryStep, true)
         editable = c.value(.editable, false)
         defaults = c.value(.defaults, RequestValues())
         macDefaults = c.value(.macDefaults, RequestValues())

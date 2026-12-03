@@ -19,8 +19,10 @@ GB = 1024**3
 
 # request field -> config option key
 OPTION_KEYS = {"frames": "default_frames", "steps": "default_steps", "guidance": "default_guidance",
-               "shift": "default_shift", "vae_tile": "vae_tile"}
-FIELDS = ("width", "height", "frames", "steps", "guidance", "shift", "vae_tile")
+               "shift": "default_shift", "vae_tile": "vae_tile", "audio_guidance": "default_audio_guidance"}
+FIELDS = ("width", "height", "frames", "steps", "guidance", "shift", "vae_tile", "audio_guidance")
+#: float fields (the others are whole numbers, vae_tile a switch)
+FLOAT_FIELDS = ("guidance", "shift", "audio_guidance")
 
 LIMITS_WAN = {"min_side": 256, "frames_min": 5, "frames_max": 241, "frames_rule": "4n+1",
               "steps_min": 1, "steps_max": 100, "guidance_min": 1.0, "guidance_max": 20.0,
@@ -195,7 +197,7 @@ def _from_options(opts: dict[str, Any], keys: Optional[list[str]] = None) -> dic
     for field, key in OPTION_KEYS.items():
         if key in opts and (use is None or key in use):
             v = opts[key]
-            out[field] = bool(v) if field == "vae_tile" else (float(v) if field in ("guidance", "shift") else int(v))
+            out[field] = bool(v) if field == "vae_tile" else (float(v) if field in FLOAT_FIELDS else int(v))
     return out
 
 
@@ -231,7 +233,7 @@ def _clean_values(body: dict[str, Any]) -> dict[str, Any]:
         if k in body and body[k] is not None:
             v = body[k]
             try:
-                out[k] = (bool(v) if k == "vae_tile" else float(v) if k in ("guidance", "shift") else int(v))
+                out[k] = (bool(v) if k == "vae_tile" else float(v) if k in FLOAT_FIELDS else int(v))
             except (TypeError, ValueError):
                 raise OptionsError(f"{k} must be a number") from None
     if ("width" in out) != ("height" in out):
@@ -241,6 +243,78 @@ def _clean_values(body: dict[str, Any]) -> dict[str, Any]:
 
 #: memory mode a family recommends (the app marks it and preselects it); FastH3: adaptive (shutter.core.adaptive)
 RECOMMENDED_MODE = {"fasth3": "adaptive"}
+# MAGI-2 preview: always 10 s (125 frames at 12.5 fps) with sound; width/height multiples of 16. Only size, steps,
+# guidance (picture), audio guidance (sound) and shift can be set: frames are fixed, there is no tiled decode and no
+# memory step (the model always streams its layers from the SSD; `chunk` follows this Mac's memory).
+MAGI2_FIELDS = ("width", "height", "steps", "guidance", "audio_guidance", "shift")
+MAGI2_DEFAULTS = {"width": 256, "height": 448, "frames": 125, "fps": 12.5,
+                  "steps": 50,   # 30-step samples looked rough; 50 is the recommended default
+                  "guidance": 5.0, "audio_guidance": 7.0, "shift": 7.0}
+LIMITS_MAGI2 = {"min_side": 128, "max_side": 1088, "size_multiple": 16, "frames_min": 125, "frames_max": 125,
+                "frames_rule": "fixed", "steps_min": 1, "steps_max": 200, "guidance_min": 1.0, "guidance_max": 20.0,
+                "audio_guidance_min": 1.0, "audio_guidance_max": 20.0, "shift_min": 0.5, "shift_max": 20.0,
+                "max_area": 0}
+MAGI2_SIZES = [{"width": 256, "height": 448, "label": "256x448 (portrait, fastest)"},
+               {"width": 448, "height": 256, "label": "448x256 (landscape, fastest)"},
+               {"width": 512, "height": 896, "label": "512x896 (portrait, the model's own size, slow)"},
+               {"width": 896, "height": 512, "label": "896x512 (landscape, slow)"}]
+
+
+def _magi2_user(spec: dict[str, Any]) -> dict[str, Any]:
+    opts = dict(spec.get("options") or {})
+    return {k: v for k, v in _from_options(opts, list(opts.get("user_keys") or [])).items() if k in MAGI2_FIELDS}
+
+
+def _magi2_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int) -> dict[str, Any]:
+    user = _magi2_user(spec)
+    defaults = {**MAGI2_DEFAULTS, **user}
+    return {"model": model_id, "kind": "video", "editable": True, "defaults": defaults, "mac_defaults": MAGI2_DEFAULTS,
+            "user_defaults": user, "sizes": MAGI2_SIZES, "limits": LIMITS_MAGI2,
+            # the app hides frames / duration / tiled decode / memory step and shows "10 s, with sound"
+            "audio": True, "fixed_frames": 125, "clip_seconds": 10.0, "memory_step": False,
+            "estimate": _magi2_estimate(model_id, defaults, total, _user=user)}
+
+
+def _magi2_estimate(model_id: str, body: dict[str, Any], total: int,
+                    _user: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    from shutter.adapters.magi2 import chunk_for, peak_bytes, seconds_per_step
+    v = {**MAGI2_DEFAULTS, **(_user or {}),
+         **{k: x for k, x in _clean_values(body or {}).items() if k in MAGI2_FIELDS}}
+    lim = LIMITS_MAGI2
+    issues = []
+    for k in ("width", "height"):
+        x = v[k]
+        if x % 16 or not lim["min_side"] <= x <= lim["max_side"]:
+            fix = min(lim["max_side"], max(lim["min_side"], int(x // 16) * 16))
+            issues.append({"field": k, "message": f"{k.capitalize()} must be a multiple of 16 between "
+                           f"{lim['min_side']} and {lim['max_side']}; it would be made {fix}.", "fix": fix})
+    for k in ("steps", "guidance", "audio_guidance", "shift"):
+        lo, hi = lim[f"{k}_min"], lim[f"{k}_max"]
+        if not lo <= v[k] <= hi:
+            name = "Audio guidance" if k == "audio_guidance" else k.capitalize()
+            issues.append({"field": k, "message": f"{name} should be between {lo:g} and {hi:g}.",
+                           "fix": min(hi, max(lo, v[k]))})
+    h, w = int(v["height"]), int(v["width"])
+    peak = peak_bytes(h, w, chunk_for(total)) if h > 0 and w > 0 else 0
+    sec = round(seconds_per_step(h, w) * int(v["steps"])) if h > 0 and w > 0 else None
+    lab = f"About {cat._seconds(sec)} on this Mac (estimate)" if sec else ""
+    warnings = ["Clips are always 10 seconds, with sound."]
+    fit = {"level": "unknown", "reason": ""}
+    usable = max(0, total - cat.macos_baseline(total)) if total else 0
+    if peak and usable:
+        if peak > usable:
+            fit = {"level": "no_fit", "reason": f"Needs about {peak / GB:.1f} GB (an estimate); this Mac can give "
+                   f"about {usable / GB:.0f} GB."}
+            warnings.append(f"Likely too big for this Mac's memory (needs about {peak / GB:.1f} GB). It can still "
+                            "be tried: the memory watchdog stops it before the Mac runs out.")
+        elif peak + cat.EVERYDAY_APPS > usable:
+            fit = {"level": "barely", "reason": f"About {peak / GB:.1f} GB (an estimate): tight on this Mac."}
+            warnings.append("Tight on this Mac's memory. Close other apps first.")
+        else:
+            fit = {"level": "recommended", "reason": f"About {peak / GB:.1f} GB (an estimate)."}
+    return {"seconds": sec, "label": lab, "measured": False,
+            "basis": "scaled from MAGI-2 forward passes measured on an M5 Max",
+            "peak_bytes": int(peak), "fit": fit, "warnings": warnings, "issues": issues}
 
 
 def request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = None) -> dict[str, Any]:
@@ -378,6 +452,11 @@ def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = No
         return _vsr_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") == "qwen-image-edit":
         return _qwen_edit_options(cfg, model_id, spec)
+    if spec.get("adapter") == "magi2":
+        return _magi2_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
+
+    if spec.get("adapter") == "magi2":
+        return _magi2_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if _is_image(spec):
         return _image_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") == "fasth3" and model_id in cat.CATALOG:
@@ -428,6 +507,9 @@ def _issues(v: dict[str, Any], lim: dict[str, Any]) -> list[dict[str, Any]]:
 def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Optional[int] = None,
              _wcfg: Optional[dict[str, Any]] = None, _defaults: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     spec = _spec(cfg, model_id)
+    if spec.get("adapter") == "magi2":
+        return _magi2_estimate(model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
+                               _user=_magi2_user(spec))
     if _is_image(spec):
         return _image_estimate(cfg, model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _defaults)
@@ -533,8 +615,16 @@ def save_defaults(cfg: Config, model_id: str, body: dict[str, Any]) -> dict[str,
         raise OptionsError("nothing to save")
     cfg = Config.load(cfg.path)
     spec = dict(_spec(cfg, model_id))
-    if spec.get("adapter") != "wan" and not _is_image(spec):
+    if spec.get("adapter") not in ("wan", "magi2") and not _is_image(spec):
         raise OptionsError("this model has no editable defaults")
+    if spec.get("adapter") == "magi2":
+        values = {k: v for k, v in values.items() if k in MAGI2_FIELDS}
+        if not values:
+            raise OptionsError("nothing to save")
+    elif spec.get("adapter") == "wan":
+        values.pop("audio_guidance", None)
+        if not values:
+            raise OptionsError("nothing to save")
     if _is_image(spec):
         values = {k: v for k, v in values.items() if k in ("width", "height", "steps", "guidance")}
         if not values:

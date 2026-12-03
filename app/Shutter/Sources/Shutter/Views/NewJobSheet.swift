@@ -69,7 +69,9 @@ struct NewJobSheet: View {
     @State private var modeTouched = false
 
     private var editable: Bool { options?.editable == true }
-    private var showsMemoryStep: Bool { options != nil && store.settings != nil && options?.videoUpscale != true }
+    private var showsMemoryStep: Bool { options != nil && options?.memoryStep != false && store.settings != nil }
+    /// A text-to-video model that makes its own sound (MAGI-2): no image or audio input.
+    private var isVideoWithSound: Bool { options?.audio == true && !isImage && !isVoice }
     /// Every form has an Advanced section now: the main form keeps only what most requests need, and seed,
     /// priority, negative prompt, texture, portrait detail, LoRA, upscale, memory step and the video upscaler's
     /// expert choices start at the recommended values in there.
@@ -130,12 +132,25 @@ struct NewJobSheet: View {
                     imageFields
                 } else {
                 LabeledField("Prompt") {
-                    TextField("", text: $prompt, prompt: Text("Optional"), axis: .vertical)
+                    TextField("", text: $prompt,
+                              prompt: Text(isVideoWithSound
+                                           ? "What happens and what it sounds like, e.g. a dog barks at a mailman on a rainy porch"
+                                           : "Optional"),
+                              axis: .vertical)
                         .lineLimit(3...6)
                         .kitField(height: nil)
                         .frame(minHeight: Theme.Metric.promptHeight, alignment: .top)
                 }
 
+                if isVideoWithSound {
+                    HStack(spacing: Theme.Space.s2) {
+                        Image(systemName: "speaker.wave.2.fill").foregroundStyle(Theme.Palette.violet)
+                        Text(options?.clipSeconds.map { "Makes a \(RequestValues.text($0)) second clip with sound." }
+                             ?? "Makes a clip with sound.")
+                            .font(Theme.Fonts.meta)
+                            .foregroundStyle(Theme.Palette.ink2)
+                    }
+                } else {
                 HStack(alignment: .top, spacing: Theme.Space.s4) {
                     LabeledField("Image path") {
                         PathField(path: $imagePath, placeholder: "~/Pictures/start.png", types: [.image], title: "image")
@@ -143,6 +158,7 @@ struct NewJobSheet: View {
                     LabeledField("Audio path") {
                         PathField(path: $audioPath, placeholder: "~/Music/voice.wav", types: [.audio], title: "audio")
                     }
+                }
                 }
 
                 }
@@ -890,7 +906,7 @@ struct NewJobSheet: View {
         guard !Task.isCancelled, let loaded else { return }
         options = loaded
         if !modeTouched, !loaded.recommendedMode.isEmpty { mode = loaded.recommendedMode }
-        draft = RequestDraft(loaded.defaults, image: loaded.isImage)
+        draft = RequestDraft(loaded.defaults, options: loaded)
         cleanTexture = loaded.textureFixDefault
         portrait = loaded.portraitDefault
         preserveFace = loaded.portraitDefault ? loaded.portraitPreserveFace : loaded.preserveFaceDefault
@@ -918,7 +934,7 @@ struct NewJobSheet: View {
     /// The estimate follows the fields, 300 ms after the last change.
     private func refreshEstimate() async {
         guard let options, options.editable, options.model == model else { return }
-        if draft == RequestDraft(options.defaults, image: options.isImage), let e = options.estimate {
+        if draft == RequestDraft(options.defaults, options: options), let e = options.estimate {
             estimate = e
             return
         }
@@ -1066,7 +1082,12 @@ struct NewJobSheet: View {
             req.steps = v.steps
             req.guidance = v.guidance
             if let shift = v.shift { params["shift"] = .number(shift) }
-            params["vae_tile"] = .bool(draft.vaeTile)
+            if let ag = v.audioGuidance { params["audio_guidance"] = .number(ag) }
+            if draft.fixedFrames == nil { params["vae_tile"] = .bool(draft.vaeTile) }
+        }
+        if isVideoWithSound {
+            req.image = nil
+            req.audio = nil
         }
         if offersUpscale && afterUpscale != "off" { params["upscale"] = .string(afterUpscale) }
         if showsMemoryStep, let settings = store.settings {

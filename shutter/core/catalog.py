@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN
+from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, MAGI2_PREVIEW, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -386,7 +386,15 @@ def _estimates_any(model_id: str, total_bytes: int, h: int, w: int, f: int, tile
         a = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {})
         req = JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f})
         return {PLAN_RUNG[p]: int(a.plan_peak(req, p)) for p in PLAN_RUNG}
+    if e["adapter"] == "magi2":
+        return _magi2_estimates(total_bytes, h, w)
     return {}
+
+
+def _magi2_estimates(total_bytes: int, h: int, w: int) -> dict[str, int]:
+    """MAGI-2 always streams its layers from the SSD (two layer slots), with the chunk this Mac's memory picks."""
+    from shutter.adapters.magi2 import chunk_for, peak_bytes
+    return {"stream_tight": peak_bytes(h, w, chunk_for(total_bytes))}
 
 
 def _longcat_estimates(total_bytes: int) -> dict[str, int]:
@@ -657,7 +665,44 @@ CATALOG["fasth3-8step-bf16"] = {
                    dict(_FASTH3_STUDIO, size="480x864", peaks_gb={"stream_wide": 13.6}, seconds={"stream_wide": 249},
                         gen_peak_gb=11.4, note="bf16 streamed, TensorFold attention, 25.2 s/step")],
 }
-
+# MAGI-2 preview (Sand AI; text to a 10 s video with sound; shutter/adapters/magi2.py, shutter/families/magi2).
+# The Shuttrr build is published and pinned; a build made on this Mac by shutter/families/magi2/convert.py can still be
+# used through config models {"magi2-preview": {"adapter": "magi2", "dir": ...}}. Apache-2.0 (Sand AI) with a
+# Stability-licensed audio decoder: no click-through needed, but the licence points explain both.
+MAGI2_LICENCE = {
+    "name": "Apache License 2.0 (Sand AI; audio decoder: Stability AI Community License)",
+    "url": "https://huggingface.co/sand-ai/MAGI-2-preview",
+    "click_through": False,
+    "points": [
+        "MAGI-2 preview is made by Sand AI and released under the Apache License 2.0.",
+        "Free for personal and commercial use; keep the licence and Sand AI's notices with copies of the model.",
+        "The audio_vae/ decoder is Stable Audio Open 1.0 under the Stability AI Community License: research, personal "
+        "and non-commercial use are free; commercial use requires under USD 1M annual revenue. See the model repo's "
+        "NOTICE and https://stability.ai/license.",
+        "Shuttrr's build repacks Sand AI's weights for Apple silicon; it is not made or endorsed by Sand AI.",
+    ],
+}
+# Public download: repo, folder, pinned revision and 116 files are set from the uploaded build. `check_remote` makes
+# the engine verify every pinned file before it says the model is available. Manifest sha256s cover the LFS weights;
+# small files stay None because Hugging Face reports no sha256 for non-LFS siblings (verified after upload for
+# merges.txt and vocab.json).
+CATALOG["magi2-preview"] = {
+    "name": "MAGI-2 preview (Beta)",
+    "summary": "10 second videos with sound from a text prompt: picture and audio made together. By Sand AI.",
+    "beta": True,
+    "kind": "video", "adapter": "magi2", "family": "magi2", "variant": "magi2-preview",
+    "repo": "SarthakRawool/MAGI-2-preview-MLX-LowMem", "source": "sand-ai/MAGI-2-preview",
+    "folder": "MAGI-2-preview-MLX-LowMem",
+    # transformer 66.9 GiB (NVFP4 experts) + text encoder 46.3 GiB + Wan2.2 VAE + Stable Audio decoder
+    "size_gb": round(sum(f["size"] for f in MAGI2_PREVIEW["files"]) / GB, 1),
+    "min_memory_gb": 16,
+    "revision": MAGI2_PREVIEW["revision"], "files": MAGI2_PREVIEW["files"], "check_remote": True,
+    "licence": MAGI2_LICENCE,
+    "needs": ["mlx>=0.31", "tokenizers>=0.20", "huggingface_hub>=0.34"],
+    "check_files": ["shuttrr.json", "transformer", "text_encoder", "vae", "audio_vae"],
+    "default_size": (448, 256), "default_steps": 50, "frames": 125, "fps": 12.5, "audio": True,
+}
+LOCAL_ONLY_NOTE = "Coming soon: no download yet. A build made on this Mac can be added in config.json."
 AUDIO_FRAMES_PER_S = 44100 / 2048
 
 # Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
@@ -753,7 +798,7 @@ def licence_accepted(cfg: Config, model_id: str) -> bool:
     """Whether the person accepted this model's licence (always True for models without one). Kept in config.json
     as accepted_licences {model id: {"licence", "at"}}."""
     lic = CATALOG.get(model_id, {}).get("licence")
-    if not lic:
+    if not lic or lic.get("click_through") is False:
         return True
     rec = (getattr(cfg, "accepted_licences", None) or {}).get(model_id) or {}
     return rec.get("licence") == lic["name"]
@@ -781,7 +826,7 @@ def remote_ready(model_id: str, files_of: Optional[Callable[[str], list[dict[str
     For entries with `check_remote` (a build whose upload may still be running). Cached: a complete repo stays ready;
     an incomplete one is asked again after REMOTE_CHECK_S. Offline: the last answer (False when there is none)."""
     e = CATALOG[model_id]
-    if e.get("coming_soon"):
+    if e.get("coming_soon") or e.get("local_only"):
         return False                     # listed, not downloadable: the repo is not published yet
     if not e.get("check_remote"):
         return True
@@ -825,6 +870,9 @@ def default_request_any(model_id: str, total_bytes: int) -> tuple[int, int, int]
     if e.get("default_request"):
         h, w, f = e["default_request"]
         return int(h), int(w), int(f)
+    if e["adapter"] == "magi2":
+        h, w = e.get("default_size") or (448, 256)
+        return int(h), int(w), int(e.get("frames", 125))
     return default_request(model_id, total_bytes)
 
 
@@ -1051,6 +1099,10 @@ def makes_line(model_id: str, total_bytes: int) -> str:
         est = "" if t.get("measured") else " (estimate)"
         return (f"Makes a 5 s {w // 2}x{h // 2} clip twice as big in about {_minutes(t['seconds'])} on this Mac{est}"
                 if t.get("seconds") else "Makes clips twice or four times as big")
+    if e["adapter"] == "magi2":
+        from shutter.adapters.magi2 import seconds_per_step
+        sec = seconds_per_step(h, w) * int(e.get("default_steps", 50))
+        return f"Makes 10 s {w}x{h} clips with sound, about {_minutes(sec)} each on this Mac (estimate)"
     if e["adapter"] == "wan" and e.get("shape"):
         fps = _wan_fps(e)
         t = expected_time(model_id, total_bytes)
@@ -1586,7 +1638,8 @@ def catalog_rows(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
                         installed or local is not None)
         update = update_for(folder, e, spec.get("options")) if installed else None
         rows.append({
-            "id": mid, "name": e["name"], "summary": e["summary"], "kind": e["kind"], "source": e["repo"],
+            "id": mid, "name": e["name"], "summary": e["summary"], "kind": e["kind"],
+            "source": e.get("source") or e["repo"], "audio": bool(e.get("audio")),
             "fit": fit, "disk": disk, "makes": makes_line(mid, total), "memory": memory_line(mid, total),
             "recommended": fit["level"] == "recommended",
             "sample": e.get("sample"),
@@ -1807,6 +1860,8 @@ def download(model_id: str, cfg: Optional[Config] = None, *, folder: Optional[st
         raise DownloadError(f"unknown model '{model_id}'. Available: {', '.join(CATALOG)}")
     cfg = cfg or Config.load()
     e = CATALOG[model_id]
+    if e.get("local_only"):
+        raise DownloadError(f"{e['name']} has no download yet. {LOCAL_ONLY_NOTE}")
     dest = Path(os.path.expanduser(folder)) if folder else models_home(cfg) / e["folder"]
     prior = read_state(cfg, model_id)
     if prior and prior.get("state") in RUNNING and int(prior.get("pid", 0)) != os.getpid():

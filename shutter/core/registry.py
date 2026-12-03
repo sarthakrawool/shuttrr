@@ -30,6 +30,7 @@ BUILTIN_FAMILIES: dict[str, str] = {
     "kandinsky-sr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",   # the 0.3.x PyTorch adapter's id, now MLX
     "kandinsky-isr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",
     "kandinsky-vsr": "shutter.adapters.kandinsky_vsr:KandinskyVSRAdapter",
+    "magi2": "shutter.adapters.magi2:Magi2Adapter",
     "dummy": "shutter.adapters.dummy:DummyAdapter",
     "dummy-image": "shutter.adapters.dummy:DummyImageAdapter",
 }
@@ -180,6 +181,8 @@ class Registry:
                 cls = self.adapter_class(family)
                 row["kind"] = getattr(cls, "kind", "")
                 row["task"] = getattr(cls, "task", "")
+                # a video model whose clips carry a sound track (MAGI-2): the app says "Video + sound"
+                row["audio"] = bool(getattr(cls, "has_audio", False))
                 needs_dir = getattr(cls, "needs_model_dir", True)
                 row["installed"] = os.path.isdir(spec["dir"]) or not needs_dir
                 # the folder was deleted (or its drive is unplugged): the engine hides the row and refuses requests

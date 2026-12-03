@@ -63,3 +63,10 @@ Kandinsky ImageSR 2.0 (MIT License, https://huggingface.co/kandinskylab/Kandinsk
 request from its official Hugging Face repo, about 10.5 GB; it is never shipped. Its PyTorch side (torch,
 diffusers, accelerate) is not installed by Shuttrr's installer either: until the person installs it, the model
 refuses to run and names the command that installs it.
+MAGI-2 preview (Sand AI, Apache License 2.0, https://huggingface.co/sand-ai/MAGI-2-preview) is downloadable on
+request from SarthakRawool/MAGI-2-preview-MLX-LowMem, pinned to one revision and checked file by file. A Shuttrr build
+made with `shutter/families/magi2/convert.py` repacks
+https://huggingface.co/colinb83/MAGI-2-preview-NVFP4 (Apache License 2.0, a quantised repack of Sand AI's model:
+its MoE experts are NVFP4, everything else bf16) together with the Wan2.2 VAE (Apache-2.0, Wan-AI / Alibaba, see
+`docs/WAN.md`) and the Stable Audio Open 1.0 (Stability AI Community License, https://huggingface.co/stabilityai/stable-audio-open-1.0). Check those terms
+before commercial use.
