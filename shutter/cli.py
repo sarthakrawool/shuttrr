@@ -140,6 +140,18 @@ def build_request(args: argparse.Namespace) -> dict[str, Any]:
             inputs[k] = os.path.abspath(os.path.expanduser(v))
     for role, v in getattr(args, "input", None) or []:
         inputs[role] = os.path.abspath(os.path.expanduser(str(v)))
+    # --reference is shorthand for inputs.image, inputs.image_2, ... in the order given.
+    used = set(inputs)
+    for ref in getattr(args, "reference", None) or []:
+        if "image" not in used:
+            role = "image"
+        else:
+            i = 2
+            while f"image_{i}" in used:
+                i += 1
+            role = f"image_{i}"
+        inputs[role] = os.path.abspath(os.path.expanduser(str(ref)))
+        used.add(role)
     if inputs:
         body["inputs"] = inputs
     if args.output:
@@ -151,6 +163,8 @@ def build_request(args: argparse.Namespace) -> dict[str, Any]:
         if v is not None:
             body[k] = v
     params = dict(args.param or [])
+    if getattr(args, "no_magic_prompt", False):
+        params["magic_prompt"] = False
     if getattr(args, "mode", None):
         params["mode"] = args.mode
     if getattr(args, "efficiency", None) is not None:
@@ -689,6 +703,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prompt-file")
     s.add_argument("--negative-prompt")
     s.add_argument("--image", help="input image (inputs.image)")
+    s.add_argument("--reference", action="append", default=[], metavar="PATH",
+                   help="reference/identity picture for edit models; repeatable (up to 8)")
     s.add_argument("--audio", help="input audio (inputs.audio)")
     s.add_argument("--video", help="input video (inputs.video)")
     s.add_argument("--input", action="append", type=parse_param, default=[], metavar="ROLE=PATH",
@@ -705,6 +721,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--priority", type=int, default=0)
     s.add_argument("--param", action="append", type=parse_param, default=[], metavar="K=V",
                    help="adapter option; value parsed as JSON when possible (repeatable)")
+    s.add_argument("--no-magic-prompt", action="store_true",
+                   help="feed the prompt verbatim (Ideogram 4.6's default; needs no API key)")
     s.add_argument("--mode", type=parse_mode, help="fast, adaptive or low_memory (default: the engine setting)")
     s.add_argument("--efficiency", type=parse_efficiency, metavar="X",
                    help="low memory efficiency 0..1 (default: the engine setting)")
