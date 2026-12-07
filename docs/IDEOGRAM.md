@@ -154,6 +154,24 @@ Two other changes reduce the peak without touching the pixels:
 Even with those releases the process briefly holds all three towers while loading, so the preflight uses the whole
 checkpoint plus the decode allowance, not just the sampler's footprint.
 
+### Swap allowance while loading
+
+The ~35 GB load is the one stage that can need more swap than Shuttrr's default watchdog allowance. The verified
+1024x1024 smoke test used `swap_growth_mb=1536`: `vm_stat` available memory dropped to 20.5 GiB, MPS peaked at
+36.3 GB, and the run succeeded with one transient pressure relief and no OOM. At the default 256 MB the load's swap
+growth would look like trouble before sampling starts.
+
+Set it at the top level of `~/.shutter/config.json` (or a smoke test's `SHUTTER_HOME` config):
+
+```json
+{"swap_growth_mb": 1536}
+```
+
+`swap_growth_mb` is engine-wide, not per model: raise it for Ideogram's load, keep the default for smaller models,
+and put it back afterwards. The soft threshold only frees caches when crossed; the hard stop is 3x that value,
+critical pressure still triggers a relief and stops the run if it persists, and the preflight still decides
+admission from `vm_stat` available memory.
+
 ### Decode cost vs. chunk
 
 | `attention_chunk` | Score workspace at 1536x2048 | Effect |
@@ -248,6 +266,7 @@ mkdir -p "$SMOKE"
 cat > "$SMOKE/config.json" <<'JSON'
 {
   "port": 8499,
+  "swap_growth_mb": 1536,
   "models": {
     "ideogram-4.6-dev": {
       "adapter": "ideogram",
