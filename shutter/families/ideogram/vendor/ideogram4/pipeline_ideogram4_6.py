@@ -164,8 +164,16 @@ def _load_qwen3_vl(
     )
     model.eval()
   else:
+    # Shuttrr: fill the tower directly on the target device. from_pretrained followed
+    # by .to(device) holds a full CPU copy beside the MPS copy, adding ~16 GB to the
+    # load peak for this 16.3 GB text encoder. The final .to is a no-op when device_map
+    # already placed every weight on MPS, and still moves anything left on CPU.
     model = AutoModel.from_pretrained(
-      repo_id, torch_dtype=dtype, trust_remote_code=True, **model_kwargs
+      repo_id,
+      torch_dtype=dtype,
+      trust_remote_code=True,
+      device_map={"": device},
+      **model_kwargs,
     )
     model.to(device)
     model.eval()
@@ -221,7 +229,19 @@ def _build_transformer(
   dtype: torch.dtype,
 ) -> "Ideogram4_6Transformer":
   state_dict = _fuse_diffusers_attention_keys(state_dict)
-  model = Ideogram4_6Transformer(transformer_config)
+  quantized = is_bnb4bit_state_dict(state_dict) or is_fp8_state_dict(state_dict)
+  # Shuttrr: build the plain bf16 transformer in its compute dtype. The constructor
+  # otherwise makes fp32 parameters, doubling this 18.6 GB tower (~37 GB) until the cast
+  # below; on a 64 GB Mac that transient pushed the load into swap before the first
+  # sampling step. Quantized checkpoints keep their original fp32 construction.
+  previous_dtype = torch.get_default_dtype()
+  if not quantized:
+    torch.set_default_dtype(dtype)
+  try:
+    model = Ideogram4_6Transformer(transformer_config)
+  finally:
+    if not quantized:
+      torch.set_default_dtype(previous_dtype)
   rotary_inv_freq = model.rotary_emb.inv_freq.clone()
   if is_bnb4bit_state_dict(state_dict):
     if device.type != "cuda":
@@ -236,7 +256,7 @@ def _build_transformer(
     load_fp8_state_dict(model, state_dict, device=device, dtype=dtype)
   else:
     model.load_state_dict(state_dict)
-    model.to(device=device, dtype=dtype)
+    model.to(device=device)
   # Casting the model to bfloat16 also rounds the rotary frequency table, and
   # image positions start at 65536, so their angles come out wrong. Put the
   # float32 table back.
