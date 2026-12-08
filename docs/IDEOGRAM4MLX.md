@@ -5,9 +5,12 @@ This document is the architecture inventory behind the MLX port. The module cont
 disagree, the torch code in `shutter/families/ideogram/vendor/ideogram4/` wins. Everything
 here comes from those sources and the safetensors headers, not from a full-weight load.
 
-The model is a 9.3B-class bf16 flow-matching diffusion transformer with a Qwen3-VL text
-tower and a Flux2 convolutional VAE. Inference is CFG-free: one transformer call per step,
-12 steps, no negative prompt, no guidance batch.
+The model is a 9.3B-parameter (9.28B) flow-matching diffusion transformer with an 8.14B
+Qwen3-VL text checkpoint (7.57B language model executed) and a Flux2 convolutional VAE.
+The port ships one build, `Ideogram-4.6-MLX-8bit`: the DiT is affine 8-bit (group 64), the
+text encoder and VAE are bf16 pass-through. §1 gives the bf16 source sizes and §2.5 gives
+the build's part sizes. Inference is CFG-free: one transformer call per step, 12 steps, no
+negative prompt, no guidance batch.
 
 ```
 prompt ──tokenizer──► 44 ids ──Qwen3-VL LM──► 13 taps ──concat──► (T, 53248)
@@ -27,7 +30,8 @@ refs ──snap 32──► VAE enc ──norm + 4×4 patchify──► (R, 512)
 
 Weights live outside the repository at `/Users/sarthakrawool/Models/ideogram-4.6-dev`, in
 diffusers layout. Sizes below are tensor payload bytes from the safetensors headers; file
-sizes include the JSON header and padding.
+sizes include the JSON header and padding. These are the bf16 source weights as downloaded;
+§2.5 gives the parts of the one build the port actually loads.
 
 | part | file(s) | tensor bytes | GiB | notes |
 |---|---|---:|---:|---|
@@ -168,6 +172,34 @@ must apply the same mapping; only `decoder.up_blocks` is index-reversed.
   edit with the first reference, keeps pixels below a difference threshold (15), and
   feathers the changed regions (blur 8, feather 60). It runs after decode and resize. The
   capture uses `--no-snapback`; the port may add it later without touching the model.
+
+### 2.5 The build's part sizes
+
+The one build is `Ideogram-4.6-MLX-8bit`. Only the denoiser is quantized: MLX affine
+8-bit, group 64. The text encoder and VAE are the released bf16 tensors, hard-linked; there
+is no 4-bit build. Every `nn.Linear` weight in the DiT is an int8-packed U32 matrix plus
+bf16 scales and biases (280 matrices: 8 per block × 34 blocks, plus 8 shell linears). The
+1-D norms/biases and the two 2×4608 image-indicator tables stay bf16, as does the text
+tower's own token embedding. One quantized matrix costs `N + 4·ceil(N/64)` payload bytes;
+one DiT block is 280,830,976 B and the 34 blocks are 9,548,253,184 B.
+
+| part | dtype | build bytes | GiB | composition |
+|---|---|---:|---:|---|
+| DiT | 8-bit g64 | 9,863,165,630 | 9.19 | 34 blocks 9,548,364,938 + shell 314,800,692 (file bytes; payload 9,863,050,496) |
+| text encoder LM | bf16 | 15,136,811,008 | 14.10 | embedding 1,244,659,712 + 36 blocks × 385,892,864 + final norm 8,192 |
+| vision tower | bf16, never loaded | 1,152,776,672 | 1.07 | 27 blocks + deepstack + merger + position/patch embeddings |
+| VAE encode side | bf16 | 68,851,712 | 0.064 | `encoder.*` 68,843,392 + `quant_conv` 8,320 |
+| VAE decode side | bf16 | 99,240,518 | 0.092 | `decoder.*` 99,238,406 + `post_quant_conv` 2,112 |
+| **four loaded parts** | | **25,168,068,868** | **23.44** | encoder and decoder never coexist |
+
+The values come from the `parts` table in the build manifest (`ideogram4mlx.json`, format
+`shutter-ideogram4mlx-1`), which is what `PartSize` should consume; the VAE rows add the
+quant conv that each stage loads (`bn`'s 1,032 B is shared and omitted). The transformer
+bytes are safetensors file sizes; the 115,134 B of headers is not loaded, so the payload is
+9,863,050,496 (9.186 GiB). The text values are tensor payloads. The checkpoint holds
+8,144,793,840 parameters (16,289,587,680 B bf16) including a 0.58B visual tower; the build's
+text part is the 7,568,405,504-parameter language model, and the visual tower is never
+loaded.
 
 ## 3. DiT forward
 
@@ -485,7 +517,7 @@ CFG, no per-step noise, and no scheduler state beyond the 13-value vector.
 
 `z0` is sampled once with `torch.randn` on MPS using a `torch.Generator` seeded with
 `seed`; its exact bytes are device-specific. The golden keeps `z0` in
-`arrays/z0.npy` and the test injects it through `latents0` rather than expecting MLX to
+`arrays/z0.npy` and a parity run injects it through `latents0` rather than expecting MLX to
 reproduce torch's RNG.
 
 ## 7. VAE decode
@@ -521,11 +553,11 @@ against the decoder goldens, or accept a slightly larger tolerance.
 
 `shutter/core/parts.py` describes a run as stages (`encode`, `image`, `denoise`, `decode`)
 with a rung that decides which weights stay resident and how many denoiser blocks are
-streamed. The numbers below use the exact component sizes above and the format:
+streamed. The numbers below use the build's part sizes in §2.5 and the format:
 
 ```python
 parts = [
-    PartSize("dit",     "denoiser",     18_563_323_136, n_blocks=34, block=528_557_056),
+    PartSize("dit",     "denoiser",     9_863_165_630, n_blocks=34, block=280_834_263),
     PartSize("text",    "text_encoder", 15_136_811_008, n_blocks=36, block=385_892_864,
              embed=1_244_659_712),
     PartSize("vae_enc", "image_encoder",   68_851_712),
@@ -533,11 +565,12 @@ parts = [
 ]
 ```
 
-`estimate()` always adds `BASE_BYTES = 1.2 GiB` for Python, MLX and small buffers. The
-text encoder is costed as `embed + one block` (1.63 GB) because it runs one block at a
-time; the decoder is only counted in the decode stage; resident/split keep the denoiser
-through decode, staged/streamed free it. Working-memory needs used here are
-**derived, not measured**:
+`dit` and `text` are the manifest's `parts` values; the VAE entries are the stage sizes
+from §2.4 (`encoder` + `quant_conv`, `decoder` + `post_quant_conv`). `estimate()` always
+adds `BASE_BYTES = 1.2 GiB` for Python, MLX and small buffers. The text encoder is costed
+as `embed + one block` (1.52 GiB) because it streams one block at a time; the decoder is
+only counted in the decode stage; resident/split keep the denoiser through decode,
+staged/streamed free it. Working-memory needs used here are **derived, not measured**:
 
 ```python
 StageNeeds(
@@ -553,11 +586,11 @@ Estimated process peaks, GiB:
 
 | rung | encode | image | denoise | decode | peak | kept warm after |
 |---|---:|---:|---:|---:|---:|---:|
-| `resident` | 20.76 | 20.65 | **23.08** | 20.17 | 23.08 | 17.29 |
-| `split` | 3.47 | 3.36 | **23.08** | 20.17 | 23.08 | 17.29 |
-| `staged` | 3.47 | 3.36 | **23.08** | 2.89 | 23.08 | 0 |
-| `stream_wide` (8 blocks) | 3.47 | 3.36 | **10.28** | 2.89 | 10.28 | 0 |
-| `stream_tight` (2 blocks) | 3.47 | 3.36 | **7.33** | 2.89 | 7.33 | 0 |
+| `resident` | 12.65 | 12.54 | **14.98** | 12.07 | 14.98 | 9.19 |
+| `split` | 3.47 | 3.36 | **14.98** | 12.07 | 14.98 | 9.19 |
+| `staged` | 3.47 | 3.36 | **14.98** | 2.89 | 14.98 | 0 |
+| `stream_wide` (8 blocks) | 3.47 | 3.36 | **8.18** | 2.89 | 8.18 | 0 |
+| `stream_tight` (2 blocks) | 3.47 | 3.36 | **6.61** | 2.89 | 6.61 | 0 |
 
 Fit, comparing the peak with ~87.5% of physical RAM as MLX's recommended working set on
 this machine (measured 56 GiB at 64 GB total). All figures are **[CHECK]** until the MLX
@@ -565,14 +598,15 @@ implementation measures `mx.get_peak_memory()`:
 
 | rung | 64 GB (~56 GiB) | 32 GB (~28 GiB) | 24 GB (~21 GiB) |
 |---|---|---|---|
-| resident / split / staged | yes, ~33 GiB headroom | yes, but ~5 GiB headroom — idle machine only | no |
-| stream_wide | yes | yes | yes, ~11 GiB headroom |
+| resident / split / staged | yes, ~41 GiB headroom | yes, ~13 GiB headroom | yes, ~6 GiB headroom — verify |
+| stream_wide | yes | yes | yes, ~13 GiB headroom |
 | stream_tight | yes | yes | yes, ~14 GiB headroom |
 
-The 64 GB row is the target machine; 24 GB needs streaming. `resident`'s 23.08 GiB is
-dominated by the 17.29 GiB of DiT weights and the 4.5 GiB one-step workspace. The
-streaming rung's 10.28/7.33 GiB assumes the loader can evict a block before loading the
-next; that policy belongs to `weights.py` (worker B), not to this document.
+The 64 GB row is the target machine. By this formula every rung fits 24 GB, but the
+resident peak leaves only ~6 GiB there, so treat 24 GB as streaming-first until measured.
+`resident`'s 14.98 GiB is dominated by the 9.19 GiB of DiT weights and the 4.5 GiB one-step
+workspace. The streaming rung's 8.18/6.61 GiB assumes the loader can evict a block before
+loading the next; that policy belongs to `weights.py` (worker B), not to this document.
 
 ## 9. Measured reference run
 
@@ -654,9 +688,19 @@ Verified properties of the goldens (all checked when the capture was written):
 - `decoder_in` reconstructs exactly from `predecode_z` via `z*scale+shift` and the
   unpatchify, including the bf16 rounding.
 
-`tests/ideogram4mlx/test_goldens.py` verifies the manifest, sizes, checksums, shapes,
-dtypes, step chaining, packed layout and the decoder mapping. It skips cleanly when the
-goldens directory is absent (they are large and not required for a code-only checkout).
+There is no comparison harness in this branch. To check one tensor, save the MLX result as
+`.npy` and print the elementwise error against the matching golden; `manifest.json` gives
+every name, shape and SHA-256. One line, with `step_00_v.npy` (3520×128 fp32) as the
+example:
+
+```sh
+.venv/bin/python -c 'import numpy as np,sys; r=np.load(sys.argv[1]); a=np.load(sys.argv[2]); assert a.shape==r.shape; print(np.abs(a.astype("float32")-r).max())' \
+  tests/ideogram4mlx/goldens/ref2_704x1280_seed1234/arrays/step_00_v.npy OUR_STEP_00_V.npy
+```
+
+Start by reporting the max absolute error; bf16 MLX kernels will not be bit-identical to
+torch. `block_summaries.json` localises a bad block: each of its 408 entries has the step,
+block, stats and a SHA-256 prefix over the image-token rows.
 
 ## 10. Open items
 
@@ -671,7 +715,7 @@ numbers as measured:
   with an elementwise tolerance and tighten after the first parity run. The VAE's chunked
   attention may need a larger decode tolerance than the DiT.
 - **[CHECK] MLX noise.** MLX's RNG will not reproduce torch's `z0`. The pipeline accepts
-  `latents0`; the parity test must inject the golden. End-to-end MLX images will differ
+  `latents0`; a parity run must inject the golden. End-to-end MLX images will differ
   from torch for the same seed unless the sampler is fed the same noise.
 - **[CHECK] tokenizer.** The port needs a Qwen2 BPE implementation that matches
   `tokenizer/tokenizer.json` exactly, including the literal `<|im_start|>` tokens and
@@ -682,7 +726,7 @@ numbers as measured:
   scales to 87.5% of RAM and ignores other apps and the OS. Verify on the target machines.
 - **Streaming policy.** `weights.py` must decide block eviction, prefetch and the
   `mx.eval` boundary that lets a block be freed. The §8 stream rows assume 8 or 2 blocks
-  resident plus the non-block DiT tensors (592 MB), but do not prescribe the loader.
+  resident plus the non-block DiT tensors (315 MB), but do not prescribe the loader.
 - **Magic prompt and snapback** are out of scope for the first port. Magic prompt would
   add the 2.72 GiB adapter + LM head and a second text pass; snapback is weightless image
   post-processing and can be added after decode parity.
