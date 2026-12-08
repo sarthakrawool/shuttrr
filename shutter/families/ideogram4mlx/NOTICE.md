@@ -29,6 +29,15 @@ Ideogram release; consult their own model cards and the Ideogram agreement for t
 `scripts/convert_ideogram4mlx.py` and `tests/ideogram4mlx/test_convert.py` are Shuttrr code,
 MIT-licensed like the rest of this repository.
 
+## Delivered build
+
+The artifact produced for this work is only **`Ideogram-4.6-MLX-8bit`**: attention and FFN
+weights at 8-bit affine group 64, per-block and final modulation plus the shell embedders and
+input/output projections also 8-bit, and norms, biases and the two indicator embeddings bf16.
+The converter still has `--precision 4bit` and `--precision bf16` code paths for experiments,
+but no 4-bit or bf16 build is shipped: the final instruction is one 8-bit build, checked
+against the released bf16 tensors instead of against a second bf16 copy in this layout.
+
 ## What the converter changes
 
 | Change | Detail |
