@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""The final validation and timing sweep for Ideogram 4.6 on MLX.
+
+This is the one run that turns the `[CHECK]` figures in `docs/IDEOGRAM4MLX.md` into measurements.
+It does not tune anything: it measures the merged implementation as it stands and checks it against
+the bf16 torch goldens captured by `scripts/ideogram4mlx_capture.py`.
+
+Run it with the MLX environment that has the engine's dependencies, from the repo root::
+
+    /path/to/venv/bin/python scripts/ideogram4mlx_sweep.py
+
+What it measures
+----------------
+* the text tower, the VAE reference encode and the 8-bit DiT resident load, each with
+  `mx.get_peak_memory()`;
+* per-step denoise time at 3520 tokens (704x1280) and 5952 tokens (992x1536);
+* total wall time for the golden case, split into text / references / denoise / decode;
+* the decoded image and every sampler step against the bf16 torch goldens;
+* a resident-vs-streamed (window 2) byte-identical gate;
+* the shipped `pipeline.run` path, end to end, when the core pipeline is present.
+
+The script writes a JSON report and PNGs next to it. Nothing is published.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import importlib.util
+import inspect
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional, Sequence
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+DEFAULT_BUILD = Path(os.environ.get(
+    "IDEOGRAM4MLX_BUILD", str(Path.home() / ".shutter" / "models" / "Ideogram-4.6-MLX-8bit")))
+DEFAULT_GOLDENS = REPO / "tests" / "ideogram4mlx" / "goldens" / "ref2_704x1280_seed1234"
+
+#: image tokens -> (width, height). 3520 is the golden case; 5952 = 62 * 96 at 16 px per token.
+CASES = {3520: (704, 1280), 5952: (992, 1536)}
+
+GIB = 1 << 30
+
+
+# --------------------------------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------------------------------
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def gib(n: Optional[int]) -> Optional[float]:
+    return None if n is None else round(float(n) / GIB, 3)
+
+
+def mb(n: Optional[int]) -> Optional[float]:
+    return None if n is None else round(float(n) / (1 << 20), 1)
+
+
+def _mx():
+    import mlx.core as mx
+
+    return mx
+
+
+def active_bytes() -> int:
+    mx = _mx()
+    fn = getattr(mx, "get_active_memory", None)
+    return int(fn()) if fn is not None else 0
+
+
+def peak_bytes() -> int:
+    return int(_mx().get_peak_memory())
+
+
+def reset_peak() -> None:
+    _mx().reset_peak_memory()
+
+
+def to_numpy(a: Any) -> np.ndarray:
+    """NumPy view of an array; bf16 goes through float32 (NumPy has no bf16)."""
+    mx = _mx()
+    if isinstance(a, mx.array):
+        if a.dtype == mx.bfloat16:
+            a = a.astype(mx.float32)
+        a = np.array(a)
+    return np.asarray(a)
+
+
+def array_hash(a: Any) -> dict[str, Any]:
+    """Shape, dtype and sha256 of an evaluated array (byte-identity checks)."""
+    mx = _mx()
+    if isinstance(a, mx.array):
+        # view as bytes so bf16 (which NumPy cannot hold) still hashes exactly
+        raw = np.ascontiguousarray(np.array(a.view(mx.uint8)))
+        return {
+            "shape": list(a.shape),
+            "dtype": str(a.dtype),
+            "sha256": hashlib.sha256(raw.tobytes()).hexdigest(),
+        }
+    a = np.ascontiguousarray(a)
+    return {
+        "shape": list(a.shape),
+        "dtype": str(a.dtype),
+        "sha256": hashlib.sha256(a.tobytes()).hexdigest(),
+    }
+
+
+def delta(a: Any, b: Any) -> dict[str, Any]:
+    """Numeric difference between two same-shape arrays. Small arrays only."""
+    a = to_numpy(a)
+    b = to_numpy(b)
+    if a.shape != b.shape:
+        return {"shape_a": list(a.shape), "shape_b": list(b.shape), "shape_mismatch": True}
+    exact = bool(np.array_equal(a, b))
+    x = a.astype(np.float64).ravel()
+    y = b.astype(np.float64).ravel()
+    diff = x - y
+    max_abs = float(np.max(np.abs(diff))) if diff.size else 0.0
+    mean_abs = float(np.mean(np.abs(diff))) if diff.size else 0.0
+    rms = float(np.sqrt(np.mean(diff * diff))) if diff.size else 0.0
+    na, nb = float(np.linalg.norm(x)), float(np.linalg.norm(y))
+    cosine = float(np.dot(x, y) / (na * nb)) if na and nb else 1.0
+    return {
+        "shape": list(a.shape),
+        "exact": exact,
+        "max_abs": max_abs,
+        "mean_abs": mean_abs,
+        "rms": rms,
+        "cosine": cosine,
+    }
+
+
+def image_delta(a: np.ndarray, b: np.ndarray) -> dict[str, Any]:
+    """Compare two uint8 RGB images."""
+    a = np.asarray(a)
+    b = np.asarray(b)
+    if a.shape != b.shape:
+        return {"shape_a": list(a.shape), "shape_b": list(b.shape), "shape_mismatch": True}
+    exact = bool(np.array_equal(a, b))
+    d = a.astype(np.int16) - b.astype(np.int16)
+    mse = float(np.mean(d.astype(np.float64) ** 2))
+    psnr = float("inf") if mse == 0 else float(10.0 * math.log10((255.0 * 255.0) / mse))
+    ad = np.abs(d)
+    return {
+        "shape": list(a.shape),
+        "exact": exact,
+        "psnr_db": psnr,
+        "max_abs": int(ad.max()) if ad.size else 0,
+        "mean_abs": float(ad.mean()) if ad.size else 0.0,
+        "exact_fraction": float(np.mean(ad == 0)),
+        "within_1_fraction": float(np.mean(ad <= 1)),
+        "within_2_fraction": float(np.mean(ad <= 2)),
+    }
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text())
+
+
+def _require(path: Path, what: str) -> None:
+    if not path.exists():
+        raise SystemExit(f"missing {what}: {path}")
+
+
+def _core_ready() -> tuple[bool, list[str]]:
+    names = ("model", "blocks", "conditioning", "sampler", "weights", "text_encoder", "vae")
+    missing = []
+    for n in names:
+        if importlib.util.find_spec(f"shutter.families.ideogram4mlx.{n}") is None:
+            missing.append(n)
+    return (not missing, missing)
+
+
+# --------------------------------------------------------------------------------------------------
+# model loading
+# --------------------------------------------------------------------------------------------------
+
+
+def _load_shell_into(model, component, shell_names: Sequence[str], *, W, block_local_name):
+    """Quantize and load the non-block tensors of the DiT into `model`."""
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    raw = component.load(list(shell_names), nocache=True)
+    model = W.quantize_module(model, raw)
+    params = dict(tree_flatten(model.parameters()))
+    pairs = []
+    skipped = []
+    for name in shell_names:
+        local = block_local_name(name)
+        if local not in params:
+            skipped.append(name)
+            continue
+        if tuple(params[local].shape) != tuple(raw[name].shape):
+            raise ValueError(
+                f"shell tensor {name!r}: stored {tuple(raw[name].shape)}, model {tuple(params[local].shape)}")
+        pairs.append((local, raw[name]))
+    missing = sorted(k for k in set(params) - {name for name, _ in pairs}
+                     if not k.startswith("layers."))
+    if missing:
+        raise ValueError(f"shell: model parameters with no stored tensor: {missing[:8]}")
+    model.update(tree_unflatten(pairs), strict=False)
+    _mx().eval(model.parameters())
+    if skipped:
+        print(f"  shell: ignored {len(skipped)} stored tensors the model does not use: {skipped[:4]}",
+              flush=True)
+    return model
+
+
+def _block_cfg() -> dict[str, Any]:
+    from shutter.families.ideogram4mlx.model import DEFAULT_CONFIG
+
+    return dict(DEFAULT_CONFIG)
+
+
+def load_resident(build, log: Callable[[str], None]):
+    """Build the quantized DiT with all 34 blocks resident, one block at a time."""
+    mx = _mx()
+    from shutter.families.ideogram4mlx import weights as W
+    from shutter.families.ideogram4mlx.blocks import block_local_name
+    from shutter.families.ideogram4mlx.model import Transformer
+
+    comp = build.transformer
+    if comp is None:
+        raise SystemExit("the build has no transformer component")
+    groups, shell = build.block_groups()
+
+    t0 = time.perf_counter()
+    model = Transformer()
+    model = _load_shell_into(model, comp, shell, W=W, block_local_name=block_local_name)
+    log(f"load: shell ({len(shell)} tensors) {time.perf_counter() - t0:.2f} s")
+    for i, names in enumerate(groups):
+        t1 = time.perf_counter()
+        raw = comp.load(list(names), nocache=True)
+        local = {block_local_name(n): raw[n] for n in names}
+        W.load_into(model.layers[i], local, quantize=True)
+        mx.eval(model.layers[i].parameters())
+        del raw, local
+        if i == 0 or (i + 1) % 8 == 0 or i + 1 == len(groups):
+            log(f"load: block {i + 1:2d}/{len(groups)} ({time.perf_counter() - t1:.2f} s)")
+    mx.eval(model.parameters())
+    return model, {"seconds": time.perf_counter() - t0, "blocks": len(groups), "shell_tensors": len(shell)}
+
+
+def load_streamed(build, window: int, log: Callable[[str], None]):
+    """Build the shell-only DiT plus a block runner that reads blocks from the SSD."""
+    mx = _mx()
+    from shutter.core.stream import BlockStreamer, StreamedStack
+    from shutter.families.ideogram4mlx import weights as W
+    from shutter.families.ideogram4mlx.blocks import Block, block_local_name
+    from shutter.families.ideogram4mlx.model import Transformer
+
+    comp = build.transformer
+    if comp is None:
+        raise SystemExit("the build has no transformer component")
+    groups, shell = build.block_groups()
+    cfg = _block_cfg()
+
+    t0 = time.perf_counter()
+    model = Transformer(build_layers=False)
+    model = _load_shell_into(model, comp, shell, W=W, block_local_name=block_local_name)
+    log(f"stream: shell {time.perf_counter() - t0:.2f} s")
+
+    sample = comp.load(list(groups[0]), nocache=True)
+    sample_local = {block_local_name(n): sample[n] for n in groups[0]}
+    shells = []
+    for _ in range(2 if window > 1 else 1):
+        block = Block(cfg["emb_dim"], cfg["intermediate_size"], cfg["num_heads"], cfg["adaln_dim"])
+        # structure only: StreamedStack loads each block's tensors into the shell
+        W.quantize_module(block, sample_local)
+        shells.append(block)
+    del sample, sample_local
+
+    index = comp.tensor_index()
+    streamer = BlockStreamer(index, groups, window=window, readahead=max(1, window - 1),
+                             cyclic=True, nocache=True, to_device=True)
+    stack = StreamedStack(shells, streamer, strip_prefix_fn=block_local_name)
+
+    def blocks(h, cos, sin, mask, adaln_input):
+        return stack.run(h, apply=lambda shell, x, i: shell(x, mask, cos, sin, adaln_input))
+
+    meta = {"seconds": time.perf_counter() - t0, "window": window, "shells": len(shells),
+            "groups": len(groups)}
+
+    def close():
+        try:
+            streamer.close()
+        finally:
+            index.close()
+
+    return model, blocks, close, streamer, meta
+
+
+# --------------------------------------------------------------------------------------------------
+# conditioning
+# --------------------------------------------------------------------------------------------------
+
+
+def load_prompt_and_refs(goldens: Path) -> tuple[str, list[np.ndarray], dict[str, Any]]:
+    from PIL import Image
+
+    manifest = _load_json(goldens / "manifest.json")
+    prompt = str(manifest["prompt"])
+    images = []
+    for entry in manifest["references"]:
+        path = Path(entry["path"])
+        _require(path, "reference image")
+        with Image.open(path) as im:
+            images.append(np.asarray(im.convert("RGB"), dtype=np.uint8))
+    return prompt, images, manifest
+
+
+def encode_text(build, prompt: str, has_references: bool, log: Callable[[str], None]):
+    mx = _mx()
+    from shutter.families.ideogram4mlx.text_encoder import Ideogram46TextEncoder
+
+    t0 = time.perf_counter()
+    enc = Ideogram46TextEncoder(build.text_encoder, tokenizer_dir=build.tokenizer)
+    features = enc.encode(prompt, has_reference_images=has_references)
+    mx.eval(features)
+    seconds = time.perf_counter() - t0
+    stats = enc.stats()
+    log(f"text: {tuple(features.shape)} in {seconds:.2f} s")
+    return features[0], {"seconds": seconds, "tokens": int(features.shape[1]),
+                         "peak_bytes": int(stats.get("last_peak_bytes") or 0)}
+
+
+def encode_references(build, images: Sequence[np.ndarray], start_position: int,
+                      log: Callable[[str], None]):
+    mx = _mx()
+    from shutter.families.ideogram4mlx.conditioning import preprocess_references
+    from shutter.families.ideogram4mlx.vae import load_vae, vae_encode
+
+    t0 = time.perf_counter()
+    arrays = build.vae.load(build.vae.names(), nocache=True)
+    vae = load_vae(arrays, encoder=True, decoder=False, dtype=mx.float32)
+    del arrays
+    mx.eval(vae.parameters())
+
+    def encode_nchw(x):
+        # preprocess_references hands (1, 3, H, W) in [-1, 1]; vae_encode wants NHWC.
+        return mx.transpose(vae_encode(vae, mx.transpose(x, (0, 2, 3, 1))), (0, 3, 1, 2))
+
+    refs = preprocess_references(images, start_position=int(start_position), vae_encode=encode_nchw)
+    if refs is not None:
+        mx.eval(refs.tokens)
+    seconds = time.perf_counter() - t0
+    log(f"references: {0 if refs is None else refs.num_tokens} tokens in {seconds:.2f} s")
+    return refs, {"seconds": seconds,
+                  "tokens": 0 if refs is None else int(refs.num_tokens),
+                  "grids": None if refs is None else [list(g) for g in refs.grids],
+                  "snapped_sizes": None if refs is None else [list(s) for s in refs.snapped_sizes]}
+
+
+def load_decoder(build):
+    mx = _mx()
+    from shutter.families.ideogram4mlx.vae import load_vae
+
+    arrays = build.vae.load(build.vae.names(), nocache=True)
+    vae = load_vae(arrays, encoder=False, decoder=True, dtype=mx.float32)
+    del arrays
+    mx.eval(vae.parameters())
+    return vae
+
+
+# --------------------------------------------------------------------------------------------------
+# denoise and decode
+# --------------------------------------------------------------------------------------------------
+
+
+def schedule(height: int, width: int, steps: int) -> np.ndarray:
+    from shutter.families.ideogram4mlx.sampler import timesteps
+
+    return np.asarray(timesteps(height, width, steps=steps), dtype=np.float32)
+
+
+def run_denoise(model, cond, z0, ts: np.ndarray, steps: int, *, blocks=None,
+                on_step: Optional[Callable[[int, Any], None]] = None):
+    mx = _mx()
+    from shutter.families.ideogram4mlx.sampler import denoise_step
+
+    t_prepare = time.perf_counter()
+    cos, sin, mask = model.prepare(cond.position_ids, cond.segment_ids)
+    mx.eval(cos, sin, mask)
+    prepare_seconds = time.perf_counter() - t_prepare
+
+    z = z0
+    rows = []
+    t_all = time.perf_counter()
+    # The reference runs `i` from `steps-1` down to 0 with t=ts[i+1], s=ts[i]:
+    # the schedule array is stored clean->noise, so the first forward uses ts[-1].
+    for i in range(steps - 1, -1, -1):
+        t = float(ts[i + 1])
+        s = float(ts[i])
+        t0 = time.perf_counter()
+        z = denoise_step(model, z, t, s, cond, cos=cos, sin=sin, mask=mask, blocks=blocks)
+        seconds = time.perf_counter() - t0
+        row = {"step": steps - 1 - i, "index": i, "t": t, "s": s, "seconds": seconds,
+               "z_hash": array_hash(z)}
+        rows.append(row)
+        if on_step is not None:
+            on_step(steps - 1 - i, z)
+    total = time.perf_counter() - t_all
+    return z, rows, {"prepare_seconds": prepare_seconds, "denoise_seconds": total}
+
+
+def decode(vae, z, grid_h: int, grid_w: int):
+    mx = _mx()
+    from shutter.families.ideogram4mlx.vae import decode_float
+
+    t0 = time.perf_counter()
+    latents = z[None] if z.ndim == 2 else z
+    image = decode_float(vae, latents, grid_h, grid_w)
+    rgb = ((image + 1.0) * 127.5).round().astype(mx.uint8)
+    mx.eval(rgb)
+    float_image = np.array(image)
+    uint8_image = np.array(rgb)
+    return float_image, uint8_image, time.perf_counter() - t0
+
+
+def save_png(image: np.ndarray, path: Path) -> None:
+    from PIL import Image
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(image).save(path)
+
+
+# --------------------------------------------------------------------------------------------------
+# the sweep
+# --------------------------------------------------------------------------------------------------
+
+
+def _phase(name: str, fn: Callable[[], Any], results: dict[str, Any]) -> Any:
+    mx = _mx()
+    reset_peak()
+    active = active_bytes()
+    t0 = time.perf_counter()
+    out = fn()
+    seconds = time.perf_counter() - t0
+    results.setdefault("phases", {})[name] = {
+        "seconds": seconds,
+        "peak_bytes": peak_bytes(),
+        "peak_gib": gib(peak_bytes()),
+        "active_before_bytes": active,
+    }
+    print(f"  {name}: {seconds:.2f} s, peak {gib(peak_bytes()):.2f} GiB", flush=True)
+    return out
+
+
+def run(args) -> dict[str, Any]:
+    mx = _mx()
+    build_path = Path(args.build).expanduser().resolve()
+    goldens = Path(args.goldens).expanduser().resolve()
+    out_dir = Path(args.out_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    _require(build_path, "MLX build")
+    _require(goldens / "manifest.json", "goldens")
+    _require(goldens / "arrays" / "z0.npy", "golden z0")
+
+    from shutter.families.ideogram4mlx.weights import open_build
+
+    build = open_build(build_path)
+    prompt, images, manifest = load_prompt_and_refs(goldens)
+    arrays = goldens / "arrays"
+    golden = {
+        "text_features": np.load(arrays / "text_features.npy"),
+        "text_llm_projected": np.load(arrays / "text_llm_projected.npy"),
+        "ref_tokens": np.load(arrays / "ref_tokens.npy"),
+        "ref_position_ids": np.load(arrays / "ref_position_ids.npy"),
+        "packed_position_ids": np.load(arrays / "packed_position_ids.npy"),
+        "packed_segment_ids": np.load(arrays / "packed_segment_ids.npy"),
+        "packed_indicator": np.load(arrays / "packed_indicator.npy"),
+        "z0": np.load(arrays / "z0.npy"),
+        "z_final": np.load(arrays / "z_final.npy"),
+        "schedule": np.load(arrays / "schedule.npy"),
+        "output": np.load(arrays / "output.npy"),
+        "decoder_out": np.load(arrays / "decoder_out.npy") if (arrays / "decoder_out.npy").exists() else None,
+    }
+    steps = int(args.steps)
+    height, width = int(manifest["height"]), int(manifest["width"])
+    grid_h, grid_w = height // 16, width // 16
+
+    report: dict[str, Any] = {
+        "format": "ideogram4mlx-sweep-1",
+        "created_utc": now(),
+        "build": str(build_path),
+        "goldens": str(goldens),
+        "prompt": prompt,
+        "height": height,
+        "width": width,
+        "steps": steps,
+        "references": [{"path": e["path"], "size": e["size"]} for e in manifest["references"]],
+        "mlx": {"version": getattr(mx, "__version__", None), "device": _device_info()},
+        "phases": {},
+    }
+
+    t_start = time.perf_counter()
+
+    # ---- text and references ---------------------------------------------------------------
+    features, text_meta = _phase("text_encode", lambda: encode_text(build, prompt, True, _log),
+                                 report)
+    report["text"] = {**text_meta,
+                      "vs_golden": delta(features, golden["text_features"])}
+
+    refs, ref_meta = _phase("reference_encode",
+                            lambda: encode_references(build, images, int(features.shape[0]), _log),
+                            report)
+    report["references_encoded"] = {**ref_meta}
+    if refs is not None:
+        report["references_encoded"]["tokens_vs_golden"] = delta(refs.tokens, golden["ref_tokens"])
+        report["references_encoded"]["positions_vs_golden"] = delta(
+            np.asarray(refs.position_ids), golden["ref_position_ids"])
+    gc.collect()
+    mx.clear_cache()
+
+    # ---- resident load ----------------------------------------------------------------------
+    model, load_meta = _phase("resident_load", lambda: load_resident(build, _log), report)
+    report["resident_load"] = load_meta
+
+    # ---- projected text and conditioning ----------------------------------------------------
+    from shutter.families.ideogram4mlx.conditioning import (
+        ReferenceConditioning,
+        pack_conditioning,
+        project_llm,
+    )
+
+    t0 = time.perf_counter()
+    projected = project_llm(features, model)
+    projected_seconds = time.perf_counter() - t0
+    report["text"]["projected_seconds"] = projected_seconds
+    report["text"]["projected_vs_golden"] = delta(projected, golden["text_llm_projected"])
+
+    cond = pack_conditioning(projected, refs, height, width)
+    report["conditioning"] = {
+        "cond_len": int(cond.cond_len),
+        "grid": [int(cond.grid_h), int(cond.grid_w)],
+        "seq_len": int(cond.cond_len + cond.num_image_tokens),
+        "vs_golden": {
+            "position_ids": delta(to_numpy(cond.position_ids)[0], golden["packed_position_ids"]),
+            "segment_ids": delta(to_numpy(cond.segment_ids)[0], golden["packed_segment_ids"]),
+            "indicator": delta(to_numpy(cond.indicator)[0], golden["packed_indicator"]),
+            "llm_rows": delta(to_numpy(cond.llm_features)[0, :golden["text_llm_projected"].shape[0]],
+                              golden["text_llm_projected"]),
+            "ref_rows": delta(to_numpy(cond.ref_latents)[0, int(cond.cond_len) - refs.num_tokens:
+                                                           int(cond.cond_len)],
+                              golden["ref_tokens"]),
+        },
+    }
+
+    ts = schedule(height, width, steps)
+    report["schedule"] = {"values": [float(v) for v in ts],
+                          "vs_golden": delta(ts, golden["schedule"])}
+
+    # ---- one isolated step with the golden conditioning -------------------------------------
+    gold_refs = ReferenceConditioning(
+        tokens=mx.array(golden["ref_tokens"]),
+        grids=tuple(tuple(int(v) for v in e["token_grid"]) for e in manifest["references"]),
+        position_ids=golden["ref_position_ids"],
+        snapped_sizes=tuple((int(s[0]), int(s[1])) for s in
+                            (manifest["references"][0]["snapped_size"],
+                             manifest["references"][1]["snapped_size"])),
+        num_tokens=int(golden["ref_tokens"].shape[0]),
+    )
+    golden_cond = pack_conditioning(mx.array(golden["text_llm_projected"]), gold_refs, height, width)
+    z0 = mx.array(golden["z0"])[None]
+    mx.eval(z0)
+
+    def isolate():
+        gcos, gsin, gmask = model.prepare(golden_cond.position_ids, golden_cond.segment_ids)
+        mx.eval(gcos, gsin, gmask)
+        # Exactly golden step 0: the first forward of the 12-step schedule.
+        t0 = float(ts[steps])
+        s0 = float(ts[steps - 1])
+        start = time.perf_counter()
+        z = denoise_step(model, z0, t0, s0, golden_cond, cos=gcos, sin=gsin, mask=gmask)
+        return z, time.perf_counter() - start
+
+    z_iso, iso_seconds = _phase("isolation_step_0", isolate, report)
+    report["isolation"] = {
+        "seconds": iso_seconds,
+        "t": float(ts[steps]),
+        "s": float(ts[steps - 1]),
+        "latent_vs_golden": delta(z_iso[0], np.load(arrays / "step_00_z_out.npy")),
+    }
+
+    # ---- 3520: resident --------------------------------------------------------------------
+    resident_3520: dict[str, Any] = {}
+
+    def resident_3520_run():
+        step_cmp = {}
+
+        def on_step(i, z):
+            step_cmp[i] = delta(z[0], np.load(arrays / f"step_{i:02d}_z_out.npy"))
+
+        reset_peak()
+        z, rows, meta = run_denoise(model, cond, z0, ts, steps, on_step=on_step)
+        peak = peak_bytes()
+        return z, rows, meta, step_cmp, peak
+
+    z_res, rows_res, meta_res, cmp_res, peak_res = _phase(
+        "denoise_3520_resident", resident_3520_run, report)
+    resident_3520.update({
+        "per_step_seconds": [r["seconds"] for r in rows_res],
+        "per_step_median_seconds": float(np.median([r["seconds"] for r in rows_res[1:]])),
+        "per_step_mean_seconds": float(np.mean([r["seconds"] for r in rows_res])),
+        "denoise_seconds": meta_res["denoise_seconds"],
+        "prepare_seconds": meta_res["prepare_seconds"],
+        "peak_bytes": peak_res,
+        "peak_gib": gib(peak_res),
+        "final_z_vs_golden": delta(z_res[0], golden["z_final"]),
+        "steps_vs_golden": {str(k): v for k, v in cmp_res.items()},
+    })
+    report["case_3520"] = {"width": width, "height": height, "tokens": grid_h * grid_w,
+                           "seq_len": int(cond.cond_len + cond.num_image_tokens),
+                           "resident": resident_3520}
+
+    # ---- 5952: resident --------------------------------------------------------------------
+    w2, h2 = CASES[5952]
+    g2h, g2w = h2 // 16, w2 // 16
+    cond2 = pack_conditioning(projected, refs, h2, w2)
+    rng = np.random.default_rng(1234)
+    z0b = mx.array(rng.standard_normal((1, g2h * g2w, 128), dtype=np.float32))
+    mx.eval(z0b)
+    ts2 = schedule(h2, w2, steps)
+
+    def resident_5952_run():
+        reset_peak()
+        z, rows, meta = run_denoise(model, cond2, z0b, ts2, steps)
+        return z, rows, meta, peak_bytes()
+
+    z2, rows2, meta2, peak2 = _phase("denoise_5952_resident", resident_5952_run, report)
+    report["case_5952"] = {
+        "width": w2, "height": h2, "tokens": g2h * g2w,
+        "seq_len": int(cond2.cond_len + cond2.num_image_tokens),
+        "per_step_seconds": [r["seconds"] for r in rows2],
+        "per_step_median_seconds": float(np.median([r["seconds"] for r in rows2[1:]])),
+        "per_step_mean_seconds": float(np.mean([r["seconds"] for r in rows2])),
+        "denoise_seconds": meta2["denoise_seconds"],
+        "prepare_seconds": meta2["prepare_seconds"],
+        "peak_bytes": peak2,
+        "peak_gib": gib(peak2),
+    }
+
+    # ---- decode 3520 and 5952 (resident still loaded) ---------------------------------------
+    decoder = _phase("decoder_load", lambda: load_decoder(build), report)
+
+    def decode_3520():
+        reset_peak()
+        t0 = time.perf_counter()
+        flt, u8, _ = decode(decoder, z_res, grid_h, grid_w)
+        seconds = time.perf_counter() - t0
+        return flt, u8, seconds, peak_bytes()
+
+    flt_res, u8_res, decode_seconds, decode_peak = _phase("decode_3520", decode_3520, report)
+    resident_3520.update({
+        "decode_seconds": decode_seconds,
+        "decode_peak_bytes": decode_peak,
+        "decode_peak_gib": gib(decode_peak),
+        "image_vs_golden": image_delta(u8_res[0], golden["output"]),
+        "decoder_float_vs_golden": None if golden["decoder_out"] is None else
+        delta(np.transpose(flt_res[0], (2, 0, 1)), golden["decoder_out"]),
+    })
+    save_png(u8_res[0], out_dir / "3520_resident.png")
+
+    def decode_5952():
+        reset_peak()
+        t0 = time.perf_counter()
+        flt, u8, _ = decode(decoder, z2, g2h, g2w)
+        return u8, time.perf_counter() - t0, peak_bytes()
+
+    u8_2, decode2_seconds, decode2_peak = _phase("decode_5952", decode_5952, report)
+    report["case_5952"].update({"decode_seconds": decode2_seconds, "decode_peak_bytes": decode2_peak,
+                                "decode_peak_gib": gib(decode2_peak)})
+    save_png(u8_2[0], out_dir / "5952_resident.png")
+
+    # ---- streamed 3520 byte gate ------------------------------------------------------------
+    del model
+    gc.collect()
+    mx.clear_cache()
+    del decoder
+    gc.collect()
+    mx.clear_cache()
+
+    window = int(args.stream_window)
+    stream_model, stream_blocks, close_stream, streamer, stream_load_meta = _phase(
+        "stream_load", lambda: load_streamed(build, window, _log), report)
+
+    def streamed_run():
+        step_cmp = {}
+
+        def on_step(i, z):
+            step_cmp[i] = delta(z, z_res)
+
+        reset_peak()
+        z, rows, meta = run_denoise(stream_model, cond, z0, ts, steps, blocks=stream_blocks,
+                                    on_step=on_step)
+        peak = peak_bytes()
+        return z, rows, meta, step_cmp, peak
+
+    z_str, rows_str, meta_str, cmp_str, peak_str = _phase(
+        "denoise_3520_streamed", streamed_run, report)
+    report["case_3520"]["stream_tight"] = {
+        "window": window,
+        "load": stream_load_meta,
+        "per_step_seconds": [r["seconds"] for r in rows_str],
+        "per_step_median_seconds": float(np.median([r["seconds"] for r in rows_str[1:]])),
+        "per_step_mean_seconds": float(np.mean([r["seconds"] for r in rows_str])),
+        "denoise_seconds": meta_str["denoise_seconds"],
+        "prepare_seconds": meta_str["prepare_seconds"],
+        "peak_bytes": peak_str,
+        "peak_gib": gib(peak_str),
+        "stream_stats": streamer.stats(),
+        "final_z_vs_resident": delta(z_str, z_res),
+        "byte_identical_to_resident": bool(np.array_equal(np.array(z_str), np.array(z_res))),
+        "steps_vs_resident": {str(k): v for k, v in cmp_str.items()},
+    }
+
+    # free the streamed DiT before decoding, as the rung declares
+    close_stream()
+    del stream_model
+    gc.collect()
+    mx.clear_cache()
+
+    decoder2 = _phase("decoder_load_stream", lambda: load_decoder(build), report)
+
+    def decode_streamed():
+        reset_peak()
+        flt, u8, _ = decode(decoder2, z_str, grid_h, grid_w)
+        return u8, peak_bytes()
+
+    u8_str, decode_str_peak = _phase("decode_3520_streamed", decode_streamed, report)
+    save_png(u8_str[0], out_dir / "3520_stream_tight.png")
+    report["case_3520"]["stream_tight"].update({
+        "decode_peak_bytes": decode_str_peak,
+        "decode_peak_gib": gib(decode_str_peak),
+        "image_byte_identical_to_resident": bool(np.array_equal(u8_str[0], u8_res[0])),
+        "image_vs_resident": image_delta(u8_str[0], u8_res[0]),
+        "image_vs_golden": image_delta(u8_str[0], golden["output"]),
+    })
+    del decoder2
+    gc.collect()
+    mx.clear_cache()
+
+    report["totals"] = {
+        "wall_seconds": time.perf_counter() - t_start,
+        "render_3520_seconds": (text_meta["seconds"] + ref_meta["seconds"] +
+                                resident_3520["denoise_seconds"] + resident_3520["decode_seconds"]),
+        "render_3520_with_load_seconds": (text_meta["seconds"] + ref_meta["seconds"] +
+                                          load_meta["seconds"] + resident_3520["denoise_seconds"] +
+                                          resident_3520["decode_seconds"]),
+        "peak_bytes": max(p["peak_bytes"] for p in report["phases"].values()),
+        "peak_gib": gib(max(p["peak_bytes"] for p in report["phases"].values())),
+    }
+
+    # ---- the shipped pipeline, if present ---------------------------------------------------
+    report["pipeline"] = _run_pipeline(build, prompt, images, golden["z0"], height, width, steps,
+                                       golden, out_dir, report)
+    return report
+
+
+def _device_info() -> dict[str, Any]:
+    mx = _mx()
+    info = getattr(mx, "device_info", None)
+    try:
+        return dict(info()) if info is not None else {}
+    except Exception:
+        return {}
+
+
+def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_dir, report):
+    if importlib.util.find_spec("shutter.families.ideogram4mlx.pipeline") is None:
+        return {"ran": False, "reason": "pipeline.py is not present"}
+    try:
+        from shutter.families.ideogram4mlx import pipeline
+    except Exception as exc:  # noqa: BLE001 - the report is more useful than a traceback
+        return {"ran": False, "reason": f"import failed: {exc}"}
+    if not hasattr(pipeline, "run"):
+        return {"ran": False, "reason": "pipeline has no run()"}
+    params = inspect.signature(pipeline.run).parameters
+    kwargs: dict[str, Any] = {}
+    for key in ("height", "width"):
+        if key in params:
+            kwargs[key] = height if key == "height" else width
+    if "references" in params:
+        kwargs["references"] = images
+    if "seed" in params:
+        kwargs["seed"] = 1234
+    if "steps" in params:
+        kwargs["steps"] = steps
+    passed_z0 = False
+    for key in ("latents0", "z0", "initial_latents"):
+        if key in params:
+            kwargs[key] = _mx().array(z0)[None]
+            passed_z0 = True
+            break
+    for key in ("build", "model", "root", "model_dir", "path", "build_dir"):
+        if key in params:
+            kwargs[key] = build
+            break
+
+    print("  pipeline.run ...", flush=True)
+    reset_peak()
+    t0 = time.perf_counter()
+    try:
+        result = pipeline.run(prompt, **kwargs)
+        if isinstance(result, dict):
+            images_out = result.get("images")
+        else:
+            images_out = result
+        images_out = [np.asarray(x) for x in images_out]
+        seconds = time.perf_counter() - t0
+        peak = peak_bytes()
+        out: dict[str, Any] = {"ran": True, "seconds": seconds, "peak_bytes": peak,
+                               "peak_gib": gib(peak), "kwargs": sorted(kwargs),
+                               "images": len(images_out), "latents0": passed_z0}
+        if images_out and passed_z0 and tuple(images_out[0].shape) == tuple(golden["output"].shape):
+            out["image_vs_golden"] = image_delta(images_out[0], golden["output"])
+            save_png(images_out[0], out_dir / "3520_pipeline.png")
+        else:
+            out["image_shape"] = None if not images_out else list(images_out[0].shape)
+            if images_out:
+                save_png(images_out[0], out_dir / "3520_pipeline.png")
+        return out
+    except Exception as exc:  # noqa: BLE001
+        return {"ran": False, "reason": f"{type(exc).__name__}: {exc}", "kwargs": sorted(kwargs)}
+
+
+def _log(message: str) -> None:
+    print(f"[{now()}] {message}", flush=True)
+
+
+# --------------------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------------------
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--build", default=str(DEFAULT_BUILD), help=f"installed MLX build (default {DEFAULT_BUILD})")
+    p.add_argument("--goldens", default=str(DEFAULT_GOLDENS), help="golden capture folder")
+    p.add_argument("--out", default=str(REPO / "work" / "ideogram4mlx-sweep" / "sweep.json"),
+                   help="JSON report path (default under the ignored work/ folder)")
+    p.add_argument("--out-dir", default=str(REPO / "work" / "ideogram4mlx-sweep" / "images"),
+                   help="PNG output folder")
+    p.add_argument("--steps", type=int, default=12)
+    p.add_argument("--stream-window", type=int, default=2, help="blocks held by the streaming rung")
+    p.add_argument("--dry-run", action="store_true", help="check paths and imports; load nothing")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    build = Path(args.build).expanduser()
+    goldens = Path(args.goldens).expanduser()
+
+    ready, missing = _core_ready()
+    print(f"build:   {build}")
+    print(f"goldens: {goldens}")
+    print(f"core:    {'ready' if ready else 'missing ' + ', '.join(missing)}")
+    if args.dry_run:
+        return 0 if ready else 2
+    if not ready:
+        print("core modules are not merged yet; refusing to run the final sweep", file=sys.stderr)
+        return 2
+
+    report = run(args)
+    out = Path(args.out).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"\nreport: {out}")
+    _print_summary(report)
+    return 0
+
+
+def _print_summary(report: dict[str, Any]) -> None:
+    print("\nper-step denoise (seconds)")
+    for key in ("case_3520", "case_5952"):
+        case = report.get(key) or {}
+        res = case.get("resident") or {}
+        rows = res.get("per_step_seconds") or case.get("per_step_seconds") or []
+        if rows:
+            print(f"  {key}: " + " ".join(f"{v:.3f}" for v in rows) +
+                  f"  median {np.median(rows):.3f}  total {sum(rows):.2f}")
+    res3520 = (report.get("case_3520") or {}).get("resident") or {}
+    if res3520:
+        print(f"\n3520 resident peak {res3520.get('peak_gib')} GiB, "
+              f"decode {res3520.get('decode_seconds', 0):.2f} s, "
+              f"image PSNR {res3520.get('image_vs_golden', {}).get('psnr_db')}")
+        print(f"  final z vs golden: {res3520.get('final_z_vs_golden')}")
+    stream = (report.get("case_3520") or {}).get("stream_tight") or {}
+    if stream:
+        print(f"stream_tight: peak {stream.get('peak_gib')} GiB, "
+              f"byte-identical {stream.get('byte_identical_to_resident')}")
+    totals = report.get("totals") or {}
+    print(f"\nwall {totals.get('wall_seconds', 0):.1f} s, "
+          f"render 3520 {totals.get('render_3520_seconds', 0):.1f} s, "
+          f"peak {totals.get('peak_gib')} GiB")
+    pipe = report.get("pipeline") or {}
+    print(f"pipeline.run: {pipe.get('ran')} ({pipe.get('reason', '')})")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
