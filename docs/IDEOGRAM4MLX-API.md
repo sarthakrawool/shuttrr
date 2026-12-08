@@ -21,10 +21,13 @@ Axes: `B` batch, `L` packed sequence, `T` text tokens, `R` reference tokens, `N`
 image tokens, `D=4608` DiT width, `C=128` DiT channels, `Cr=512` reference channels,
 `F=53248` text feature width, `H=18` heads, `Dh=256` head dim.
 
-Weights are bf16. DiT activations are bf16, its output fp32. Sampler latents are fp32
-throughout. Text features are fp32. VAE runs bf16 except its latent normalisation, which is
-fp32. MLX has no float64: anything the reference does in float64 (the noise schedule) is
-computed once on the CPU in numpy float64 and cast to fp32 before it reaches MLX.
+The one build is 8-bit only in the DiT: its Linear weights are MLX affine 8-bit (group 64)
+with bf16 scales/biases, while the norms and the two image-indicator tables stay bf16. The
+text tower (including its token embedding) and the whole VAE are the released bf16 tensors.
+DiT activations are bf16, its output fp32. Sampler latents are fp32 throughout. Text
+features are fp32. VAE runs bf16 except its latent normalisation, which is fp32. MLX has no
+float64: anything the reference does in float64 (the noise schedule) is computed once on the
+CPU in numpy float64 and cast to fp32 before it reaches MLX.
 
 ## text_encode
 
@@ -206,7 +209,7 @@ def run(
     seed: int = 0,
     steps: int = 12,
     mu: float = 1.25, std: float = 2.25, alpha: float = 0.25,
-    latents0: Optional[mx.array] = None,     # tests: inject z0 instead of sampling it
+    latents0: Optional[mx.array] = None,     # parity: inject z0 instead of sampling it
     count: int = 1,
 ) -> list[np.ndarray]                        # count × (H,W,3) uint8 RGB
 ```
@@ -216,13 +219,13 @@ references (VAE encoder then free it), sample, `mx.eval` final latent, free the 
 optional snapback/resize. With no explicit size and references, the output size is the first
 reference's **original** size snapped to 32 px, and each result is resized back to that
 original size. `seed + i` per image. MLX noise will not reproduce torch's `z0`; the golden
-manifest stores the exact `z0` and tests pass it via `latents0`.
+manifest stores the exact `z0` and a parity run passes it via `latents0`.
 
 `mx.eval` points in `run`, and nowhere else:
 
 | point | why |
 |---|---|
-| after `text_encode` | drop the 15 GB tower before the DiT loads |
+| after `text_encode` | drop the 14.1 GiB text tower before the DiT loads |
 | after reference tokens | drop the VAE encoder before sampling |
 | after each `denoise_step` | bound the lazy graph to one step |
 | after the final latent | before freeing the DiT and starting decode |
