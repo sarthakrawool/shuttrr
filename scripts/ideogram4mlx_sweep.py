@@ -195,7 +195,7 @@ def _load_shell_into(model, component, shell_names: Sequence[str], *, W, block_l
     from mlx.utils import tree_flatten, tree_unflatten
 
     raw = component.load(list(shell_names), nocache=True)
-    model = W.quantize_module(model, raw)
+    W.quantize_module(model, raw)
     params = dict(tree_flatten(model.parameters()))
     pairs = []
     skipped = []
@@ -209,7 +209,7 @@ def _load_shell_into(model, component, shell_names: Sequence[str], *, W, block_l
                 f"shell tensor {name!r}: stored {tuple(raw[name].shape)}, model {tuple(params[local].shape)}")
         pairs.append((local, raw[name]))
     missing = sorted(k for k in set(params) - {name for name, _ in pairs}
-                     if not k.startswith("layers."))
+                     if not k.startswith("layers.") and k not in {"rotary_emb.inv_freq"})
     if missing:
         raise ValueError(f"shell: model parameters with no stored tensor: {missing[:8]}")
     model.update(tree_unflatten(pairs), strict=False)
@@ -227,32 +227,32 @@ def _block_cfg() -> dict[str, Any]:
 
 
 def load_resident(build, log: Callable[[str], None]):
-    """Build the quantized DiT with all 34 blocks resident, one block at a time."""
+    """Build the quantized DiT the same way the shipped pipeline does: one hook, one load."""
     mx = _mx()
-    from shutter.families.ideogram4mlx import weights as W
-    from shutter.families.ideogram4mlx.blocks import block_local_name
     from shutter.families.ideogram4mlx.model import Transformer
 
     comp = build.transformer
     if comp is None:
         raise SystemExit("the build has no transformer component")
-    groups, shell = build.block_groups()
+    bits = int(getattr(build, "bits", None) or 8)
+    group = int(getattr(build, "group_size", None) or 64)
+
+    def quantize_hook(module, local_names):
+        from mlx import nn
+
+        bases = {n[: -len(".scales")] for n in local_names if n.endswith(".scales")}
+        if bases:
+            nn.quantize(module, group_size=group, bits=bits,
+                        class_predicate=lambda path, _m: path in bases)
 
     t0 = time.perf_counter()
-    model = Transformer()
-    model = _load_shell_into(model, comp, shell, W=W, block_local_name=block_local_name)
-    log(f"load: shell ({len(shell)} tensors) {time.perf_counter() - t0:.2f} s")
-    for i, names in enumerate(groups):
-        t1 = time.perf_counter()
-        raw = comp.load(list(names), nocache=True)
-        local = {block_local_name(n): raw[n] for n in names}
-        W.load_into(model.layers[i], local, quantize=True)
-        mx.eval(model.layers[i].parameters())
-        del raw, local
-        if i == 0 or (i + 1) % 8 == 0 or i + 1 == len(groups):
-            log(f"load: block {i + 1:2d}/{len(groups)} ({time.perf_counter() - t1:.2f} s)")
+    model = Transformer.from_component(comp, quantize=quantize_hook)
     mx.eval(model.parameters())
-    return model, {"seconds": time.perf_counter() - t0, "blocks": len(groups), "shell_tensors": len(shell)}
+    seconds = time.perf_counter() - t0
+    log(f"load: resident DiT in {seconds:.2f} s")
+    groups, shell = build.block_groups()
+    return model, {"seconds": seconds, "blocks": len(groups), "shell_tensors": len(shell),
+                   "bits": bits, "group_size": group}
 
 
 def load_streamed(build, window: int, log: Callable[[str], None]):
@@ -328,7 +328,7 @@ def encode_text(build, prompt: str, has_references: bool, log: Callable[[str], N
     from shutter.families.ideogram4mlx.text_encoder import Ideogram46TextEncoder
 
     t0 = time.perf_counter()
-    enc = Ideogram46TextEncoder(build.text_encoder, tokenizer_dir=build.tokenizer)
+    enc = Ideogram46TextEncoder(build.text_encoder.folder, tokenizer_dir=build.tokenizer)
     features = enc.encode(prompt, has_reference_images=has_references)
     mx.eval(features)
     seconds = time.perf_counter() - t0
@@ -537,6 +537,7 @@ def run(args) -> dict[str, Any]:
         pack_conditioning,
         project_llm,
     )
+    from shutter.families.ideogram4mlx.sampler import denoise_step
 
     t0 = time.perf_counter()
     projected = project_llm(features, model)
@@ -562,6 +563,10 @@ def run(args) -> dict[str, Any]:
     }
 
     ts = schedule(height, width, steps)
+    if steps < len(golden["schedule"]) - 1:
+        # A smoke run: take the tail of the captured 12-step schedule, so a one-step
+        # run is exactly golden step 0 rather than one giant 1.0 -> 0.0 step.
+        ts = np.asarray(golden["schedule"][-(steps + 1):], dtype=np.float32)
     report["schedule"] = {"values": [float(v) for v in ts],
                           "vs_golden": delta(ts, golden["schedule"])}
 
@@ -583,8 +588,8 @@ def run(args) -> dict[str, Any]:
         gcos, gsin, gmask = model.prepare(golden_cond.position_ids, golden_cond.segment_ids)
         mx.eval(gcos, gsin, gmask)
         # Exactly golden step 0: the first forward of the 12-step schedule.
-        t0 = float(ts[steps])
-        s0 = float(ts[steps - 1])
+        t0 = float(ts[-1])
+        s0 = float(ts[-2])
         start = time.perf_counter()
         z = denoise_step(model, z0, t0, s0, golden_cond, cos=gcos, sin=gsin, mask=gmask)
         return z, time.perf_counter() - start
@@ -592,8 +597,8 @@ def run(args) -> dict[str, Any]:
     z_iso, iso_seconds = _phase("isolation_step_0", isolate, report)
     report["isolation"] = {
         "seconds": iso_seconds,
-        "t": float(ts[steps]),
-        "s": float(ts[steps - 1]),
+        "t": float(ts[-1]),
+        "s": float(ts[-2]),
         "latent_vs_golden": delta(z_iso[0], np.load(arrays / "step_00_z_out.npy")),
     }
 
@@ -615,13 +620,14 @@ def run(args) -> dict[str, Any]:
         "denoise_3520_resident", resident_3520_run, report)
     resident_3520.update({
         "per_step_seconds": [r["seconds"] for r in rows_res],
-        "per_step_median_seconds": float(np.median([r["seconds"] for r in rows_res[1:]])),
+        "per_step_median_seconds": float(np.median([r["seconds"] for r in (rows_res[1:] or rows_res)])),
         "per_step_mean_seconds": float(np.mean([r["seconds"] for r in rows_res])),
         "denoise_seconds": meta_res["denoise_seconds"],
         "prepare_seconds": meta_res["prepare_seconds"],
         "peak_bytes": peak_res,
         "peak_gib": gib(peak_res),
-        "final_z_vs_golden": delta(z_res[0], golden["z_final"]),
+        "final_z_vs_golden": (delta(z_res[0], golden["z_final"])
+                              if steps == len(golden["schedule"]) - 1 else None),
         "steps_vs_golden": {str(k): v for k, v in cmp_res.items()},
     })
     report["case_3520"] = {"width": width, "height": height, "tokens": grid_h * grid_w,
@@ -647,7 +653,7 @@ def run(args) -> dict[str, Any]:
         "width": w2, "height": h2, "tokens": g2h * g2w,
         "seq_len": int(cond2.cond_len + cond2.num_image_tokens),
         "per_step_seconds": [r["seconds"] for r in rows2],
-        "per_step_median_seconds": float(np.median([r["seconds"] for r in rows2[1:]])),
+        "per_step_median_seconds": float(np.median([r["seconds"] for r in (rows2[1:] or rows2)])),
         "per_step_mean_seconds": float(np.mean([r["seconds"] for r in rows2])),
         "denoise_seconds": meta2["denoise_seconds"],
         "prepare_seconds": meta2["prepare_seconds"],
@@ -659,6 +665,7 @@ def run(args) -> dict[str, Any]:
     decoder = _phase("decoder_load", lambda: load_decoder(build), report)
 
     def decode_3520():
+        mx.clear_cache()
         reset_peak()
         t0 = time.perf_counter()
         flt, u8, _ = decode(decoder, z_res, grid_h, grid_w)
@@ -677,6 +684,7 @@ def run(args) -> dict[str, Any]:
     save_png(u8_res[0], out_dir / "3520_resident.png")
 
     def decode_5952():
+        mx.clear_cache()
         reset_peak()
         t0 = time.perf_counter()
         flt, u8, _ = decode(decoder, z2, g2h, g2w)
@@ -717,7 +725,7 @@ def run(args) -> dict[str, Any]:
         "window": window,
         "load": stream_load_meta,
         "per_step_seconds": [r["seconds"] for r in rows_str],
-        "per_step_median_seconds": float(np.median([r["seconds"] for r in rows_str[1:]])),
+        "per_step_median_seconds": float(np.median([r["seconds"] for r in (rows_str[1:] or rows_str)])),
         "per_step_mean_seconds": float(np.mean([r["seconds"] for r in rows_str])),
         "denoise_seconds": meta_str["denoise_seconds"],
         "prepare_seconds": meta_str["prepare_seconds"],
@@ -738,6 +746,7 @@ def run(args) -> dict[str, Any]:
     decoder2 = _phase("decoder_load_stream", lambda: load_decoder(build), report)
 
     def decode_streamed():
+        mx.clear_cache()
         reset_peak()
         flt, u8, _ = decode(decoder2, z_str, grid_h, grid_w)
         return u8, peak_bytes()
@@ -755,20 +764,31 @@ def run(args) -> dict[str, Any]:
     gc.collect()
     mx.clear_cache()
 
-    report["totals"] = {
-        "wall_seconds": time.perf_counter() - t_start,
-        "render_3520_seconds": (text_meta["seconds"] + ref_meta["seconds"] +
-                                resident_3520["denoise_seconds"] + resident_3520["decode_seconds"]),
-        "render_3520_with_load_seconds": (text_meta["seconds"] + ref_meta["seconds"] +
-                                          load_meta["seconds"] + resident_3520["denoise_seconds"] +
-                                          resident_3520["decode_seconds"]),
-        "peak_bytes": max(p["peak_bytes"] for p in report["phases"].values()),
-        "peak_gib": gib(max(p["peak_bytes"] for p in report["phases"].values())),
-    }
-
     # ---- the shipped pipeline, if present ---------------------------------------------------
     report["pipeline"] = _run_pipeline(build, prompt, images, golden["z0"], height, width, steps,
                                        golden, out_dir, report)
+    report["pipeline_5952"] = _run_pipeline_5952(build, prompt, images, 1536, 992, steps, out_dir)
+
+    component_peaks = [p["peak_bytes"] for p in report["phases"].values()]
+    pipe_rows = [p for p in list(report["pipeline"].values()) + [report["pipeline_5952"]]
+                 if p.get("ran")]
+    pipe_peaks = [p["peak_bytes"] for p in pipe_rows]
+    pipe_3520 = report["pipeline"].get("resident", {})
+    report["totals"] = {
+        "wall_seconds": time.perf_counter() - t_start,
+        "render_3520_seconds": (pipe_3520.get("seconds") or
+                                (text_meta["seconds"] + ref_meta["seconds"] +
+                                 resident_3520["denoise_seconds"] + resident_3520["decode_seconds"])),
+        "render_3520_with_load_seconds": (pipe_3520.get("seconds") or
+                                          (text_meta["seconds"] + ref_meta["seconds"] +
+                                           load_meta["seconds"] + resident_3520["denoise_seconds"] +
+                                           resident_3520["decode_seconds"])),
+        "render_5952_seconds": report["pipeline_5952"].get("seconds"),
+        "peak_bytes": max(pipe_peaks) if pipe_peaks else max(component_peaks),
+        "peak_gib": gib(max(pipe_peaks) if pipe_peaks else max(component_peaks)),
+        "component_peak_bytes": max(component_peaks),
+        "component_peak_gib": gib(max(component_peaks)),
+    }
     return report
 
 
@@ -779,6 +799,58 @@ def _device_info() -> dict[str, Any]:
         return dict(info()) if info is not None else {}
     except Exception:
         return {}
+
+
+def _run_pipeline_5952(build, prompt, images, height, width, steps, out_dir):
+    """One real end-to-end render at the 5952-token timing point (no golden exists)."""
+    if importlib.util.find_spec("shutter.families.ideogram4mlx.pipeline") is None:
+        return {"ran": False, "reason": "pipeline.py is not present"}
+    try:
+        from shutter.families.ideogram4mlx import pipeline
+    except Exception as exc:  # noqa: BLE001
+        return {"ran": False, "reason": f"import failed: {exc}"}
+    if not hasattr(pipeline, "Pipeline"):
+        return {"ran": False, "reason": "pipeline has no Pipeline class"}
+    params = inspect.signature(pipeline.Pipeline.run).parameters
+    if "height" not in params or "width" not in params:
+        return {"ran": False, "reason": "Pipeline.run does not take height/width"}
+    print("  pipeline.run 5952 resident ...", flush=True)
+    reset_peak()
+    t0 = time.perf_counter()
+    pipe = None
+    try:
+        pipe = pipeline.Pipeline(build=build, rung="resident")
+        kwargs: dict[str, Any] = {"height": height, "width": width, "steps": steps}
+        if "references" in params:
+            kwargs["references"] = images
+        if "seed" in params:
+            kwargs["seed"] = 1234
+        if "rung" in params:
+            kwargs["rung"] = "resident"
+        images_out = pipe.run(prompt, **kwargs)
+        if isinstance(images_out, dict):
+            images_out = images_out.get("images")
+        images_out = [np.asarray(x) for x in images_out]
+        seconds = time.perf_counter() - t0
+        peak = peak_bytes()
+        row: dict[str, Any] = {
+            "ran": True, "seconds": seconds, "peak_bytes": peak, "peak_gib": gib(peak),
+            "denoise_peak_bytes": int(getattr(pipe, "last_peak_bytes", 0) or 0),
+            "stage_seconds": dict(getattr(pipe, "stage_seconds", {}) or {}),
+            "images": len(images_out),
+            "image_shape": None if not images_out else list(images_out[0].shape),
+        }
+        if images_out:
+            save_png(images_out[0], out_dir / "pipeline_5952_resident.png")
+        return row
+    except Exception as exc:  # noqa: BLE001
+        return {"ran": False, "reason": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_dir, report,
@@ -825,9 +897,10 @@ def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_d
                 images_out = images_out.get("images")
             images_out = [np.asarray(x) for x in images_out]
             seconds = time.perf_counter() - t0
-            peak = int(getattr(pipe, "last_peak_bytes", 0) or peak_bytes())
+            peak = peak_bytes()
             row: dict[str, Any] = {
                 "ran": True, "seconds": seconds, "peak_bytes": peak, "peak_gib": gib(peak),
+                "denoise_peak_bytes": int(getattr(pipe, "last_peak_bytes", 0) or 0),
                 "stage_seconds": dict(getattr(pipe, "stage_seconds", {}) or {}),
                 "images": len(images_out), "latents0": passed_z0,
                 "image_shape": None if not images_out else list(images_out[0].shape),
