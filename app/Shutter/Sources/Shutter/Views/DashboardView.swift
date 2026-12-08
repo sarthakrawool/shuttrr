@@ -314,10 +314,13 @@ struct DashboardView: View {
         switch store.connection {
         case .connecting: return "Connecting…"
         case .disconnected(let why): return starting ? "Starting engine…" : why
-        case .connected:
+        case .connected, .degraded:
             let n = store.jobs.filter { filter.includes($0.state) && QueueView.matches($0, query) }.count
             let shown = (query.isEmpty && filter == .all) ? "" : " shown"
-            return "\(n) request\(n == 1 ? "" : "s")\(shown) · \(APIClient.current().base)"
+            var parts = ["\(n) request\(n == 1 ? "" : "s")\(shown)"]
+            if store.connection.isDegraded { parts.append(store.activityStale ? "request list catching up" : "engine status catching up") }
+            parts.append(APIClient.current().base)
+            return parts.joined(separator: " · ")
         }
     }
 
@@ -517,6 +520,7 @@ struct EngineStatusView: View {
         if starting && !store.connection.isConnected { return "starting" }
         switch store.connection {
         case .connected: return "live"
+        case .degraded: return "catching up"
         case .connecting: return "connecting"
         case .disconnected: return "offline"
         }
@@ -526,6 +530,7 @@ struct EngineStatusView: View {
         if starting && !store.connection.isConnected { return Theme.Palette.muted }
         switch store.connection {
         case .connected: return Theme.Palette.good
+        case .degraded: return Theme.Palette.amber
         case .connecting: return Theme.Palette.muted
         case .disconnected: return Theme.Palette.danger
         }

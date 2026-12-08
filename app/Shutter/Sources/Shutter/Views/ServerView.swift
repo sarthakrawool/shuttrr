@@ -215,6 +215,7 @@ struct ServerView: View {
     private var statusColor: Color {
         switch store.connection {
         case .connected: return Theme.Palette.good
+        case .degraded: return Theme.Palette.warn
         case .connecting: return Theme.Palette.warn
         case .disconnected: return Theme.Palette.danger
         }
@@ -223,6 +224,10 @@ struct ServerView: View {
     private var engineState: String {
         switch store.connection {
         case .connected: return engine.isRunning ? "Running (started by Shuttrr)" : "Running (started outside Shuttrr)"
+        case .degraded:
+            return engine.isRunning
+                ? "Running (started by Shuttrr); its status is catching up"
+                : "Running (started outside Shuttrr); its status is catching up"
         case .connecting: return "Connecting…"
         case .disconnected(let why): return "Stopped. \(why)"
         }

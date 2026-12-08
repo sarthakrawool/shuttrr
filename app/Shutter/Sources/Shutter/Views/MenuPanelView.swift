@@ -16,6 +16,7 @@ struct MenuPanelView: View {
             header.rise(0)
 
             if let sys = store.system {
+                if store.activityStale { catchupLine }
                 blockingLine
                 GlassMemory(system: sys).glassModule().rise(1)
                 if store.settings != nil {
@@ -23,6 +24,10 @@ struct MenuPanelView: View {
                 }
                 GlassLoadedModels(pool: sys.pool).glassModule().rise(3)
                 GlassRequests(queue: sys.queue).glassModule().rise(4)
+            } else if store.connection.isConnected {
+                // The engine answers its request list but not its status call: show what it is
+                // working on, never "Off" while a request can still be running.
+                degradedBody.glassModule().rise(1)
             } else {
                 disconnectedBody.glassModule().rise(1)
             }
@@ -98,10 +103,11 @@ struct MenuPanelView: View {
 
     private var statusText: String {
         switch store.connection {
-        case .connected:
+        case .connected, .degraded:
             let v = store.system?.version ?? ""
             let state = store.queuePaused ? "Paused" : (store.runningJob != nil ? "Working" : "Ready")
-            return v.isEmpty ? state : "\(state) · v\(v)"
+            let base = v.isEmpty ? state : "\(state) · v\(v)"
+            return store.connection.isDegraded ? base + " · catching up" : base
         case .connecting: return "Connecting…"
         case .disconnected: return engine.isRunning ? "Starting…" : "Off"
         }
@@ -110,6 +116,7 @@ struct MenuPanelView: View {
     private var statusColor: Color {
         switch store.connection {
         case .connected: return store.queuePaused ? .orange : .green
+        case .degraded: return .orange
         case .connecting: return Color.secondary
         case .disconnected: return engine.isRunning ? .orange : Color.secondary
         }
@@ -146,6 +153,46 @@ struct MenuPanelView: View {
         .padding(Theme.Space.s3)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.14)))
         .sectionTransition()
+    }
+
+    /// One plain line while the request list is behind: what is on screen is the last known state.
+    @ViewBuilder
+    private var catchupLine: some View {
+        if store.activityStale {
+            HStack(alignment: .top, spacing: Theme.Space.s1) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Text("The request list is catching up; what is shown is the last known state.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// The engine answers its request list but not its status call (/v1/system): the request keeps
+    /// running, so the panel says so instead of showing the engine as off.
+    private var degradedBody: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s1) {
+            if let job = store.currentJob {
+                Text(job.request.model.isEmpty ? "Working on a request" : "Working on \(job.request.model)")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                Text(job.detailLine.isEmpty ? "Its status call is not answering right now; the request list still is." : job.detailLine)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("The engine is up")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                Text("Its status call is not answering right now; the request list still is.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var disconnectedBody: some View {

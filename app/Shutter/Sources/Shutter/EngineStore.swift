@@ -2,14 +2,6 @@ import AppKit
 import Foundation
 import SwiftUI
 
-enum ConnectionState: Equatable {
-    case connecting
-    case connected
-    case disconnected(String)
-
-    var isConnected: Bool { self == .connected }
-}
-
 /// Live view of the engine: polls /v1/system and /v1/jobs every 2 s, follows the SSE
 /// stream for smooth progress, and backs off (up to 30 s) while the engine is down.
 @MainActor
@@ -17,6 +9,10 @@ final class EngineStore: ObservableObject {
     @Published private(set) var connection: ConnectionState = .connecting
     @Published private(set) var system: SystemInfo?
     @Published private(set) var jobs: [Job] = []
+    /// True when the request rows on screen come from an earlier poll: the engine answers, but the
+    /// request-list call did not finish this time (usually while a job runs). The rows stay shown,
+    /// progress events keep them moving, and the header says the list is catching up.
+    @Published private(set) var activityStale = false
     @Published private(set) var models: [ModelInfo] = []
     /// Apps that sent requests lately (empty when the engine has no /v1/clients).
     @Published private(set) var clients: [ClientInfo] = []
@@ -182,75 +178,114 @@ final class EngineStore: ObservableObject {
     }
 
     /// One poll. Returns how long to wait before the next one.
+    ///
+    /// /v1/system and /v1/jobs are asked at the same time and judged separately (see ConnectionHealth):
+    /// before 0.4.4 they ran one after the other and any failure of either call was treated as "the
+    /// engine is gone", which dropped the status and went offline while a request was still running.
     private func pollOnce() async -> Double {
         let api = APIClient.current()
-        do {
-            let sys = try await api.system()
-            // 200 so the Requests page can offer older ones behind "Show Older Requests" (it shows recent ones by default)
-            let list = try await api.jobs(limit: 200)
-            system = sys
-            jobs = list.filter { !$0.isModelOperation }
+        async let systemFetch = fetchSystem(api)
+        async let jobsFetch = fetchJobs(api, limit: 200)
+        let sys = await systemFetch
+        let list = await jobsFetch
+        let outcome = PollOutcome(system: sys.status, jobs: list.status)
+
+        // Connection state first: the toolbar, banners and buttons react to this.
+        let wasReachable = connection.isConnected
+        let newConnection = outcome.connection
+        if newConnection != connection { connection = newConnection }
+        if outcome.isReachable && !wasReachable {
+            everConnected = true
+            lastModelsFetch = .distantPast        // it may be another engine now: ask again
+            lastTelemetryFetch = .distantPast
+            telemetrySupport = .unknown
+        }
+        activityStale = outcome.activityIsStale
+
+        // The engine answered its status call: refresh the numbers, the memory graph and everything
+        // that hangs off /v1/system.
+        if outcome.system.answered, let info = sys.value {
+            system = info
+            onSystem?(info)
+            appendHistory(info.memory)
+            failures = 0
+            await refreshAroundSystem(api, info)
+        } else if !outcome.isReachable {
+            // Nothing answered: the last known numbers would look live, so they go.
+            system = nil
+            failures += 1
+        }
+
+        // The engine answered its request list: replace the rows (also the history of older requests,
+        // which is why the limit is 200). A failed list keeps the previous rows on screen.
+        if outcome.jobs.answered, let rows = list.value {
+            jobs = rows.filter { !$0.isModelOperation }
             markCancelling()
             if requestsOpen && unseenFailures > 0 { markRequestsSeen() }
-            onSystem?(sys)
             failures = 0
-            if connection != .connected {
-                connection = .connected
-                everConnected = true
-                lastModelsFetch = .distantPast
-                lastTelemetryFetch = .distantPast       // it may be another engine now: ask again
-                telemetrySupport = .unknown
-            }
-            appendHistory(sys.memory)
-            let modelsEvery: Double = models.contains { $0.isLoading || $0.isWaiting || $0.isInUse }
-                || !modelPending.isEmpty || !loadsStarted.isEmpty ? 1.5 : 30
-            // the In memory section and the model rows come from the same pool: refetch the rows when it changes,
-            // and when a request starts or ends (the row shows "In use" while one runs on it)
-            let poolKeys = sys.pool.entries.map(\.key).sorted()
-            let running = runningJob?.id ?? ""
-            let poolChanged = poolKeys != lastPoolKeys || running != lastRunningID
-            lastPoolKeys = poolKeys
-            lastRunningID = running
-            if poolChanged || Date().timeIntervalSince(lastModelsFetch) > modelsEvery {
-                lastModelsFetch = Date()
-                if let m = try? await api.models() { setModels(m) }
-            }
-            if settings == nil || Date().timeIntervalSince(lastSettingsFetch) > 30 {
-                lastSettingsFetch = Date()
-                let seq = settingsSeq
-                if let s = try? await api.settings(), seq == settingsSeq, settingsAcked == settingsSeq {
-                    settings = s
-                }
-            } else if let brief = sys.settings {
-                applyBrief(brief)
-            }
-            // Every poll while a download runs (for the progress bar), otherwise now and then.
-            let catalogEvery: Double = catalogDownloading ? 1.5 : (needsFirstModel ? 20 : 120)
-            if Date().timeIntervalSince(lastCatalogFetch) > catalogEvery {
-                lastCatalogFetch = Date()
-                if let list = try? await api.catalog() { applyCatalog(list) }
-            }
-            if Date().timeIntervalSince(lastClientsFetch) > 6 {
-                lastClientsFetch = Date()
-                clients = (try? await api.clients()) ?? []
-            }
-            if telemetrySupport != .unsupported,
-               Date().timeIntervalSince(lastTelemetryFetch) > (telemetry == nil ? 15 : 300) {
-                lastTelemetryFetch = Date()
-                await fetchTelemetry(api)
-            }
-            startEventsIfNeeded()
-            return cancelling.isEmpty ? 2 : 0.3
-        } catch {
-            failures += 1
-            connection = .disconnected(Self.describe(error))
-            system = nil
+        }
+
+        if outcome.cancelsEvents {
             eventsTask?.cancel()
             eventsTask = nil
-            // While the engine is starting (it has not answered yet since Shuttrr opened): every second, so the page
-            // appears as soon as it is up. Afterwards: 2, 4, 8, 16, 30, 30 ... seconds
-            if !everConnected && !startTimedOut { return 1 }
-            return min(30, 2 * pow(2, Double(min(failures - 1, 5))))
+        } else if outcome.isReachable {
+            startEventsIfNeeded()
+        }
+
+        let delay = ConnectionHealth.retryDelay(for: outcome, failures: failures,
+                                                everConnected: everConnected, startTimedOut: startTimedOut)
+        // A cancel in flight polls faster (0.3 s) until the engine confirms it.
+        return outcome.jobs.answered && !cancelling.isEmpty ? 0.3 : delay
+    }
+
+    private func fetchSystem(_ api: APIClient) async -> (value: SystemInfo?, status: EndpointOutcome) {
+        do { return (try await api.system(), .answered) }
+        catch { return (nil, .failed(Self.describe(error))) }
+    }
+
+    private func fetchJobs(_ api: APIClient, limit: Int) async -> (value: [Job]?, status: EndpointOutcome) {
+        do { return (try await api.jobs(limit: limit), .answered) }
+        catch { return (nil, .failed(Self.describe(error))) }
+    }
+
+    /// Everything a fresh /v1/system feeds: models, settings, catalog, clients, telemetry.
+    private func refreshAroundSystem(_ api: APIClient, _ sys: SystemInfo) async {
+        let modelsEvery: Double = models.contains { $0.isLoading || $0.isWaiting || $0.isInUse }
+            || !modelPending.isEmpty || !loadsStarted.isEmpty ? 1.5 : 30
+        // the In memory section and the model rows come from the same pool: refetch the rows when it changes,
+        // and when a request starts or ends (the row shows "In use" while one runs on it)
+        let poolKeys = sys.pool.entries.map(\.key).sorted()
+        let running = runningJob?.id ?? ""
+        let poolChanged = poolKeys != lastPoolKeys || running != lastRunningID
+        lastPoolKeys = poolKeys
+        lastRunningID = running
+        if poolChanged || Date().timeIntervalSince(lastModelsFetch) > modelsEvery {
+            lastModelsFetch = Date()
+            if let m = try? await api.models() { setModels(m) }
+        }
+        if settings == nil || Date().timeIntervalSince(lastSettingsFetch) > 30 {
+            lastSettingsFetch = Date()
+            let seq = settingsSeq
+            if let s = try? await api.settings(), seq == settingsSeq, settingsAcked == settingsSeq {
+                settings = s
+            }
+        } else if let brief = sys.settings {
+            applyBrief(brief)
+        }
+        // Every poll while a download runs (for the progress bar), otherwise now and then.
+        let catalogEvery: Double = catalogDownloading ? 1.5 : (needsFirstModel ? 20 : 120)
+        if Date().timeIntervalSince(lastCatalogFetch) > catalogEvery {
+            lastCatalogFetch = Date()
+            if let list = try? await api.catalog() { applyCatalog(list) }
+        }
+        if Date().timeIntervalSince(lastClientsFetch) > 6 {
+            lastClientsFetch = Date()
+            clients = (try? await api.clients()) ?? []
+        }
+        if telemetrySupport != .unsupported,
+           Date().timeIntervalSince(lastTelemetryFetch) > (telemetry == nil ? 15 : 300) {
+            lastTelemetryFetch = Date()
+            await fetchTelemetry(api)
         }
     }
 
