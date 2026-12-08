@@ -113,6 +113,29 @@ def _reference_size(path: str) -> tuple[int, int]:
         raise ValueError(f"could not read reference picture {path}: {e}") from None
 
 
+def _load_references(paths: list[str]) -> list[Any]:
+    """The reference pictures as HxWx3 uint8 RGB, in the same order the pipeline expects."""
+    if not paths:
+        return []
+    import numpy as np
+    from PIL import Image
+    out = []
+    for path in paths:
+        try:
+            with Image.open(path) as image:
+                out.append(np.asarray(image.convert("RGB"), dtype=np.uint8))
+        except Exception as e:  # noqa: BLE001 - a readable error is the point
+            raise ValueError(f"could not read reference picture {path}: {e}") from None
+    return out
+
+
+def _image_width_height(image: Any) -> tuple[int, int]:
+    shape = getattr(image, "shape", ())
+    if len(shape) != 3:
+        raise ValueError(f"pipeline returned an image of shape {shape}, expected HxWx3")
+    return int(shape[1]), int(shape[0])
+
+
 def reference_paths(request: JobRequest) -> list[str]:
     """Reference pictures in order: inputs.image, inputs.image_2, ... then params.images."""
     inputs = request.inputs or {}
@@ -453,7 +476,7 @@ class Ideogram4MLXAdapter(Adapter):
         if rid not in ENABLED_RUNGS:      # no estimate fit; the guard below refuses the smallest step
             rid = smallest
         return {"choice": choice, "rung": rid, "estimates": ests, "budget": budget,
-                "stepped_down_from": choice.rung if rid != choice.rung else None, "why": why,
+                "stepped_down_from": choice.rung if rid != start else None, "why": why,
                 "fits": budget is None or ests[rid].peak <= budget}
 
     def pool_keys(self, request: JobRequest) -> list[str]:
@@ -473,14 +496,122 @@ class Ideogram4MLXAdapter(Adapter):
     def image_path(output: Path, seeds: list[int], i: int) -> Path:
         return output if i == 0 else output.with_name(f"{output.stem}.s{seeds[i]}{output.suffix or '.png'}")
 
+    def _pool_key(self) -> str:
+        return f"ideogram4mlx/{self.model_id}/dit"
+
+    def _new_pipeline(self, ctx: RunContext, rid: str):
+        from shutter.families.ideogram4mlx.pipeline import Pipeline
+        return Pipeline(self.model_dir, rung=rid, report=ctx.report, check_cancelled=ctx.check_cancelled)
+
     def run(self, job: Job, ctx: RunContext) -> dict[str, Any]:
-        """Run through the family pipeline; finished after the core branch is merged."""
-        raise NotImplementedError("ideogram4mlx pipeline is not merged into this worktree yet")
+        import mlx.core as mx
+
+        from shutter.adapters.dummy import png_bytes
+        req = job.request
+        t0 = time.time()
+        s = self.settings_for(req)
+        work = Path(ctx.work_dir)
+        work.mkdir(parents=True, exist_ok=True)
+        out_path = Path(req.output) if req.output else work / f"{job.id}.png"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        small = 0 < self.total_bytes(req, ctx) < SMALL_MAC_BYTES
+        lim = self._opt("cache_limit_gb", SMALL_CACHE_GB if small else 1.0)
+        if lim is not None and hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(int(float(lim) * GB))
+        pick = self.choose_rung(req, ctx, s)
+        rid = pick["rung"]
+        if not pick["fits"]:
+            from shutter.types import MemoryRefused
+            raise MemoryRefused(f"{rid} needs ~{pick['estimates'][rid].peak / GB:.1f} GB, budget "
+                                f"{pick['budget'] / GB:.1f} GB (what macOS can give right now): waiting for memory")
+        if pick["why"]:
+            s.notes.append(pick["why"])
+        elif pick["stepped_down_from"]:
+            s.notes.append(f"stepped down from {pick['stepped_down_from']} to {rid} to fit memory")
+        _step_used(ctx, rid)
+
+        images = _load_references(s.references)
+        key = self._pool_key()
+        keep = rid == "resident" and _truthy(self._opt("keep_warm", True))
+        if not keep:
+            # a streamed step must not run on top of a warm resident transformer
+            try:
+                if key in ctx.models:
+                    ctx.models.release(key)
+            except Exception:  # noqa: BLE001 - the pool is optional in tests
+                pass
+        size = int(pick["estimates"]["resident"].steady or self.parts()["dit"])
+        if keep:
+            pipe = ctx.models.get(key, lambda: self._new_pipeline(ctx, "resident"), size,
+                                  residency="resident")
+        else:
+            pipe = self._new_pipeline(ctx, rid)
+        pipe.report = ctx.report
+        pipe.check = ctx.check_cancelled
+        pipe.rung = rid
+        try:
+            width = None if s.size_from_reference else s.width
+            height = None if s.size_from_reference else s.height
+            images_out = pipe.run(s.prompt, width=width, height=height, references=images,
+                                  seed=s.seed, steps=s.steps, mu=s.mu, std=s.std, alpha=s.alpha,
+                                  count=s.count, rung=rid)
+        finally:
+            if not keep:
+                pipe.close()
+        ctx.report(1.0, "done")
+        seeds = s.seeds
+        outputs: list[str] = []
+        for i, image in enumerate(images_out):
+            p = self.image_path(out_path, seeds, i)
+            p.write_bytes(png_bytes(image))
+            outputs.append(str(p))
+        width, height = _image_width_height(images_out[0])
+        peak = int(pipe.last_peak_bytes or mx.get_peak_memory())
+        result = {"output": outputs[0], "outputs": outputs, "kind": "image", "width": width,
+                  "height": height, "steps": s.steps, "seeds": seeds, "count": len(seeds),
+                  "seconds": round(time.time() - t0, 1), "peak_memory_bytes": peak,
+                  "peak_bytes": peak, "mode": pick["choice"].mode,
+                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": True,
+                  "estimate_peak_bytes": pick["estimates"][rid].peak, "budget_bytes": pick["budget"],
+                  "stages": pipe.stage_seconds, "size_key": M.size_key(height, width),
+                  "variant": "ideogram-4.6", "notes": s.notes}
+        if getattr(pipe, "stream_stats", None):
+            result["stream"] = pipe.stream_stats
+        if pick["stepped_down_from"]:
+            result["stepped_down_from"] = pick["stepped_down_from"]
+        return result
 
     # ---- POST /v1/models/<id>/load
     def warm(self, job: Job, ctx: RunContext) -> dict[str, Any]:
         """Load the transformer through the pool key a request reuses."""
-        raise NotImplementedError("ideogram4mlx pipeline is not merged into this worktree yet")
+        from shutter.families.ideogram4mlx.pipeline import RUNGS
+        req = job.request
+        s = self.settings_for(req)
+        ctx.report(0.0, "preparing")
+        pick = self.choose_rung(req, ctx, s)
+        rid = pick["rung"]
+        if not pick["fits"]:
+            from shutter.types import MemoryRefused
+            raise MemoryRefused(f"{rid} needs ~{pick['estimates'][rid].peak / GB:.1f} GB, budget "
+                                f"{pick['budget'] / GB:.1f} GB (what macOS can give right now): waiting for memory")
+        _step_used(ctx, rid)
+        if RUNGS[rid]["window"]:
+            ctx.report(1.0, "loaded")
+            return {"rung": rid, "residency": "streamed",
+                    "note": "A streamed step keeps no part of the image model in memory between requests."}
+        ctx.report(0.1, "loading model")
+        size = int(pick["estimates"]["resident"].steady or self.parts()["dit"])
+
+        def load():
+            pipe = self._new_pipeline(ctx, "resident")
+            pipe._load_resident()
+            return pipe
+
+        pipe = ctx.models.get(self._pool_key(), load, size, residency="resident")
+        pipe.report = ctx.report
+        pipe.check = ctx.check_cancelled
+        ctx.report(1.0, "loaded")
+        return {"rung": rid, "residency": "resident", "note": "The image model is in memory."}
 
 
 def _step_used(ctx: RunContext, rung: str) -> None:

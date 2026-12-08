@@ -177,7 +177,7 @@ def _require(path: Path, what: str) -> None:
 
 
 def _core_ready() -> tuple[bool, list[str]]:
-    names = ("model", "blocks", "conditioning", "sampler", "weights", "text_encoder", "vae")
+    names = ("model", "blocks", "conditioning", "sampler", "pipeline", "weights", "text_encoder", "vae")
     missing = []
     for n in names:
         if importlib.util.find_spec(f"shutter.families.ideogram4mlx.{n}") is None:
@@ -781,62 +781,76 @@ def _device_info() -> dict[str, Any]:
         return {}
 
 
-def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_dir, report):
+def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_dir, report,
+                  rungs: Sequence[str] = ("resident", "stream_tight")):
+    """Run the shipped pipeline on each rung and compare the pictures byte for byte."""
     if importlib.util.find_spec("shutter.families.ideogram4mlx.pipeline") is None:
         return {"ran": False, "reason": "pipeline.py is not present"}
     try:
         from shutter.families.ideogram4mlx import pipeline
     except Exception as exc:  # noqa: BLE001 - the report is more useful than a traceback
         return {"ran": False, "reason": f"import failed: {exc}"}
-    if not hasattr(pipeline, "run"):
-        return {"ran": False, "reason": "pipeline has no run()"}
-    params = inspect.signature(pipeline.run).parameters
-    kwargs: dict[str, Any] = {}
-    for key in ("height", "width"):
-        if key in params:
-            kwargs[key] = height if key == "height" else width
-    if "references" in params:
-        kwargs["references"] = images
-    if "seed" in params:
-        kwargs["seed"] = 1234
-    if "steps" in params:
-        kwargs["steps"] = steps
-    passed_z0 = False
-    for key in ("latents0", "z0", "initial_latents"):
-        if key in params:
-            kwargs[key] = _mx().array(z0)[None]
-            passed_z0 = True
-            break
-    for key in ("build", "model", "root", "model_dir", "path", "build_dir"):
-        if key in params:
-            kwargs[key] = build
-            break
-
-    print("  pipeline.run ...", flush=True)
-    reset_peak()
-    t0 = time.perf_counter()
-    try:
-        result = pipeline.run(prompt, **kwargs)
-        if isinstance(result, dict):
-            images_out = result.get("images")
-        else:
-            images_out = result
-        images_out = [np.asarray(x) for x in images_out]
-        seconds = time.perf_counter() - t0
-        peak = peak_bytes()
-        out: dict[str, Any] = {"ran": True, "seconds": seconds, "peak_bytes": peak,
-                               "peak_gib": gib(peak), "kwargs": sorted(kwargs),
-                               "images": len(images_out), "latents0": passed_z0}
-        if images_out and passed_z0 and tuple(images_out[0].shape) == tuple(golden["output"].shape):
-            out["image_vs_golden"] = image_delta(images_out[0], golden["output"])
-            save_png(images_out[0], out_dir / "3520_pipeline.png")
-        else:
-            out["image_shape"] = None if not images_out else list(images_out[0].shape)
+    if not hasattr(pipeline, "Pipeline"):
+        return {"ran": False, "reason": "pipeline has no Pipeline class"}
+    params = inspect.signature(pipeline.Pipeline.run).parameters
+    out: dict[str, Any] = {}
+    got: dict[str, np.ndarray] = {}
+    for rung in rungs:
+        print(f"  pipeline.run {rung} ...", flush=True)
+        reset_peak()
+        t0 = time.perf_counter()
+        pipe = None
+        try:
+            pipe = pipeline.Pipeline(build=build, rung=rung)
+            kwargs: dict[str, Any] = {}
+            for key in ("height", "width"):
+                if key in params:
+                    kwargs[key] = height if key == "height" else width
+            if "references" in params:
+                kwargs["references"] = images
+            if "seed" in params:
+                kwargs["seed"] = 1234
+            if "steps" in params:
+                kwargs["steps"] = steps
+            passed_z0 = False
+            for key in ("latents0", "z0", "initial_latents"):
+                if key in params:
+                    kwargs[key] = _mx().array(z0)[None]
+                    passed_z0 = True
+                    break
+            if "rung" in params:
+                kwargs["rung"] = rung
+            images_out = pipe.run(prompt, **kwargs)
+            if isinstance(images_out, dict):
+                images_out = images_out.get("images")
+            images_out = [np.asarray(x) for x in images_out]
+            seconds = time.perf_counter() - t0
+            peak = int(getattr(pipe, "last_peak_bytes", 0) or peak_bytes())
+            row: dict[str, Any] = {
+                "ran": True, "seconds": seconds, "peak_bytes": peak, "peak_gib": gib(peak),
+                "stage_seconds": dict(getattr(pipe, "stage_seconds", {}) or {}),
+                "images": len(images_out), "latents0": passed_z0,
+                "image_shape": None if not images_out else list(images_out[0].shape),
+            }
             if images_out:
-                save_png(images_out[0], out_dir / "3520_pipeline.png")
-        return out
-    except Exception as exc:  # noqa: BLE001
-        return {"ran": False, "reason": f"{type(exc).__name__}: {exc}", "kwargs": sorted(kwargs)}
+                got[rung] = images_out[0]
+                save_png(images_out[0], out_dir / f"pipeline_{rung}.png")
+                if passed_z0 and tuple(images_out[0].shape) == tuple(golden["output"].shape):
+                    row["image_vs_golden"] = image_delta(images_out[0], golden["output"])
+            out[rung] = row
+        except Exception as exc:  # noqa: BLE001
+            out[rung] = {"ran": False, "reason": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    if "resident" in got and "stream_tight" in got:
+        out["stream_tight"]["image_byte_identical_to_resident"] = bool(
+            np.array_equal(got["resident"], got["stream_tight"]))
+        out["stream_tight"]["image_vs_resident"] = image_delta(got["resident"], got["stream_tight"])
+    return out
 
 
 def _log(message: str) -> None:
@@ -910,7 +924,16 @@ def _print_summary(report: dict[str, Any]) -> None:
           f"render 3520 {totals.get('render_3520_seconds', 0):.1f} s, "
           f"peak {totals.get('peak_gib')} GiB")
     pipe = report.get("pipeline") or {}
-    print(f"pipeline.run: {pipe.get('ran')} ({pipe.get('reason', '')})")
+    for rung in ("resident", "stream_tight"):
+        row = pipe.get(rung) or {}
+        if row:
+            print(f"pipeline {rung}: ran {row.get('ran')} "
+                  f"{row.get('seconds', 0):.1f} s, peak {row.get('peak_gib')} GiB"
+                  + (f" ({row.get('reason')})" if row.get("reason") else ""))
+    stream_pipe = pipe.get("stream_tight") or {}
+    if "image_byte_identical_to_resident" in stream_pipe:
+        print(f"pipeline resident vs stream_tight: "
+              f"byte-identical {stream_pipe['image_byte_identical_to_resident']}")
 
 
 if __name__ == "__main__":
