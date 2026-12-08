@@ -161,7 +161,7 @@ def delta(a: Any, b: Any) -> dict[str, Any]:
 
 
 def image_delta(a: np.ndarray, b: np.ndarray) -> dict[str, Any]:
-    """Compare two uint8 RGB images."""
+    """Compare two uint8 RGB images with PSNR and Gaussian-window SSIM."""
     a = np.asarray(a)
     b = np.asarray(b)
     if a.shape != b.shape:
@@ -175,12 +175,47 @@ def image_delta(a: np.ndarray, b: np.ndarray) -> dict[str, Any]:
         "shape": list(a.shape),
         "exact": exact,
         "psnr_db": psnr,
+        "ssim": _image_ssim(a, b),
         "max_abs": int(ad.max()) if ad.size else 0,
         "mean_abs": float(ad.mean()) if ad.size else 0.0,
         "exact_fraction": float(np.mean(ad == 0)),
         "within_1_fraction": float(np.mean(ad <= 1)),
         "within_2_fraction": float(np.mean(ad <= 2)),
     }
+
+
+def _image_ssim(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean RGB SSIM using an 11x11, sigma-1.5 Gaussian window and reflect padding."""
+    if a.ndim != 3 or a.shape[-1] != 3:
+        raise ValueError(f"expected HxWx3 RGB images, got {a.shape}")
+
+    radius = 5
+    axis = np.arange(-radius, radius + 1, dtype=np.float64)
+    weights = np.exp(-(axis * axis) / (2.0 * 1.5 * 1.5))
+    weights /= weights.sum()
+
+    def blur(image: np.ndarray) -> np.ndarray:
+        for dim in (0, 1):
+            padding = [(0, 0)] * image.ndim
+            padding[dim] = (radius, radius)
+            padded = np.pad(image, padding, mode="reflect")
+            windows = np.lib.stride_tricks.sliding_window_view(
+                padded, weights.size, axis=dim)
+            image = np.einsum("...k,k->...", windows, weights, optimize=False)
+        return image
+
+    x = a.astype(np.float64)
+    y = b.astype(np.float64)
+    mu_x = blur(x)
+    mu_y = blur(y)
+    var_x = np.maximum(blur(x * x) - mu_x * mu_x, 0.0)
+    var_y = np.maximum(blur(y * y) - mu_y * mu_y, 0.0)
+    cov_xy = blur(x * y) - mu_x * mu_y
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    numerator = (2.0 * mu_x * mu_y + c1) * (2.0 * cov_xy + c2)
+    denominator = (mu_x * mu_x + mu_y * mu_y + c1) * (var_x + var_y + c2)
+    return float(np.mean(numerator / denominator))
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -515,11 +550,26 @@ def run(args) -> dict[str, Any]:
         "format": "ideogram4mlx-sweep-1",
         "created_utc": now(),
         "build": str(build_path),
+        "build_bits": int(getattr(build, "bits", 0) or 0),
+        "build_group_size": int(getattr(build, "group_size", 0) or 0),
+        "precision": {
+            "text_encoder": "bf16 weights/hidden-state compute; float32 conditioning output",
+            "vae": "fp32",
+        },
         "goldens": str(goldens),
         "prompt": prompt,
         "height": height,
         "width": width,
         "steps": steps,
+        "seed": 1234,
+        "case_5952": {
+            "width": 1536,
+            "height": 992,
+            "tokens": 5952,
+            "references": len(images),
+            "golden_available": False,
+            "seed": 1234,
+        },
         "validation_level": "final" if steps == len(golden["schedule"]) - 1 else "smoke",
         "execution_path": "shipped shutter.families.ideogram4mlx.pipeline.Pipeline.run",
         "references": [{"path": e["path"], "size": e["size"]} for e in manifest["references"]],
@@ -830,7 +880,7 @@ def _run_pipeline_5952(build, prompt, images, height, width, steps, out_dir):
     if importlib.util.find_spec("shutter.families.ideogram4mlx.pipeline") is None:
         return {"ran": False, "reason": "pipeline.py is not present"}
     try:
-        from shutter.families.ideogram4mlx import pipeline
+        pipeline = importlib.import_module("shutter.families.ideogram4mlx.pipeline")
     except Exception as exc:  # noqa: BLE001
         return {"ran": False, "reason": f"import failed: {exc}"}
     if not hasattr(pipeline, "Pipeline"):
@@ -877,13 +927,225 @@ def _run_pipeline_5952(build, prompt, images, height, width, steps, out_dir):
                 pass
 
 
+def _run_pipeline_5952_rungs(build, prompt, images, height, width, steps, out_dir,
+                             rungs: Sequence[str] = RUNG_IDS):
+    """Run every Pipeline rung at 5952 tokens and compare image payloads to resident."""
+    if importlib.util.find_spec("shutter.families.ideogram4mlx.pipeline") is None:
+        return {"ran": False, "reason": "pipeline.py is not present"}
+    try:
+        pipeline = importlib.import_module("shutter.families.ideogram4mlx.pipeline")
+    except Exception as exc:  # noqa: BLE001
+        return {"ran": False, "reason": f"import failed: {exc}"}
+    if not hasattr(pipeline, "Pipeline"):
+        return {"ran": False, "reason": "pipeline has no Pipeline class"}
+    params = inspect.signature(pipeline.Pipeline.run).parameters
+    if "height" not in params or "width" not in params:
+        return {"ran": False, "reason": "Pipeline.run does not take height/width"}
+
+    out: dict[str, Any] = {}
+    got: dict[str, np.ndarray] = {}
+    for rung in rungs:
+        print(f"  pipeline.run 5952 {rung} ...", flush=True)
+        reset_peak()
+        t0 = time.perf_counter()
+        pipe = None
+        try:
+            pipe = pipeline.Pipeline(build=build, rung=rung)
+            kwargs: dict[str, Any] = {"height": height, "width": width, "steps": steps}
+            if "references" in params:
+                kwargs["references"] = images
+            if "seed" in params:
+                kwargs["seed"] = 1234
+            if "rung" in params:
+                kwargs["rung"] = rung
+            images_out = pipe.run(prompt, **kwargs)
+            if isinstance(images_out, dict):
+                images_out = images_out.get("images")
+            images_out = [np.asarray(x) for x in images_out]
+            seconds = time.perf_counter() - t0
+            peak = peak_bytes()
+            row: dict[str, Any] = {
+                "ran": True,
+                "seconds": seconds,
+                "peak_bytes": peak,
+                "peak_gib": gib(peak),
+                "denoise_peak_bytes": int(getattr(pipe, "last_peak_bytes", 0) or 0),
+                "stage_seconds": dict(getattr(pipe, "stage_seconds", {}) or {}),
+                "images": len(images_out),
+                "image_shape": None if not images_out else list(images_out[0].shape),
+                "golden_comparison_applicable": False,
+            }
+            if images_out:
+                got[rung] = images_out[0]
+                save_png(images_out[0], out_dir / f"pipeline_5952_{rung}.png")
+            out[rung] = row
+        except Exception as exc:  # noqa: BLE001
+            out[rung] = {"ran": False, "reason": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    resident = got.get("resident")
+    expected_shape = (height, width, 3)
+    checks: dict[str, bool] = {}
+    for rung in rungs:
+        row = out.setdefault(rung, {"ran": False, "reason": "not executed"})
+        image = got.get(rung)
+        matches = resident is not None and image is not None and byte_identical(resident, image)
+        valid_image = (image is not None and image.dtype == np.uint8 and image.ndim == 3
+                       and tuple(image.shape) == expected_shape)
+        checks[rung] = bool(matches and valid_image)
+        row["byte_identical_to_resident"] = bool(matches)
+        row["valid_uint8_image"] = bool(valid_image)
+        row["pass"] = bool(row.get("ran") and valid_image and matches)
+        row["pass_scope"] = "uint8 image byte-identity with resident; no 5952-token golden is available"
+        if rung != "resident" and resident is not None and image is not None:
+            row["image_vs_resident"] = image_delta(resident, image)
+    out["identity"] = {
+        "rungs": list(rungs),
+        "checks": checks,
+        "all_identical_to_resident": bool(resident is not None and all(checks.get(r) for r in rungs)),
+        "pass_basis": "all rungs ran, returned HWC uint8 images, and matched resident payload bytes",
+    }
+    return out
+
+
+def run_pipeline_only(args) -> dict[str, Any]:
+    """Resume only end-to-end rung checks after a partial component sweep."""
+    mx = _mx()
+    build_path = Path(args.build).expanduser().resolve()
+    goldens = Path(args.goldens).expanduser().resolve()
+    out_dir = Path(args.out_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _require(build_path, "MLX build")
+    _require(goldens / "manifest.json", "goldens")
+    _require(goldens / "arrays" / "z0.npy", "golden z0")
+    _require(goldens / "arrays" / "output.npy", "golden output")
+
+    from shutter.families.ideogram4mlx.weights import open_build
+
+    build = open_build(build_path)
+    prompt, images, manifest = load_prompt_and_refs(goldens)
+    arrays = goldens / "arrays"
+    golden = {
+        "schedule": np.load(arrays / "schedule.npy"),
+        "output": np.load(arrays / "output.npy"),
+    }
+    z0 = np.load(arrays / "z0.npy")
+    steps = int(args.steps)
+    height, width = int(manifest["height"]), int(manifest["width"])
+    precomputed: dict[str, tuple[dict[str, Any], np.ndarray]] = {}
+    gate_path = out_dir.parent / "step3-gate.json"
+    gate_image_path = out_dir.parent / "step3_pipeline_resident.png"
+    partial_resident_path = out_dir / "pipeline_resident.png"
+    if gate_path.is_file() and gate_image_path.is_file():
+        gate = json.loads(gate_path.read_text())
+        if gate.get("pass") and gate.get("build") == str(build_path):
+            from PIL import Image
+
+            gate_image = np.asarray(Image.open(gate_image_path).convert("RGB"), dtype=np.uint8)
+            partial_matches = True
+            if partial_resident_path.is_file():
+                partial_image = np.asarray(
+                    Image.open(partial_resident_path).convert("RGB"), dtype=np.uint8)
+                partial_matches = byte_identical(gate_image, partial_image)
+            if partial_matches and tuple(gate_image.shape) == tuple(golden["output"].shape):
+                peak = int(gate["peak_bytes"])
+                resident_row = {
+                    "ran": True,
+                    "seconds": float(gate["wall_seconds_including_pipeline_run_and_text_encoding"]),
+                    "peak_bytes": peak,
+                    "peak_gib": gate.get("peak_gib", gib(peak)),
+                    "denoise_peak_bytes": int(gate.get("denoise_peak_bytes", 0)),
+                    "stage_seconds": dict(gate.get("stage_seconds", {})),
+                    "images": 1,
+                    "latents0": True,
+                    "image_shape": list(gate_image.shape),
+                    "image_vs_golden": gate.get("golden_comparison"),
+                    "golden_comparison_applicable": True,
+                    "measurement_source": str(gate_path),
+                }
+                precomputed["resident"] = (resident_row, gate_image)
+    report: dict[str, Any] = {
+        "format": "ideogram4mlx-sweep-1",
+        "created_utc": now(),
+        "report_scope": "pipeline-only continuation; earlier component phases are not repeated",
+        "reused_measurements": {
+            "resident_3520": next(
+                (row["measurement_source"] for row, _ in precomputed.values()
+                 if row.get("measurement_source")), None
+            ),
+            "reason": "Reuse the completed step-3 resident measurement when its saved image matches.",
+        },
+        "build": str(build_path),
+        "build_bits": int(getattr(build, "bits", 0) or 0),
+        "build_group_size": int(getattr(build, "group_size", 0) or 0),
+        "precision": {
+            "text_encoder": "bf16 weights/hidden-state compute; float32 conditioning output",
+            "vae": "fp32",
+        },
+        "goldens": str(goldens),
+        "prompt": prompt,
+        "height": height,
+        "width": width,
+        "steps": steps,
+        "seed": 1234,
+        "case_5952": {
+            "width": 1536,
+            "height": 992,
+            "tokens": 5952,
+            "references": len(images),
+            "golden_available": False,
+            "seed": 1234,
+        },
+        "validation_level": "final" if steps == len(golden["schedule"]) - 1 else "smoke",
+        "execution_path": "shipped shutter.families.ideogram4mlx.pipeline.Pipeline.run",
+        "references": [{"path": e["path"], "size": e["size"]} for e in manifest["references"]],
+        "mlx": {"version": getattr(mx, "__version__", None), "device": _device_info()},
+    }
+    t0 = time.perf_counter()
+    report["pipeline"] = _run_pipeline(
+        build, prompt, images, z0, height, width, steps, golden, out_dir, report,
+        rungs=RUNG_IDS, precomputed=precomputed,
+    )
+    report["pipeline_5952"] = _run_pipeline_5952_rungs(
+        build, prompt, images, 992, 1536, steps, out_dir, rungs=RUNG_IDS,
+    )
+    report["totals"] = {
+        "wall_seconds": time.perf_counter() - t0,
+        "case_3520_seconds_by_rung": {
+            rung: report["pipeline"].get(rung, {}).get("seconds") for rung in RUNG_IDS
+        },
+        "case_5952_seconds_by_rung": {
+            rung: report["pipeline_5952"].get(rung, {}).get("seconds") for rung in RUNG_IDS
+        },
+        "peak_bytes": max(
+            [row.get("peak_bytes", 0) for rows in
+             (report["pipeline"], report["pipeline_5952"]) for row in rows.values()
+             if isinstance(row, dict) and row.get("ran")] or [0]
+        ),
+        "pipeline_3520_all_identical_to_resident": (
+            report["pipeline"].get("identity", {}).get("all_identical_to_resident", False)
+        ),
+        "pipeline_5952_all_identical_to_resident": (
+            report["pipeline_5952"].get("identity", {}).get("all_identical_to_resident", False)
+        ),
+    }
+    report["totals"]["peak_gib"] = gib(report["totals"]["peak_bytes"])
+    return report
+
+
 def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_dir, report,
-                  rungs: Sequence[str] = RUNG_IDS):
+                  rungs: Sequence[str] = RUNG_IDS,
+                  precomputed: Optional[dict[str, tuple[dict[str, Any], np.ndarray]]] = None):
     """Run every requested rung through the shipped pipeline and compare output bytes."""
     if importlib.util.find_spec("shutter.families.ideogram4mlx.pipeline") is None:
         return {"ran": False, "reason": "pipeline.py is not present"}
     try:
-        from shutter.families.ideogram4mlx import pipeline
+        pipeline = importlib.import_module("shutter.families.ideogram4mlx.pipeline")
     except Exception as exc:  # noqa: BLE001 - the report is more useful than a traceback
         return {"ran": False, "reason": f"import failed: {exc}"}
     if not hasattr(pipeline, "Pipeline"):
@@ -891,7 +1153,14 @@ def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_d
     params = inspect.signature(pipeline.Pipeline.run).parameters
     out: dict[str, Any] = {}
     got: dict[str, np.ndarray] = {}
+    precomputed = precomputed or {}
     for rung in rungs:
+        if rung in precomputed:
+            row, image = precomputed[rung]
+            out[rung] = dict(row)
+            got[rung] = np.asarray(image)
+            print(f"  pipeline.run {rung}: reusing validated step-3 render", flush=True)
+            continue
         print(f"  pipeline.run {rung} ...", flush=True)
         reset_peak()
         t0 = time.perf_counter()
@@ -991,6 +1260,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                    help="PNG output folder")
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--stream-window", type=int, default=2, help="blocks held by the streaming rung")
+    p.add_argument("--pipeline-only", action="store_true",
+                   help="resume only end-to-end rung checks; skip completed component phases")
     p.add_argument("--dry-run", action="store_true", help="check paths and imports; load nothing")
     return p.parse_args(argv)
 
@@ -1010,7 +1281,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("core modules are not merged yet; refusing to run the final sweep", file=sys.stderr)
         return 2
 
-    report = run(args)
+    report = run_pipeline_only(args) if args.pipeline_only else run(args)
     out = Path(args.out).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")
@@ -1020,6 +1291,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def _print_summary(report: dict[str, Any]) -> None:
+    if report.get("report_scope") == "pipeline-only continuation; earlier component phases are not repeated":
+        print("\nend-to-end Pipeline.run (seconds / peak GiB / pass)")
+        for case, label in (("pipeline", "3520 tokens (704x1280)"),
+                            ("pipeline_5952", "5952 tokens (1536x992)")):
+            rows = report.get(case) or {}
+            print(f"  {label}:")
+            for rung in RUNG_IDS:
+                row = rows.get(rung) or {}
+                if row:
+                    print(f"    {rung}: {row.get('seconds')} s / {row.get('peak_gib')} GiB / "
+                          f"{row.get('pass')}")
+        totals = report.get("totals") or {}
+        print(f"\nwall {totals.get('wall_seconds', 0):.1f} s, "
+              f"max peak {totals.get('peak_gib')} GiB")
+        for case in ("pipeline", "pipeline_5952"):
+            identity = (report.get(case) or {}).get("identity") or {}
+            print(f"{case} rungs byte-identical to resident: "
+                  f"{identity.get('all_identical_to_resident', False)}")
+        return
     print("\nper-step denoise (seconds)")
     for key in ("case_3520", "case_5952"):
         case = report.get(key) or {}
