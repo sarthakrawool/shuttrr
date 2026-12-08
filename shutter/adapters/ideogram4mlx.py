@@ -58,6 +58,10 @@ DEFAULT_PARTS = {
     "te": 15_136_811_008, "te_blocks": 36, "te_block": 385_892_864, "te_embed": 1_244_659_712,
     "vae_enc": 68_851_712, "vae_dec": 99_240_518,
 }
+# The build manifest's VAE part rows count the main modules, while each stage also loads
+# its corresponding quantization convolution.
+VAE_ENCODE_EXTRA_BYTES = 8_320
+VAE_DECODE_EXTRA_BYTES = 2_112
 
 #: Memory steps this adapter can actually run. The final MLX sweep has to show a streaming
 #: step gives the same output as resident before it is added here; the others stay declared
@@ -118,12 +122,13 @@ def _load_references(paths: list[str]) -> list[Any]:
     if not paths:
         return []
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageOps
     out = []
     for path in paths:
         try:
             with Image.open(path) as image:
-                out.append(np.asarray(image.convert("RGB"), dtype=np.uint8))
+                upright = ImageOps.exif_transpose(image)
+                out.append(np.asarray(upright.convert("RGB"), dtype=np.uint8))
         except Exception as e:  # noqa: BLE001 - a readable error is the point
             raise ValueError(f"could not read reference picture {path}: {e}") from None
     return out
@@ -253,9 +258,9 @@ class Ideogram4MLXAdapter(Adapter):
                     out["te_block"] = int(te.get("block") or out["te_block"])
                     out["te_embed"] = int(te.get("embed") or out["te_embed"])
                 if enc.get("total"):
-                    out["vae_enc"] = int(enc["total"])
+                    out["vae_enc"] = int(enc["total"]) + VAE_ENCODE_EXTRA_BYTES
                 if dec.get("total"):
-                    out["vae_dec"] = int(dec["total"])
+                    out["vae_dec"] = int(dec["total"]) + VAE_DECODE_EXTRA_BYTES
             except Exception:  # noqa: BLE001 - the folder may be missing here (tests, estimates)
                 pass
             self._parts = out
@@ -270,6 +275,12 @@ class Ideogram4MLXAdapter(Adapter):
     def settings_for(self, request: JobRequest) -> Settings:
         p = request.params or {}
         notes: list[str] = []
+        negative_prompt = request.negative_prompt or p.get("negative_prompt")
+        if str(negative_prompt or "").strip():
+            raise ValueError("negative_prompt is not supported; Ideogram 4.6 runs without classifier-free guidance")
+        guidance = request.guidance if request.guidance is not None else p.get("guidance")
+        if guidance is not None and float(guidance) != 0.0:
+            raise ValueError("guidance is not supported; Ideogram 4.6 runs without classifier-free guidance")
         if _truthy(p.get("magic_prompt", self._opt("magic_prompt", False))):
             raise ValueError("magic_prompt is not wired into this port; leave it false (the default)")
         refs = reference_paths(request)

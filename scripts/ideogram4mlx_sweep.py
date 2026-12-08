@@ -17,7 +17,7 @@ What it measures
 * total wall time for the golden case, split into text / references / denoise / decode;
 * the decoded image and every sampler step against the bf16 torch goldens;
 * a resident-vs-streamed (window 2) byte-identical gate;
-* the shipped `pipeline.run` path, end to end, when the core pipeline is present.
+* every §8 rung through the shipped `Pipeline.run` path, end to end.
 
 The script writes a JSON report and PNGs next to it. Nothing is published.
 """
@@ -49,6 +49,7 @@ DEFAULT_GOLDENS = REPO / "tests" / "ideogram4mlx" / "goldens" / "ref2_704x1280_s
 
 #: image tokens -> (width, height). 3520 is the golden case; 5952 = 62 * 96 at 16 px per token.
 CASES = {3520: (704, 1280), 5952: (992, 1536)}
+RUNG_IDS = ("resident", "split", "staged", "stream_wide", "stream_tight")
 
 GIB = 1 << 30
 
@@ -102,6 +103,14 @@ def to_numpy(a: Any) -> np.ndarray:
 
 def array_hash(a: Any) -> dict[str, Any]:
     """Shape, dtype and sha256 of an evaluated array (byte-identity checks)."""
+    if isinstance(a, np.ndarray):
+        a = np.ascontiguousarray(a)
+        return {
+            "shape": list(a.shape),
+            "dtype": str(a.dtype),
+            "sha256": hashlib.sha256(a.tobytes()).hexdigest(),
+        }
+
     mx = _mx()
     if isinstance(a, mx.array):
         # view as bytes so bf16 (which NumPy cannot hold) still hashes exactly
@@ -117,6 +126,13 @@ def array_hash(a: Any) -> dict[str, Any]:
         "dtype": str(a.dtype),
         "sha256": hashlib.sha256(a.tobytes()).hexdigest(),
     }
+
+
+def byte_identical(a: Any, b: Any) -> bool:
+    """True only when shape, dtype, and the contiguous tensor payload bytes all match."""
+    left, right = array_hash(a), array_hash(b)
+    return (left["shape"] == right["shape"] and left["dtype"] == right["dtype"]
+            and left["sha256"] == right["sha256"])
 
 
 def delta(a: Any, b: Any) -> dict[str, Any]:
@@ -310,7 +326,7 @@ def load_streamed(build, window: int, log: Callable[[str], None]):
 
 
 def load_prompt_and_refs(goldens: Path) -> tuple[str, list[np.ndarray], dict[str, Any]]:
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     manifest = _load_json(goldens / "manifest.json")
     prompt = str(manifest["prompt"])
@@ -319,7 +335,8 @@ def load_prompt_and_refs(goldens: Path) -> tuple[str, list[np.ndarray], dict[str
         path = Path(entry["path"])
         _require(path, "reference image")
         with Image.open(path) as im:
-            images.append(np.asarray(im.convert("RGB"), dtype=np.uint8))
+            upright = ImageOps.exif_transpose(im)
+            images.append(np.asarray(upright.convert("RGB"), dtype=np.uint8))
     return prompt, images, manifest
 
 
@@ -503,6 +520,8 @@ def run(args) -> dict[str, Any]:
         "height": height,
         "width": width,
         "steps": steps,
+        "validation_level": "final" if steps == len(golden["schedule"]) - 1 else "smoke",
+        "execution_path": "shipped shutter.families.ideogram4mlx.pipeline.Pipeline.run",
         "references": [{"path": e["path"], "size": e["size"]} for e in manifest["references"]],
         "mlx": {"version": getattr(mx, "__version__", None), "device": _device_info()},
         "phases": {},
@@ -708,19 +727,20 @@ def run(args) -> dict[str, Any]:
         "stream_load", lambda: load_streamed(build, window, _log), report)
 
     def streamed_run():
-        step_cmp = {}
-
-        def on_step(i, z):
-            step_cmp[i] = delta(z, z_res)
-
         reset_peak()
         z, rows, meta = run_denoise(stream_model, cond, z0, ts, steps, blocks=stream_blocks,
-                                    on_step=on_step)
+                                    on_step=None)
         peak = peak_bytes()
-        return z, rows, meta, step_cmp, peak
+        return z, rows, meta, peak
 
-    z_str, rows_str, meta_str, cmp_str, peak_str = _phase(
+    z_str, rows_str, meta_str, peak_str = _phase(
         "denoise_3520_streamed", streamed_run, report)
+    resident_hashes = {int(row["step"]): row["z_hash"] for row in rows_res}
+    streamed_hashes = {int(row["step"]): row["z_hash"] for row in rows_str}
+    step_identity = {
+        str(step): resident_hashes.get(step) == streamed_hashes.get(step)
+        for step in sorted(set(resident_hashes) | set(streamed_hashes))
+    }
     report["case_3520"]["stream_tight"] = {
         "window": window,
         "load": stream_load_meta,
@@ -733,8 +753,10 @@ def run(args) -> dict[str, Any]:
         "peak_gib": gib(peak_str),
         "stream_stats": streamer.stats(),
         "final_z_vs_resident": delta(z_str, z_res),
-        "byte_identical_to_resident": bool(np.array_equal(np.array(z_str), np.array(z_res))),
-        "steps_vs_resident": {str(k): v for k, v in cmp_str.items()},
+        "byte_identical_to_resident": byte_identical(z_str, z_res),
+        "steps_byte_identical_to_resident": step_identity,
+        "all_steps_byte_identical_to_resident": bool(
+            len(step_identity) == steps and all(step_identity.values())),
     }
 
     # free the streamed DiT before decoding, as the rung declares
@@ -756,7 +778,7 @@ def run(args) -> dict[str, Any]:
     report["case_3520"]["stream_tight"].update({
         "decode_peak_bytes": decode_str_peak,
         "decode_peak_gib": gib(decode_str_peak),
-        "image_byte_identical_to_resident": bool(np.array_equal(u8_str[0], u8_res[0])),
+        "image_byte_identical_to_resident": byte_identical(u8_str[0], u8_res[0]),
         "image_vs_resident": image_delta(u8_str[0], u8_res[0]),
         "image_vs_golden": image_delta(u8_str[0], golden["output"]),
     })
@@ -766,9 +788,10 @@ def run(args) -> dict[str, Any]:
 
     # ---- the shipped pipeline, if present ---------------------------------------------------
     report["pipeline"] = _run_pipeline(build, prompt, images, golden["z0"], height, width, steps,
-                                       golden, out_dir, report)
+                                       golden, out_dir, report, rungs=RUNG_IDS)
     report["pipeline_5952"] = _run_pipeline_5952(build, prompt, images, 1536, 992, steps, out_dir)
 
+    pipeline_identity = report["pipeline"].get("identity") or {}
     component_peaks = [p["peak_bytes"] for p in report["phases"].values()]
     pipe_rows = [p for p in list(report["pipeline"].values()) + [report["pipeline_5952"]]
                  if p.get("ran")]
@@ -788,6 +811,7 @@ def run(args) -> dict[str, Any]:
         "peak_gib": gib(max(pipe_peaks) if pipe_peaks else max(component_peaks)),
         "component_peak_bytes": max(component_peaks),
         "component_peak_gib": gib(max(component_peaks)),
+        "identical_bytes": bool(pipeline_identity.get("all_identical_to_resident", False)),
     }
     return report
 
@@ -854,8 +878,8 @@ def _run_pipeline_5952(build, prompt, images, height, width, steps, out_dir):
 
 
 def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_dir, report,
-                  rungs: Sequence[str] = ("resident", "stream_tight")):
-    """Run the shipped pipeline on each rung and compare the pictures byte for byte."""
+                  rungs: Sequence[str] = RUNG_IDS):
+    """Run every requested rung through the shipped pipeline and compare output bytes."""
     if importlib.util.find_spec("shutter.families.ideogram4mlx.pipeline") is None:
         return {"ran": False, "reason": "pipeline.py is not present"}
     try:
@@ -908,8 +932,12 @@ def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_d
             if images_out:
                 got[rung] = images_out[0]
                 save_png(images_out[0], out_dir / f"pipeline_{rung}.png")
-                if passed_z0 and tuple(images_out[0].shape) == tuple(golden["output"].shape):
+                if (steps == len(golden["schedule"]) - 1 and passed_z0
+                        and tuple(images_out[0].shape) == tuple(golden["output"].shape)):
                     row["image_vs_golden"] = image_delta(images_out[0], golden["output"])
+                    row["golden_comparison_applicable"] = True
+                else:
+                    row["golden_comparison_applicable"] = False
             out[rung] = row
         except Exception as exc:  # noqa: BLE001
             out[rung] = {"ran": False, "reason": f"{type(exc).__name__}: {exc}"}
@@ -919,10 +947,28 @@ def _run_pipeline(build, prompt, images, z0, height, width, steps, golden, out_d
                     pipe.close()
                 except Exception:  # noqa: BLE001
                     pass
-    if "resident" in got and "stream_tight" in got:
-        out["stream_tight"]["image_byte_identical_to_resident"] = bool(
-            np.array_equal(got["resident"], got["stream_tight"]))
-        out["stream_tight"]["image_vs_resident"] = image_delta(got["resident"], got["stream_tight"])
+    resident = got.get("resident")
+    checks: dict[str, bool] = {}
+    expected_shape = tuple(golden["output"].shape)
+    for rung in rungs:
+        row = out.setdefault(rung, {"ran": False, "reason": "not executed"})
+        image = got.get(rung)
+        matches = resident is not None and image is not None and byte_identical(resident, image)
+        valid_image = (image is not None and image.dtype == np.uint8 and image.ndim == 3
+                       and tuple(image.shape) == expected_shape)
+        checks[rung] = bool(matches and valid_image)
+        row["byte_identical_to_resident"] = bool(matches)
+        row["valid_uint8_image"] = bool(valid_image)
+        row["pass"] = bool(row.get("ran") and valid_image and matches)
+        row["pass_scope"] = "uint8 image byte-identity with resident; golden similarity is reported separately"
+        if rung != "resident" and resident is not None and image is not None:
+            row["image_vs_resident"] = image_delta(resident, image)
+    out["identity"] = {
+        "rungs": list(rungs),
+        "checks": checks,
+        "all_identical_to_resident": bool(resident is not None and all(checks.get(r) for r in rungs)),
+        "pass_basis": "all rungs ran, returned the golden HWC uint8 shape, and matched resident payload bytes",
+    }
     return out
 
 
@@ -997,16 +1043,15 @@ def _print_summary(report: dict[str, Any]) -> None:
           f"render 3520 {totals.get('render_3520_seconds', 0):.1f} s, "
           f"peak {totals.get('peak_gib')} GiB")
     pipe = report.get("pipeline") or {}
-    for rung in ("resident", "stream_tight"):
+    for rung in RUNG_IDS:
         row = pipe.get(rung) or {}
         if row:
             print(f"pipeline {rung}: ran {row.get('ran')} "
-                  f"{row.get('seconds', 0):.1f} s, peak {row.get('peak_gib')} GiB"
+                  f"{row.get('seconds', 0):.1f} s, peak {row.get('peak_gib')} GiB, "
+                  f"pass {row.get('pass')}"
                   + (f" ({row.get('reason')})" if row.get("reason") else ""))
-    stream_pipe = pipe.get("stream_tight") or {}
-    if "image_byte_identical_to_resident" in stream_pipe:
-        print(f"pipeline resident vs stream_tight: "
-              f"byte-identical {stream_pipe['image_byte_identical_to_resident']}")
+    print(f"pipeline rungs byte-identical to resident: "
+          f"{(pipe.get('identity') or {}).get('all_identical_to_resident', False)}")
 
 
 if __name__ == "__main__":
