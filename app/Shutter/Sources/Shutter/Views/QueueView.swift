@@ -334,7 +334,7 @@ private struct JobRow: View {
                 } else if job.state.isLive {
                     Button("Cancel", action: onCancel)
                         .buttonStyle(.kit(.line, small: true))
-                        .help("Cancel this request")
+                        .help("Cancel this request (asks first)")
                 } else if job.state == .done && !job.audioOutputs.isEmpty {
                     PlayButton(files: job.audioOutputs)
                 } else if job.state == .done && !job.imageOutputs.isEmpty {
@@ -400,7 +400,7 @@ private struct JobMenu: View {
         }
         if job.state.isLive {
             Divider()
-            Button("Cancel Request", action: onCancel)
+            Button("Cancel Request…", action: onCancel)
         }
     }
 }

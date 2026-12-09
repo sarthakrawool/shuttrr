@@ -654,7 +654,7 @@ private struct GlassRequests: View {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 15)).foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
-                    .help("Cancel this request")
+                    .help("Cancel this request (asks first)")
                     .accessibilityLabel("Cancel request")
                 }
             }

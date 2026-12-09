@@ -472,15 +472,30 @@ final class EngineStore: ObservableObject {
 
     func isCancelling(_ job: Job) -> Bool { cancelling.contains(job.id) || job.cancelRequested }
 
+    /// Every cancel asks first. The question names the exact request; Keep Running leaves it
+    /// going, and only Cancel Request reaches `sendCancel`, the app's one DELETE /v1/jobs call.
+    private lazy var cancelFlow = CancelFlow(
+        ask: { CancelPromptAlert.confirm($0) },
+        send: { [weak self] id in self?.sendCancel(id: id) }
+    )
+
     func cancel(_ job: Job) {
-        guard !cancelling.contains(job.id) else { return }
-        cancelling.insert(job.id)
+        guard !cancelling.contains(job.id), !job.state.isTerminal else { return }
+        let name = models.first { $0.id == job.request.model }?.displayName
+        cancelFlow.request(CancelPrompt(job: job, modelName: name))
+    }
+
+    /// Sends the cancel that the owner confirmed. Only `cancel(_:)` (through `cancelFlow`)
+    /// calls this; no view talks to the cancel endpoint on its own.
+    private func sendCancel(id: String) {
+        guard !cancelling.contains(id), !(jobs.first { $0.id == id }?.state.isTerminal ?? false) else { return }
+        cancelling.insert(id)
         markCancelling()
         Task {
             do {
-                _ = try await APIClient.current().cancel(id: job.id)
+                _ = try await APIClient.current().cancel(id: id)
             } catch {
-                cancelling.remove(job.id)
+                cancelling.remove(id)
                 markCancelling()
                 lastError = error.localizedDescription
             }
