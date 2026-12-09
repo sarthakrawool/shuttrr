@@ -1205,3 +1205,28 @@ MAGI2_PREVIEW: dict[str, Any] = {"revision": '30ac98b02cedeb971a6e5e7bc942f6d9e5
     {'path': 'transformer/layer_39.safetensors', 'size': 682505784, 'sha256': '80b6b54f7963870dc476bcaee014939cb5cbddc4194ede9e96d2f2aaef7e1f31'},
     {'path': 'vae/model.safetensors', 'size': 2818778952, 'sha256': 'a2d3602f692144facc3d58c56db30820c4400e67d4bb821feff3ea8347629804'},
 ]}
+
+# Qwen-Image-2.1 Q4 (mflux-community conversion; MLX affine 4-bit text encoder, DiT and VAE). Pinned 2026-12-09.
+QWEN_IMG21_Q4: dict[str, Any] = {"repo": "mflux-community/qwen-image-2-1-mflux-q4", "revision": 'b6c0fc76350650482d13aea89b316c28cd487f7f', "files": [
+    {'path': '.gitattributes', 'size': 1580, 'sha256': None},
+    {'path': 'README.md', 'size': 3011, 'sha256': None},
+    {'path': 'manifest.json', 'size': 78, 'sha256': None},
+    {'path': 'model_index.json', 'size': 447, 'sha256': None},
+    {'path': 'processor/chat_template.jinja', 'size': 5292, 'sha256': None},
+    {'path': 'processor/preprocessor_config.json', 'size': 507, 'sha256': None},
+    {'path': 'processor/tokenizer.json', 'size': 11422650, 'sha256': 'be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506'},
+    {'path': 'processor/tokenizer_config.json', 'size': 733, 'sha256': None},
+    {'path': 'scheduler/scheduler_config.json', 'size': 485, 'sha256': None},
+    {'path': 'text_encoder/0.safetensors', 'size': 2138745710, 'sha256': '157800b719055bf94b99b6b5c7b72a56da6cdb32708783a2f4dee7ba5b0dff8c'},
+    {'path': 'text_encoder/1.safetensors', 'size': 2145597798, 'sha256': 'f447fe1944295ca4434ca8a4e7980d3aa63afde641556fd46aa81b99755d493b'},
+    {'path': 'text_encoder/2.safetensors', 'size': 843423318, 'sha256': '2d31383359364be4490f93b0117da43141cd7fb23b9e849a090738782a408b7b'},
+    {'path': 'text_encoder/config.json', 'size': 1516, 'sha256': None},
+    {'path': 'text_encoder/model.safetensors.index.json', 'size': 95963, 'sha256': None},
+    {'path': 'transformer/0.safetensors', 'size': 2123573901, 'sha256': 'cea9c4ce14a1b9e4ab23b77c633cccc3d1ee70c1457e378eca32fcc791d9ca6c'},
+    {'path': 'transformer/1.safetensors', 'size': 2024999549, 'sha256': '619dd7b02e1287b4cb09c4f44e87d5a8f946a2f6a07a075d4f49c912a6ab2686'},
+    {'path': 'transformer/config.json', 'size': 369, 'sha256': None},
+    {'path': 'transformer/model.safetensors.index.json', 'size': 48913, 'sha256': None},
+    {'path': 'vae/0.safetensors', 'size': 1350988935, 'sha256': 'c138ef6eb62a39145b60b7778ad1ceaf591f3153d3ffce911a651588eabc8579'},
+    {'path': 'vae/config.json', 'size': 2078, 'sha256': None},
+    {'path': 'vae/model.safetensors.index.json', 'size': 15902, 'sha256': None},
+]}

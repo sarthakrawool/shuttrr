@@ -70,6 +70,15 @@ portrait controls: `portrait` (offer the Portrait switch), `portrait_default`, `
 `params.preset` ("portrait" / "none"), `params.preserve_face` and, with the preset on, `params.skin_strength`.
 The Rust engine (shutterd) answers the same `GET /v1/models/<id>/request-options` for Qwen-Image-Edit models
 (`daemon/src/qwen.rs`; other models 404 there) and checks these params and the picture count (at most 3) at submit.
+## Qwen-Image-2.1
+
+`kind: image`, editable width / height (multiples of 32), steps (default 40, 2 to 50, up to 4 pictures per request)
+and guidance (minimum 1.0, the model's CFG-free default; above 1 doubles the work). `references: 10`: the first
+picture (`inputs.image`) is the edit target and `inputs.image_2` ... `inputs.image_10` (or `params.images`) are
+ordered references. Sizes are the 32-divisible subset (`1024x1024`, `768x768`, `896x1152`, `1152x896`, `1024x1280`,
+`1280x1024`), and `styles` is empty (no LoRA support). The result's `task` is `t2i` or `edit`, with `references`
+and `seconds_per_step` when available.
+
 ## MAGI-2 preview (video with sound)
 
 `magi2` models (Sand AI's MAGI-2 preview, Beta) always make 10 second clips: 125 frames at 12.5 fps plus a 44.1 kHz
