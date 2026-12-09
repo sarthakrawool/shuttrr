@@ -36,6 +36,25 @@ struct VideoThumbButton: View {
     }
 }
 
+/// The clip player, hosted through AppKit's AVPlayerView. AVKit's SwiftUI `VideoPlayer`
+/// aborts the process here (macOS 27.2 + CommandLineTools build): its overlay class
+/// `VideoPlayerView` fails to resolve the AVPlayerView superclass metadata at view-graph
+/// init, so it must not enter the hierarchy (crash: `_AVKit_SwiftUI` getSuperclassMetadata).
+private struct VideoPlayerHost: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView(frame: .zero)
+        view.player = player
+        view.controlsStyle = .inline
+        return view
+    }
+
+    func updateNSView(_ nsView: AVPlayerView, context: Context) {
+        if nsView.player !== player { nsView.player = player }
+    }
+}
+
 /// One request's clip in an AVKit player (sound included when the file has a track), with Open and Reveal.
 struct VideoPreviewPanel: View {
     let files: [String]
@@ -49,7 +68,7 @@ struct VideoPreviewPanel: View {
         VStack(alignment: .leading, spacing: Theme.Space.s3) {
             Group {
                 if let player {
-                    VideoPlayer(player: player)
+                    VideoPlayerHost(player: player)
                 } else {
                     Image(systemName: "film").foregroundStyle(Theme.Palette.muted)
                 }
