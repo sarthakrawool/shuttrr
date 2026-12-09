@@ -34,6 +34,12 @@ LIMITS_IMAGE = {"min_side": 256, "max_side": 2048, "steps_min": 1, "steps_max": 
 IMAGE_SIZES = [(1024, 1024, "1024x1024 (square)"), (768, 768, "768x768 (square, faster)"),
                (896, 1152, "896x1152 (portrait)"), (1152, 896, "1152x896 (landscape)"),
                (720, 1280, "720x1280 (tall, 9:16)"), (1280, 720, "1280x720 (wide, 16:9)")]
+#: Qwen-Image-2.1 needs sides that are multiples of 32 (its patch grid), at least 2 steps, up to 4 pictures per
+#: request, and runs CFG-free at guidance 1 minimum
+LIMITS_QWEN21 = dict(LIMITS_IMAGE, size_multiple=32, guidance_min=1.0, steps_min=2, count_max=4)
+QWEN21_SIZES = [(1024, 1024, "1024x1024 (square)"), (768, 768, "768x768 (square, faster)"),
+                (896, 1152, "896x1152 (portrait)"), (1152, 896, "1152x896 (landscape)"),
+                (1024, 1280, "1024x1280 (tall, 4:5)"), (1280, 1024, "1280x1024 (wide, 5:4)")]
 #: H3-Image draws up to 4096 a side (16 MP): its limits and the extra big sizes it offers
 LIMITS_H3IMAGE = dict(LIMITS_IMAGE, max_side=4096, size_multiple=32)
 H3IMAGE_SIZES = [(512, 640, "512x640 (portrait, fastest)")] + IMAGE_SIZES[:4] + [
@@ -41,6 +47,8 @@ H3IMAGE_SIZES = [(512, 640, "512x640 (portrait, fastest)")] + IMAGE_SIZES[:4] + 
 
 
 def image_limits(adapter: Optional[str]) -> dict[str, Any]:
+    if adapter == "qwen-image-21":
+        return LIMITS_QWEN21
     return LIMITS_H3IMAGE if adapter == "h3-image" else LIMITS_IMAGE
 #: style presets for image models: words added around the prompt (named for the look, never a studio)
 IMAGE_STYLES = {
@@ -61,7 +69,7 @@ class OptionsError(ValueError):
 
 
 #: image adapters; H3-Image always runs its own 6 steps without guidance and has no LoRA support yet
-IMAGE_ADAPTERS = ("z-image", "h3-image")
+IMAGE_ADAPTERS = ("z-image", "h3-image", "qwen-image-21")
 FIXED_STEP_IMAGE = {"h3-image": 6}
 
 
@@ -72,6 +80,9 @@ def _is_image(spec: dict[str, Any]) -> bool:
 def _image_mac(model_id: str, total: int, adapter: str = "z-image") -> dict[str, Any]:
     e = cat.CATALOG.get(model_id) or {}
     h, w = e.get("image_default_size") or (1024, 1024)
+    if adapter == "qwen-image-21":
+        # CFG-free: guidance 1 is the model's own default (above 1 doubles the work)
+        return {"width": int(w), "height": int(h), "steps": int(e.get("image_default_steps", 40)), "guidance": 1.0}
     steps = FIXED_STEP_IMAGE.get(adapter) or int(e.get("image_default_steps", 9))
     return {"width": int(w), "height": int(h), "steps": steps, "guidance": 0.0}
 
@@ -91,15 +102,19 @@ def _image_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int)
     user = {k: v for k, v in _from_options(opts, list(opts.get("user_keys") or [])).items()
             if k in ("width", "height", "steps", "guidance")}
     defaults = {**mac, **user}
+    adapter = spec.get("adapter")
+    sizes = (QWEN21_SIZES if adapter == "qwen-image-21" else H3IMAGE_SIZES if adapter == "h3-image"
+             else IMAGE_SIZES)
     return {"model": model_id, "kind": "image", "editable": True, "defaults": defaults, "mac_defaults": mac,
             "user_defaults": user,
             "sizes": [{"width": w, "height": h, "label": lab}
-                      for w, h, lab in (H3IMAGE_SIZES if spec.get("adapter") == "h3-image" else IMAGE_SIZES)],
+                      for w, h, lab in sizes],
             "limits": image_limits(spec.get("adapter")),
-            "styles": [{"id": k, "label": v["label"]} for k, v in IMAGE_STYLES.items()],
+            "styles": ([] if adapter == "qwen-image-21"
+                       else [{"id": k, "label": v["label"]} for k, v in IMAGE_STYLES.items()]),
             "lora": spec.get("adapter") == "z-image",
             # reference pictures the model reads (<Picture 1>, ...): 0 = text to image only
-            "references": 3 if spec.get("adapter") == "h3-image" else 0,
+            "references": 10 if adapter == "qwen-image-21" else 3 if spec.get("adapter") == "h3-image" else 0,
             "fixed_steps": FIXED_STEP_IMAGE.get(spec.get("adapter") or ""),
             # H3-Image: cleaner fine texture (steering + re-noise steps), a recommended switch, on unless the model's
             # options say texture_fix false; text to image only

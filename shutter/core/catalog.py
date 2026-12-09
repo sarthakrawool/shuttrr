@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from shutter.core.config import Config
-from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, MAGI2_PREVIEW, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN, FASTH3_OMNI
+from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, MAGI2_PREVIEW, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN, FASTH3_OMNI, QWEN_IMG21_Q4
 from shutter.families.h3image import smoothvae as SV
 
 GB = 1024**3
@@ -822,6 +822,53 @@ CATALOG["qwen-image-edit-2511"] = {
     "image_default_size": (1024, 1024), "image_default_steps": 8,
     "licence_note": "Apache 2.0 (Qwen-Image-Edit-2511 by Alibaba Qwen; Lightning LoRA by lightx2v / ModelTC; skin LoRA "
                     "by tlennon-ie)",
+}
+
+# Qwen-Image-2.1 (text to image and reference editing; shutter/adapters/qwenimage21.py), run through stock mflux 0.24.
+# The mflux-community Q4 conversion is downloaded as is (no conversion): MLX affine 4-bit across the Qwen3-VL text
+# encoder, the DiT and the VAE, 10.6 GB. Reference editing takes image_1 as the edit target plus ordered references.
+# Licence: Qwen Research License, non-commercial research/evaluation only (commercial use needs a separate Qwen
+# licence). Measured through the local mflux 0.24 CLI on this Mac (see docs/QWENIMAGE21.md).
+QWEN21_LICENCE = {
+    "name": "Qwen Research License Agreement",
+    "url": "https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE",
+    "points": [
+        "Research and evaluation only: the licence grants non-commercial use of the Qwen weights, code and the "
+        "pictures they make. Any commercial use (for example Shuttrr output sold through RestoreBunny) needs a "
+        "separate licence from Qwen (model-business@notice.qwencloud.com).",
+        "You may share the weights and derivatives only if you pass on this licence, mark changed files, and keep "
+        "Qwen's attribution notice.",
+        "Do not use \"Qwen\" as the name of a product; descriptive use (\"built on Qwen-Image\") is fine.",
+        "If you use it or its outputs to train or improve another AI model you distribute, say \"Built with Qwen\" "
+        "or \"Improved using Qwen\" in that model's documentation.",
+    ],
+}
+_QWEN21_STUDIO = {"date": "2026-12-09", "mac": "Mac Studio M5 Max (Mac17,14)", "memory_gb": 64, "mlx": "0.32.5",
+                  "chip": "Apple M5 Max", "gpu_cores": 40, "frames": 1, "steps": 40, "identical": True}
+# Text to image: 57 s at 40 steps (1.44 s/step), 6.1 GB MLX peak, through the Shuttrr engine with mflux --low-ram.
+# A one-reference edit of the same picture took 78 s (1.96 s/step) and 10.1 GB; docs/QWENIMAGE21.md has both runs.
+# Only the MLX peak was recorded, so peaks_gb (the whole process) is left out and the catalogue fit stays an estimate.
+QWEN21_CHECKED: list[dict[str, Any]] = [
+    dict(_QWEN21_STUDIO, size="1024x1024", seconds={"low_ram": 57}, mlx_peaks_gb={"low_ram": 6.1}),
+]
+CATALOG["qwen-image-2.1-q4"] = {
+    "name": "Qwen-Image-2.1",
+    "summary": "Pictures from a prompt, and edits of a picture you give it (up to 10 references, the first is the "
+               "edit target). Strong at keeping a person or style from a reference.",
+    "kind": "image", "adapter": "qwen-image-21", "family": "qwen-image-21", "variant": "qwen-image-2.1-q4",
+    "task": "image-edit",
+    "repo": QWEN_IMG21_Q4["repo"], "folder": "Qwen-Image-2.1-mflux-q4",
+    "revision": QWEN_IMG21_Q4["revision"], "files": QWEN_IMG21_Q4["files"],
+    "size_gb": round(sum(f["size"] for f in QWEN_IMG21_Q4["files"]) / GB, 1), "min_memory_gb": 16, "min_total_gb": 16,
+    "needs": ["Pillow"],
+    "check_files": ["model_index.json", "transformer", "text_encoder", "vae", "processor/tokenizer.json"],
+    "checked_on": QWEN21_CHECKED,
+    "image_default_size": (1024, 1024), "image_default_steps": 40,
+    "licence": QWEN21_LICENCE,
+    "licence_note": "Qwen Research License: non-commercial research/evaluation only. Commercial use needs a separate "
+                    "licence from Qwen.",
+    "sample": {"prompt": "A puffin standing on a sea cliff at golden hour, soft coastal light", "width": 1024,
+               "height": 1024, "steps": 40, "seed": 42},
 }
 
 
