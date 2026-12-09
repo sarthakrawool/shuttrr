@@ -276,7 +276,7 @@ final class EngineUpgrader: ObservableObject {
 struct EngineUpgradeRow: View {
     @ObservedObject var upgrader = EngineUpgrader.shared
     @EnvironmentObject private var store: EngineStore
-    @State private var copied = false
+    @ViewState private var copied = false
 
     var body: some View {
         switch upgrader.phase {

@@ -55,16 +55,16 @@ struct DashboardView: View {
     @EnvironmentObject private var engine: EngineProcess
 
     /// Testing: SHUTTER_SECTION=models|requests|memory|server|settings opens the window on that page.
-    @State private var section: DashboardSection = DashboardSection.allCases.first {
+    @ViewState private var section: DashboardSection = DashboardSection.allCases.first {
         $0.rawValue.lowercased() == (ProcessInfo.processInfo.environment["SHUTTER_SECTION"] ?? "").lowercased()
     } ?? .models
-    @State private var query = ""
-    @State private var filter: QueueFilter = .all
+    @ViewState private var query = ""
+    @ViewState private var filter: QueueFilter = .all
     /// Testing: SHUTTER_TEST_SELECT=<request id> opens with that request selected (its prompt panel open).
-    @State private var selectedJob: Job.ID? = ProcessInfo.processInfo.environment["SHUTTER_TEST_SELECT"]
-    @State private var showingNewJob = false
-    @State private var newJobModel: String?
-    @FocusState private var searchFocused: Bool
+    @ViewState private var selectedJob: Job.ID? = ProcessInfo.processInfo.environment["SHUTTER_TEST_SELECT"]
+    @ViewState private var showingNewJob = false
+    @ViewState private var newJobModel: String?
+    @ViewFocusState private var searchFocused: Bool
     @ObservedObject private var quit = QuitConfirm.shared
 
     var body: some View {
@@ -351,9 +351,9 @@ struct DashboardView: View {
 
 struct SidebarView: View {
     @EnvironmentObject private var store: EngineStore
-    @Binding var section: DashboardSection
+    @ViewBinding var section: DashboardSection
     var starting = false
-    @Namespace private var selection
+    @ViewNamespace private var selection
 
     init(section: Binding<DashboardSection>, starting: Bool = false) {
         self._section = section
@@ -450,7 +450,7 @@ struct SidebarRow<Trailing: View>: View {
     @ViewBuilder var trailing: () -> Trailing
     let action: () -> Void
 
-    @State private var hovering = false
+    @ViewState private var hovering = false
 
     var body: some View {
         Button(action: action) {

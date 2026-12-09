@@ -55,8 +55,8 @@ struct MenuRow: View {
     var role: ButtonRole?
     let action: () -> Void
 
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
+    @ViewState private var hovering = false
+    @ViewEnvironment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(role: role, action: action) {

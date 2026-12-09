@@ -207,7 +207,7 @@ enum WindowFront {
 /// The menu bar icon. Template symbol, so it follows the menu bar's appearance.
 struct MenuBarIcon: View {
     @ObservedObject var store: EngineStore
-    @Environment(\.openWindow) private var openWindow
+    @ViewEnvironment(\.openWindow) private var openWindow
 
     var body: some View {
         Image(systemName: store.menuBarSymbol)

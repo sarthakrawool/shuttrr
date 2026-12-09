@@ -7,12 +7,12 @@ struct ServerView: View {
     @EnvironmentObject private var store: EngineStore
     @EnvironmentObject private var engine: EngineProcess
 
-    @AppStorage(APIClient.baseURLKey) private var engineURL = APIClient.defaultBaseURL
-    @AppStorage(EngineProcess.autoStartKey) private var autoStart = true
-    @State private var copied: String?
-    @State private var restarting = false
-    @State private var showLog = false
-    @State private var diagnostics: DiagState = .idle
+    @ViewAppStorage(APIClient.baseURLKey) private var engineURL = APIClient.defaultBaseURL
+    @ViewAppStorage(EngineProcess.autoStartKey) private var autoStart = true
+    @ViewState private var copied: String?
+    @ViewState private var restarting = false
+    @ViewState private var showLog = false
+    @ViewState private var diagnostics: DiagState = .idle
 
     enum DiagState { case idle, working, copied }
 

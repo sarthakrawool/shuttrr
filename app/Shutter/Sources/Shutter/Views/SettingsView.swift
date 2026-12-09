@@ -7,14 +7,14 @@ struct SettingsView: View {
     @EnvironmentObject private var store: EngineStore
     @EnvironmentObject private var engine: EngineProcess
 
-    @State private var launchAtLogin = false
-    @State private var loginError: String?
-    @AppStorage(UpdateChecker.enabledKey) private var checkUpdates = true
-    @State private var showUninstall = false
-    @State private var keepModels = true
-    @State private var uninstalling = false
-    @State private var uninstallResult: (ok: Bool, message: String)?
-    @State private var showTelemetry = false
+    @ViewState private var launchAtLogin = false
+    @ViewState private var loginError: String?
+    @ViewAppStorage(UpdateChecker.enabledKey) private var checkUpdates = true
+    @ViewState private var showUninstall = false
+    @ViewState private var keepModels = true
+    @ViewState private var uninstalling = false
+    @ViewState private var uninstallResult: (ok: Bool, message: String)?
+    @ViewState private var showTelemetry = false
 
     var body: some View {
         ScrollView {

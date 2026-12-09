@@ -9,7 +9,7 @@ import SwiftUI
 struct MenuPanelView: View {
     @EnvironmentObject private var store: EngineStore
     @EnvironmentObject private var engine: EngineProcess
-    @Environment(\.openWindow) private var openWindow
+    @ViewEnvironment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s3) {
@@ -295,8 +295,8 @@ private struct GlassRow: View {
     var shortcut: String?
     let action: () -> Void
 
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
+    @ViewState private var hovering = false
+    @ViewEnvironment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
@@ -329,7 +329,7 @@ private struct GlassRow: View {
 
 /// The API address other apps connect to; click to copy.
 private struct GlassEndpointRow: View {
-    @State private var copied = false
+    @ViewState private var copied = false
 
     var body: some View {
         let address = APIClient.current().base.replacingOccurrences(of: "http://", with: "")
@@ -421,8 +421,8 @@ private struct GlassMemory: View {
 /// Fast / Low memory, with the slider that appears for Low memory.
 private struct GlassMode: View {
     @EnvironmentObject private var store: EngineStore
-    @State private var dragValue: Double?
-    @Namespace private var thumb
+    @ViewState private var dragValue: Double?
+    @ViewNamespace private var thumb
 
     private static let modes = ["fast", "adaptive", "low_memory"]
 

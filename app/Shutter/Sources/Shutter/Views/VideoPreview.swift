@@ -21,7 +21,7 @@ extension Job {
 struct VideoThumbButton: View {
     let files: [String]
     var sound = false
-    @State private var showing = false
+    @ViewState private var showing = false
 
     var body: some View {
         Button { showing.toggle() } label: {
@@ -40,8 +40,8 @@ struct VideoThumbButton: View {
 struct VideoPreviewPanel: View {
     let files: [String]
     var sound = false
-    @State private var index = 0
-    @State private var player: AVPlayer?
+    @ViewState private var index = 0
+    @ViewState private var player: AVPlayer?
 
     private var path: String { files.indices.contains(index) ? files[index] : (files.first ?? "") }
 

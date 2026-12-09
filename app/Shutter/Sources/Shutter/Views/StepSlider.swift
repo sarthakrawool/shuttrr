@@ -5,7 +5,7 @@ import SwiftUI
 /// Clicking the track jumps (with the same spring); arrow keys move one step; VoiceOver reads `label(index)`.
 struct StepSlider: View {
     let count: Int
-    @Binding var index: Int
+    @ViewBinding var index: Int
     var label: (Int) -> String = { "\($0 + 1)" }
     /// Called while dragging with the step under the finger (for live previews); `index` is set on release.
     var onPreview: ((Int) -> Void)? = nil
@@ -13,10 +13,10 @@ struct StepSlider: View {
     static let track: CGFloat = 8
     static let head: CGFloat = 22
 
-    @State private var drag: CGFloat?          // head x while dragging
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @FocusState private var focused: Bool
+    @ViewState private var drag: CGFloat?          // head x while dragging
+    @ViewEnvironment(\.isEnabled) private var isEnabled
+    @ViewEnvironment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewFocusState private var focused: Bool
 
     var body: some View {
         GeometryReader { geo in

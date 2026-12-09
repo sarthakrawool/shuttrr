@@ -14,7 +14,7 @@ struct FollowDevPill: View {
         return NSImage(contentsOf: url)
     }()
 
-    @State private var hovering = false
+    @ViewState private var hovering = false
 
     var body: some View {
         Button {

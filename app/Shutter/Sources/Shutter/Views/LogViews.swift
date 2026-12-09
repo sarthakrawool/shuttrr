@@ -20,7 +20,7 @@ enum LogTail {
 /// The last lines of the engine log in a fixed-height box, pinned to the newest line, refreshed every 2 s.
 struct RecentLogBox: View {
     let fallback: [String]          // what this app captured when it started the engine
-    @State private var lines: [String] = []
+    @ViewState private var lines: [String] = []
     private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -61,9 +61,9 @@ struct RecentLogBox: View {
 
 /// The whole engine log, with search and View in Finder.
 struct FullLogSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var all: [String] = []
-    @State private var query = ""
+    @ViewEnvironment(\.dismiss) private var dismiss
+    @ViewState private var all: [String] = []
+    @ViewState private var query = ""
 
     private var shown: [String] {
         let q = query.trimmingCharacters(in: .whitespaces)
