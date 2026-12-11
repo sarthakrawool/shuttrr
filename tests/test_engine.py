@@ -4,6 +4,7 @@ import threading
 import time
 
 import pytest
+from starlette.testclient import TestClient
 
 from shutter.adapters.dummy import DummyAdapter
 from shutter.core.config import Config
@@ -12,6 +13,7 @@ from shutter.core.engine import PROTECT_PREFIX, Engine, SubmitError
 from shutter.core.memory import GB, STOP_MESSAGE, FakeProbe, GpuLock
 from shutter.core.queue import JobStore
 from shutter.core.registry import Registry
+from shutter.server.api import create_app
 from shutter.types import Job, JobRequest, JobState
 
 
@@ -48,6 +50,14 @@ class GatedAdapter(DummyAdapter):
             ctx.check_cancelled()
 
 
+class VoiceAdapter(DummyAdapter):
+    """Dummy writing an audio file, so a row is an audio row like a Fish request's (a play button in the app)."""
+
+    family = "voice"
+    kind = "audio"
+    extension = "wav"
+
+
 class Busy:
     name = "oMLX"
 
@@ -77,7 +87,7 @@ def gated():
 def make_engine(tmp_path, probe=None, protected=(), start=True, **kw):
     engine_kw = {k: kw.pop(k) for k in list(kw) if k in ("clock", "ps", "idle_check_s")}
     cfg = make_config(tmp_path, **kw)
-    reg = Registry(cfg, families={"gated": GatedAdapter})
+    reg = Registry(cfg, families={"gated": GatedAdapter, "voice": VoiceAdapter})
     eng = Engine(cfg, probe=probe or FakeProbe(), protected=list(protected), registry=reg,
                  watch_interval_s=0.0, sample_interval_s=0.01, **engine_kw)
     if start:
@@ -369,6 +379,52 @@ def test_adapter_error_fails_job_but_worker_survives(tmp_path, engines):
     assert b.state == JobState.FAILED and "RuntimeError" not in b.message and "internal error" in b.message
     assert b.result["error_detail"] == "RuntimeError: boom"
     assert not eng.gpu_lock.held
+
+
+def test_audio_job_with_an_unwritable_output_ends_failed(tmp_path, engines):
+    """The 12 Dec Fish audio case: a request whose output path cannot be made ("/vo/default-fast.raw.wav", the
+    read-only filesystem root) was stored as `running` for ever, so the app showed "Working" until it was
+    force-stopped. Any run that raises before it can report must end failed, in the store, on the bus, and in
+    the `GET /v1/jobs` rows the app derives its Requests list and "Working" status from."""
+    if os.geteuid() == 0:
+        pytest.skip("a 0500 folder does not stop root")
+    eng = make_engine(tmp_path, models={"voice": {"adapter": "voice"}})
+    engines.append(eng)
+    sub = eng.bus.subscribe()
+    client = TestClient(create_app(eng))
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    out = str(locked / "vo" / "default-fast.raw.wav")
+    try:
+        job = eng.submit(JobRequest(model="voice", output=out, params={"steps": 3, "step_s": 0}))
+        wait_until(lambda: eng.get(job.id).state == JobState.FAILED)
+    finally:
+        locked.chmod(0o700)                      # so tmp_path can be removed
+    j = eng.get(job.id)
+    assert j.message.startswith(f"Shuttrr cannot write the output file to {out}")
+    assert "cannot be made" in j.message and "Permission denied" in j.message
+    assert j.result["error_detail"].startswith("OutputUnwritable:")
+    assert "PermissionError" in j.result["traceback"]
+    assert j.finished_at is not None and "output" not in j.result
+    # nothing left in flight: the app derives "Working" from a stored `running` row, so there must be none
+    assert eng.store.list([JobState.RUNNING, JobState.QUEUED, JobState.WAITING_MEMORY]) == []
+    assert eng.worker_errors == []
+    # what the app polls: no running row anywhere, and its own row says failed with a sentence, not a traceback
+    assert client.get("/v1/jobs?state=running").json()["jobs"] == []
+    row = next(r for r in client.get("/v1/jobs?limit=5").json()["jobs"] if r["id"] == job.id)
+    assert row["state"] == "failed" and row["message"] == j.message and row["finished_at"] is not None
+    assert "PermissionError" not in row["message"] and "Traceback" not in row["message"]
+    kinds = []
+    while (ev := sub.get(timeout=0.2)) is not None:
+        kinds.append(ev.kind)
+    assert "job.failed" in kinds and "job.started" not in kinds
+    # the worker is free: the next audio request runs to done and its row carries the file the app plays
+    good = eng.submit(JobRequest(model="voice", params={"steps": 3, "step_s": 0}))
+    wait_until(lambda: eng.get(good.id).state == JobState.DONE)
+    done = next(r for r in client.get("/v1/jobs?limit=5").json()["jobs"] if r["id"] == good.id)
+    assert done["state"] == "done" and done["progress"] == 1.0
+    assert done["result"]["output"].endswith(".wav") and os.path.exists(done["result"]["output"])
 
 
 def test_crash_recovery_requeues_running(tmp_path, engines):
