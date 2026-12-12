@@ -83,13 +83,19 @@ class Gemma4LanguageModel(GemmaLanguageModel):
 
         self._ensure_metal_headroom()
 
-        # mlx-lm gemma4.Model -> .language_model (gemma4_text.Model) -> .model
-        # (Gemma4TextModel with embed_tokens / layers / norm / embed_scale)
+        # mlx-lm gemma4.Model -> .model (Gemma4Model) -> .language_model
+        # (Gemma4TextModel with embed_tokens / layers / norm / embed_scale).
+        # The depth varies with the mlx-lm build (some put the text stack
+        # directly at .language_model), so walk down until it is found.
         inner = self._model
-        for attr in ("language_model", "model"):
-            if hasattr(inner, attr):
-                inner = getattr(inner, attr)
+        for _ in range(4):
             if hasattr(inner, "embed_tokens"):
+                break
+            for attr in ("language_model", "model"):
+                if hasattr(inner, attr):
+                    inner = getattr(inner, attr)
+                    break
+            else:
                 break
         if not hasattr(inner, "embed_tokens"):
             raise RuntimeError("Cannot find embed_tokens in the Gemma-4 model hierarchy")
