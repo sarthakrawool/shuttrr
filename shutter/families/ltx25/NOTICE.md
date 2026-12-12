@@ -1,8 +1,8 @@
 # Third-party code in `shutter/families/ltx25`
 
-Two licences apply: the MLX port and mlx-lm under `vendor/` are MIT, the mlx-arsenal subset is
-Apache 2.0, and the model weights are under the LTX-2.x Community License Agreement. Each
-vendored tree carries its upstream `LICENSE` file.
+The vendored code is MIT (the LTX MLX port, mlx-lm) and Apache 2.0 (the mlx-arsenal subset); the
+model weights are under the LTX-2.x Community License Agreement. Each vendored tree carries its
+upstream `LICENSE` file.
 
 ## Code
 
@@ -19,8 +19,9 @@ the `.mp4` + `.wav`.
 ## Weights
 
 `mlx-community/ltx-2.5-mlx-q8` (Gemma-4 12B LTX text encoder, connector, video + audio VAEs,
-vocoders, spatial upscaler) and its `transformer-distilled.safetensors` (q8 distilled DiT). These
-are not part of this repository; they are downloaded into `~/.shutter/models/` and are covered by
+vocoders, spatial upscaler) plus `transformer-distilled.safetensors` (the q8 distilled DiT) from
+`mlx-community/ltx-2.5-mlx-ditq8`; both live in one folder. Neither is part of this repository:
+they are downloaded into `~/.shutter/models/` and are covered by
 the **LTX-2.x Community License Agreement** (Lightricks Ltd., 11 August 2026) together with the
 LTX Acceptable Use Policy. Show "LTX-2.5" on the UI; the licence and the policy snapshot ship in
 the model folder (`LICENSE.md`, `ltx-acceptable-use-policy-snapshot-2026-08-12.pdf`).
