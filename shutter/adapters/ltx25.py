@@ -156,7 +156,6 @@ class Ltx25Adapter(ZImageAdapter):
         ps = self.part_sizes()
         data = M.load_measured(self._opt("measured_path", None))
         size = M.size_key(s.height, s.width)
-        dit_total = next((p.total for p in ps if p.role == "denoiser"), 0)
         out = {}
         for rid in M.RUNG_IDS:
             # the vendored block streamer binds one block at a time on both streamed steps; only the MLX buffer
@@ -164,11 +163,10 @@ class Ltx25Adapter(ZImageAdapter):
             window = 1 if RUNGS[rid]["streaming"] else None
             e = P.estimate(ps, needs, rid, window)
             stages = dict(e["stages"])
-            if rid in ("resident", "split") and dit_total:
-                # the distilled pipeline encodes the prompt and frees Gemma before the transformer loads, so the
-                # text encoder and the warm DiT never share memory; parts.stage_peaks adds the warm denoiser to
-                # the encode stage because it cannot know a family's order of stages
-                stages["encode"] = max(0, stages["encode"] - dit_total)
+            # No encode-stage discount for resident / split: a kept-warm pipeline already holds the transformer
+            # (this adapter's pool entry) while the text encoder loads for the next prompt, so on this M5 Max the
+            # encode stage measured 39.5 GiB — the 39.4 GiB that counting both parts gives. Only a cold request
+            # frees Gemma before the transformer loads, and the warm case is the one the pool has to admit.
             worst = max(stages, key=stages.get)
             peak = int(stages[worst])
             note = f"ltx25 {rid}: worst stage {worst} ~{peak / GB:.1f} GB"

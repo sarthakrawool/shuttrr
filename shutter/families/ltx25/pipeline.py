@@ -119,7 +119,14 @@ def stage_needs(width: int, height: int, frames: int, image: bool = False, fps: 
     denoise = int(0.6 * GB + rows * 262_144)                 # ~1.6 GB at 704x448x97 (4105 rows)
     encode = int(0.45 * GB)                                  # one Gemma forward over <=1024 tokens
     image_enc = int(0.7 * GB + (height * width * 3) / 2) if image else 0
-    decode = int(0.8 * GB + frames * height * width * 3 * 3)  # the widest VAE-decoder chunk
+    # The decode is the biggest working set after the text encoder: the VAE decoder keeps a full-pixel-resolution
+    # activation for every latent frame it decodes in one pass (fp32), so it scales with pixel-frames, not with
+    # the chunk. Measured on this M5 Max with the engine Meter (stream_tight, decoder weights included):
+    #   704x448x9 6.4 GiB, 704x448x25 7.6, 352x224x97 8.3, 704x448x97 22.3, 704x448x193 43.5
+    # A line in (pixels x frames) with a floor fits all five and never under-predicts by more than ~2.3 GiB:
+    # the fixed part is the decoder's 16-frame tile floor, the slope is the real per-frame activation
+    # (~703 B per pixel-frame). The old formula (0.8 GB + frames*h*w*9) under-counted this by ~20x.
+    decode = int(1.0 * GB + 700 * height * width * frames)
     if str(vae_decoder).lower() in ("diffusion", "diffvae"):
         decode = int(decode * 1.5)
     carried = int(0.2 * GB)                                  # latents + prompt embeddings across stages

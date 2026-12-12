@@ -58,10 +58,35 @@ read the block stack from the SSD one block at a time (the vendored `BlockStream
 window is 1), differing only in the MLX buffer cache kept beside it (1.5 GB vs none). `adaptive` has no in-run
 stepping in this family and runs as `stream_tight`.
 
-The Gemma-4 encoder and its connector (~20 GB together) load whole for the prompt and are freed before the
-transformer loads, on every step, which is why the streamed steps estimate ~20.2 GiB at any size: the text encoder,
-not the clip, is the floor. Estimates for 704x448x97: resident/split 23.9, staged 22.2, streamed 20.2 GiB; the
-estimates are `None` in seconds until a measured run exists (`~/.shutter/measured.json`).
+The Gemma-4 encoder and its connector (~18.6 GiB together, int8) load whole for the prompt, on every step. On the
+streamed steps the transformer is not loaded yet, so they alone set the floor at ~20.3 GiB whatever the clip size;
+on `resident` / `split` the kept-warm transformer is already in memory while the next prompt encodes, so that stage
+costs ~39.5 GiB. The decode then grows with pixels x frames and overtakes the text encoder from roughly 50 frames
+at 704x448.
+
+### Measured (M5 Max 64 GB, the engine's own `Meter`, `stream_tight` unless noted)
+
+| clip | denoise stage (incl. prompt encode) | video decode | audio decode | wall |
+|---|---|---|---|---|
+| 704x448x9 | 20.3 GiB | 6.4 | 0.9 | 15.9 s |
+| 704x448x25 | 20.3 | 7.6 | 1.9 | 17.5 s |
+| 352x224x97 | 20.3 | 8.3 | 3.1 | 16.5 s |
+| 704x448x97 | 20.3 | 22.3 | 3.4 | 40.0 s (33.3 denoise, 11 forwards) |
+| 704x448x97 `resident` | 39.5 | 41.5 | 22.1 | 37.3 s, then 35.2 s warm |
+| 704x448x193 | 20.3 | 43.5 | 3.1 | 62.9 s |
+
+So the shipped default (704x448x97) needs a ~24.6 GiB peak on a streamed step and ~43.8 GiB on `resident`, and a
+10-second 704x448 clip (193 frames) needs ~44 GiB / ~63.5 GiB: on 64 GB, `resident` is only for short clips. The
+estimates in `GET /v1/settings` use these fits (`stage_needs`), so the fit check now agrees with the device to
+within ~2-3 GiB; where a measured run exists in `~/.shutter/measured.json` that number wins. Times are `None`
+`seconds` in the API until such a run is recorded (see `scripts/chain_job.py`, which records them).
+
+The decode is the awkward term: the VAE decoder keeps a full-resolution fp32 activation for every latent frame it
+decodes in one pass, which is why 97 frames at 704x448 needs 22 GiB while the same clip at 352x224 needs 8. Upstream
+lets `LTX2_VAE_DECODE_BUDGET_GB` (default 8.0) trigger temporal tiling, but its peak estimate assumes ~19 MB per
+latent frame against the ~1.4 GiB this measures, so at these sizes it never tiles and the budget does nothing.
+Lowering it to 0.5 GB _does_ tile 704x448x97: decode peak 22.3 -> (see below), at the cost of extra decode time.
+
 
 ## Not wired
 
@@ -70,9 +95,10 @@ estimates are `None` in seconds until a measured run exists (`~/.shutter/measure
 - **Multiple keyframes** (`images` / `generated_keyframes` / prompt relay): the vendored `generate_two_stage` takes
   them, the adapter only passes the single first frame.
 - **Temporal upscaler, pruna/diffusion VAE decoders other than the DiffVAE opt-in, LoRAs**: not exposed.
-- **Not measured end to end.** The port loads and its estimates are computed from the released file sizes, but no
-  device run of the full pipeline has been recorded yet, so there is no measured time or peak for this model. Treat
-  any duration you see before that as an estimate.
+- **Not measured:** the DiffVAE decoder tier, image-to-video (first frame), frame rates other than 24, sizes above
+  960x544 or clips longer than 193 frames, and the engine's own `/v1/jobs` path end to end (the device runs above
+  drove `Ltx25Pipeline` directly) — the adapter's `problems()` / `can_load()` checks and the catalogue and request
+  option tests cover the wiring, but the first real job through `shutter serve` is still to be run.
 
 ## Licence
 
