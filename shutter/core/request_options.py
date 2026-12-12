@@ -274,6 +274,71 @@ MAGI2_SIZES = [{"width": 256, "height": 448, "label": "256x448 (portrait, fastes
                {"width": 512, "height": 896, "label": "512x896 (portrait, the model's own size, slow)"},
                {"width": 896, "height": 512, "label": "896x512 (landscape, slow)"}]
 
+# LTX-2.5 (video with sound): sizes on the 64 px two-stage grid, frames 8n+1 (up to 10 s at 24 fps), 8 stage-1
+# forwards plus its 3 fixed refine steps, and no guidance (the model is distilled). The memory step only chooses how
+# the 19 GB transformer is read (whole, or a block at a time from the SSD): the estimate uses the lowest one.
+LTX25_FIELDS = ("width", "height", "frames", "steps")
+LTX25_DEFAULTS = {"width": 704, "height": 448, "frames": 97, "fps": 24.0, "steps": 8, "guidance": 1.0,
+                  "vae_tile": False}
+LIMITS_LTX25 = {"min_side": 128, "max_side": 1280, "size_multiple": 64, "frames_min": 9, "frames_max": 241,
+                "frames_rule": "8n+1", "steps_min": 1, "steps_max": 8, "guidance_min": 1.0, "guidance_max": 1.0,
+                "max_area": 0}
+LTX25_SIZES = [{"width": 704, "height": 448, "label": "704x448 (landscape)"},
+               {"width": 448, "height": 704, "label": "448x704 (portrait)"},
+               {"width": 640, "height": 384, "label": "640x384 (faster)"},
+               {"width": 960, "height": 544, "label": "960x544 (bigger, slower)"}]
+
+
+def _ltx25_user(spec: dict[str, Any]) -> dict[str, Any]:
+    opts = spec.get("options") or {}
+    return {k: v for k, v in _from_options(opts, list(opts.get("user_keys") or [])).items() if k in LTX25_FIELDS}
+
+
+def _ltx25_options(model_id: str, spec: dict[str, Any], total: int) -> dict[str, Any]:
+    user = _ltx25_user(spec)
+    defaults = {**LTX25_DEFAULTS, **user}
+    return {"model": model_id, "kind": "video", "editable": True, "defaults": defaults,
+            "mac_defaults": dict(LTX25_DEFAULTS), "user_defaults": user, "sizes": LTX25_SIZES,
+            "limits": dict(LIMITS_LTX25), "audio": True, "memory_step": True,
+            "estimate": _ltx25_estimate(model_id, defaults, total, _user=user)}
+
+
+def _ltx25_estimate(model_id: str, body: dict[str, Any], total: int,
+                    _user: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    v = {**LTX25_DEFAULTS, **(_user or {}),
+         **{k: x for k, x in _clean_values(body or {}).items() if k in LTX25_FIELDS}}
+    lim = LIMITS_LTX25
+    issues = []
+    for k in ("width", "height"):
+        x = int(v[k])
+        if x % 64 or not lim["min_side"] <= x <= lim["max_side"]:
+            fix = min(lim["max_side"], max(lim["min_side"], x // 64 * 64))
+            issues.append({"field": k, "message": f"{k.capitalize()} must be a multiple of 64 between "
+                           f"{lim['min_side']} and {lim['max_side']}; it would be made {fix}.", "fix": fix})
+    f = int(v["frames"])
+    if (f - 1) % 8 or not lim["frames_min"] <= f <= lim["frames_max"]:
+        fix = min(lim["frames_max"], max(lim["frames_min"], (f - 1) // 8 * 8 + 1))
+        issues.append({"field": "frames", "message": f"Frames must be 8n+1 between {lim['frames_min']} and "
+                       f"{lim['frames_max']} (for example 97 = 4 s); it would be made {fix}.", "fix": fix})
+    steps = int(v["steps"])
+    if not lim["steps_min"] <= steps <= lim["steps_max"]:
+        issues.append({"field": "steps", "message": "Steps should be between 1 and 8: the distilled schedule has 8 "
+                       "+ 3 values.", "fix": min(lim["steps_max"], max(lim["steps_min"], steps))})
+    h, w, f = int(v["height"]), int(v["width"]), int(v["frames"])
+    peak, fit = (cat.request_peak(model_id, total, h, w, f, False) if total and h > 0 and w > 0
+                 else (0, {"level": "unknown", "reason": ""}))
+    warnings = []
+    usable = max(0, total - cat.macos_baseline(total)) if total else 0
+    if peak and usable:
+        if peak > usable:
+            warnings.append(f"Likely too big for this Mac's memory (needs about {peak / GB:.1f} GB). It can still "
+                            "be tried: the memory watchdog stops it before the Mac runs out.")
+        elif peak + cat.EVERYDAY_APPS > usable:
+            warnings.append("Tight on this Mac's memory. Close other apps first.")
+    return {"seconds": None, "label": "", "measured": False, "basis": "",
+            "peak_bytes": int(peak or 0), "fit": fit or {"level": "unknown", "reason": ""},
+            "warnings": warnings, "issues": issues}
+
 
 def _magi2_user(spec: dict[str, Any]) -> dict[str, Any]:
     opts = dict(spec.get("options") or {})
@@ -472,6 +537,8 @@ def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = No
 
     if spec.get("adapter") == "magi2":
         return _magi2_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
+    if spec.get("adapter") == "ltx25":
+        return _ltx25_options(model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if _is_image(spec):
         return _image_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
     if spec.get("adapter") == "fasth3" and model_id in cat.CATALOG:
@@ -536,6 +603,9 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
     if spec.get("adapter") == "magi2":
         return _magi2_estimate(model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _user=_magi2_user(spec))
+    if spec.get("adapter") == "ltx25":
+        return _ltx25_estimate(model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
+                               _user=_ltx25_user(spec))
     if _is_image(spec):
         return _image_estimate(cfg, model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _defaults)
@@ -651,10 +721,14 @@ def save_defaults(cfg: Config, model_id: str, body: dict[str, Any]) -> dict[str,
         raise OptionsError("nothing to save")
     cfg = Config.load(cfg.path)
     spec = dict(_spec(cfg, model_id))
-    if spec.get("adapter") not in ("wan", "magi2") and not _is_image(spec):
+    if spec.get("adapter") not in ("wan", "magi2", "ltx25") and not _is_image(spec):
         raise OptionsError("this model has no editable defaults")
     if spec.get("adapter") == "magi2":
         values = {k: v for k, v in values.items() if k in MAGI2_FIELDS}
+        if not values:
+            raise OptionsError("nothing to save")
+    elif spec.get("adapter") == "ltx25":
+        values = {k: v for k, v in values.items() if k in LTX25_FIELDS}
         if not values:
             raise OptionsError("nothing to save")
     elif spec.get("adapter") == "wan":
