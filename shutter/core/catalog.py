@@ -388,6 +388,12 @@ def _estimates_any(model_id: str, total_bytes: int, h: int, w: int, f: int, tile
         return {PLAN_RUNG[p]: int(a.plan_peak(req, p)) for p in PLAN_RUNG}
     if e["adapter"] == "magi2":
         return _magi2_estimates(total_bytes, h, w)
+    if e["adapter"] == "ltx25":
+        from shutter.adapters.ltx25 import Ltx25Adapter
+        from shutter.types import JobRequest
+        a = Ltx25Adapter(model_id, Path("/nonexistent"), {})
+        req = JobRequest(model=model_id, prompt="x", width=w, height=h, frames=f)
+        return {rid: int(m.peak) for rid, m in a.rung_estimates(req, a.settings_for(req)).items()}
     return {}
 
 
@@ -736,6 +742,81 @@ CATALOG["fasth3-omni-8step-4bit"] = {
              peaks_gb={"stream_tight": 22.1}, seconds={"stream_tight": 185}, gen_peak_gb=22.1,
              note="opt-in reference K/V reuse, 18.3 s/step, swap flat; approximate picture"),
     ],
+}
+
+# LTX-2.5 (Lightricks; shutter/adapters/ltx25.py, shutter/families/ltx25): text, or a first frame, to video with
+# sound on MLX. Joint video + audio transformer (48 blocks, int8) distilled into a two-stage sampler: 8 steps at half
+# resolution, a spatial 2x upscale, then 3 refine steps at full size. The build is the mlx-community q8 tree
+# (int8 Gemma-4 text encoder, connector, VAEs, vocoders, upscaler) with its q8 distilled transformer, which have to
+# be repacked into one Shuttrr folder: no download yet (local_only), a build made on this Mac is added in config.json.
+# Measured on this Mac (the port's device runs through Ltx25Pipeline, engine Meter, 704x448x97 = 11 forwards), so the
+# fit here is a measurement, not an estimate: stream_tight 40.0 s / 22.3 GiB peak, resident 37.3 s cold, 35.2 s warm,
+# 41.5 GiB. The denoise stage alone is 20.3 GiB at every size on a streamed step (the Gemma-4 text encoder and its
+# connector, 18.6 GiB together, load whole for the prompt) and 39.5 GiB on resident, where the kept-warm transformer
+# waits in memory while the next prompt encodes. The decode then grows with pixels x frames (5.97 s / 22.3 GiB at
+# 704x448x97, 43.5 GiB at 193 frames). Still unmeasured, so still estimated (adapters/ltx25.py rung_estimates): the
+# DiffVAE decoder tier, image-to-video, frame rates other than 24, sizes above 960x544 and clips over 193 frames.
+LTX25_LICENCE = {
+    "name": "LTX-2.x Community License Agreement",
+    "url": "https://huggingface.co/mlx-community/ltx-2.5-mlx-q8/blob/main/LICENSE.md",
+    "click_through": False,
+    "points": [
+        "Free to use, including commercially, under the LTX-2.x Community License; the LTX Acceptable Use Policy "
+        "applies to the model and to everything it makes.",
+        "Entities with at least USD 10 million yearly revenue must obtain a paid commercial licence from Lightricks "
+        "for any use other than a non-commercial purpose.",
+        "Do not use the outputs to train or improve another model for commercial use, or in a product that directly "
+        "competes with Lightricks' own offerings, without a separate licence.",
+        "Shuttrr's build repacks the 8-bit MLX conversion of Lightricks' weights for Apple silicon; it is not made or "
+        "endorsed by Lightricks. LTX-2.5 is licensed under the LTX-2.x Community License Agreement, Copyright © 2026 "
+        "Lightricks Ltd. All Rights Reserved.",
+    ],
+}
+# Measured peaks are whole-process peaks per memory step ("resident" = the transformer kept in memory, "stream_tight" =
+# the block stack read from the SSD). Every rung is bit-identical: one denoiser, and the streamed steps read the very
+# same blocks from the SSD, so the adapter reports "identical": True in the job result whatever the step.
+_LTX25_STUDIO = {"date": "2026-12-13", "mac": "Mac Studio M5 Max (Mac17,14)", "memory_gb": 64, "mlx": "0.32.5",
+                 "chip": "Apple M5 Max", "gpu_cores": 40, "steps": 11, "identical": True}
+LTX25_CHECKED: list[dict[str, Any]] = [
+    # the shipped default: 4.0 s at 704x448, 11 forwards
+    dict(_LTX25_STUDIO, size="448x704", frames=97, peaks_gb={"stream_tight": 22.3, "resident": 41.5},
+         seconds={"stream_tight": 40.0, "resident": 37.3}, gen_peak_gb=20.3,
+         note="stream_tight 40.0 s (33.3 s denoise, video decode 5.97 s, audio decode 0.55 s) / 22.3 GB; "
+              "resident 37.3 s cold and 35.2 s warm / 41.5 GB; denoise stage 20.3 GB streamed, 39.5 GB resident"),
+    # calibration clips: the text encoder's 20.3 GB floor is the peak at these sizes, the decode peak is what grows
+    dict(_LTX25_STUDIO, size="448x704", frames=9, peaks_gb={"stream_tight": 20.3}, seconds={"stream_tight": 15.9},
+         gen_peak_gb=20.3, note="video decode 6.4 GB; the 20.3 GB denoise stage is the peak"),
+    dict(_LTX25_STUDIO, size="448x704", frames=25, peaks_gb={"stream_tight": 20.3}, seconds={"stream_tight": 17.5},
+         gen_peak_gb=20.3, note="video decode 7.6 GB; the 20.3 GB denoise stage is the peak"),
+    dict(_LTX25_STUDIO, size="224x352", frames=97, peaks_gb={"stream_tight": 20.3}, seconds={"stream_tight": 16.5},
+         gen_peak_gb=20.3, note="video decode 8.3 GB; the 20.3 GB denoise stage is the peak"),
+    dict(_LTX25_STUDIO, size="448x704", frames=193, peaks_gb={"stream_tight": 43.5}, seconds={"stream_tight": 62.9},
+         gen_peak_gb=20.3, note="10 s clip: the 43.5 GB video decode is the peak; resident estimates 63.5 GB"),
+]
+CATALOG["ltx-2.5-8bit"] = {
+    "name": "LTX-2.5", "variant_label": "8-bit, MLX",
+    "kind": "video", "adapter": "ltx25", "family": "ltx25", "variant": "ltx-2.5-q8",
+    "repo": "mlx-community/ltx-2.5-mlx-q8", "source": "lightricks/LTX-2.5",
+    "folder": "LTX-2.5-MLX-8bit",
+    "local_only": True, "coming_soon": True, "licence": LTX25_LICENCE,
+    # the q8 tree plus the q8 distilled transformer as downloaded (~51.6 GB of source files); the repacked folder on
+    # this Mac is 42 GB on disk (44 safetensors, complete: missing_parts() empty, can_load() True)
+    "size_gb": 51.6, "size_approximate": True,
+    # the Gemma-4 text encoder and its connector run whole at every step (measured 20.3 GB on a streamed step, 39.5 GB
+    # on resident, where the kept-warm transformer is already in memory), so 32 GB of total memory is the floor
+    "min_memory_gb": 32, "min_total_gb": 32,
+    "needs": ["mlx>=0.31", "safetensors", "numpy", "Pillow", "tqdm"],
+    "check_files": ["config.json", "embedded_config.json", "transformer-distilled.safetensors",
+                    "connector.safetensors", "vae_decoder.safetensors", "vae_encoder.safetensors",
+                    "audio_vae.safetensors", "vocoder.safetensors", "spatial_upscaler_x2_v1_1.safetensors",
+                    "gemma4-12b-ltx-v1"],
+    "default_request": (448, 704, 97), "frames": 97, "fps": 24.0, "audio": True,
+    "checked_on": LTX25_CHECKED,
+    "summary": "4 second videos with sound from a text prompt or a first frame, in 11 distilled steps: 704x448 "
+               "clips with a 48 kHz stereo track. Free under Lightricks' community licence; companies over "
+               "USD 10M a year need a paid licence.",
+    "sample": {"prompt": "A woman in a beige sweater talks to the camera in a sunlit kitchen, handheld, "
+                         "shallow depth of field, natural light", "width": 704, "height": 448, "seed": 42},
 }
 
 AUDIO_FRAMES_PER_S = 44100 / 2048
@@ -1193,6 +1274,9 @@ def makes_line(model_id: str, total_bytes: int) -> str:
             est = "" if t["measured"] else " (estimate)"
             return f"Makes {clip}, about {_minutes(t['seconds'])} each on this Mac{est}"
         return f"Makes {clip} on this Mac"
+    if e["adapter"] == "ltx25":
+        fps = float(e.get("fps") or 24.0)
+        return f"Makes {f / fps:.1f} s {w}x{h} clips with sound on this Mac"
     if e["adapter"] == "fasth3":
         # Macs under 24 GB: 640x352 without the 2x decoder (adapters/fasth3.py _small_mac); bigger Macs: 1280x704
         small = 0 < total_bytes < 24 * GB

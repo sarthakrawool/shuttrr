@@ -19,6 +19,9 @@ nothing from these projects is modified.
 | [mflux](https://github.com/filipstrand/mflux) 0.24.0 Z-Image model code and low-memory VAE decoder (vendored, trimmed) | `shutter/families/zimage/model.py`, `vae_decode.py` | MIT, Copyright (c) 2026 Filip Strand (`NOTICE.md` next to the files) |
 | [kandinsky-image-sr](https://github.com/kandinskylab/kandinsky-image-sr) 1.0.0 ImageSR pipeline, tiling and baked-transformer code (vendored) | `shutter/families/kandinsky_sr/` | MIT, Copyright (c) 2026 kandinskylab (`LICENSE` and `NOTICE.md` next to the files) |
 | [mflux](https://github.com/filipstrand/mflux) 0.24.0 Qwen-Image VAE and transformer arithmetic (adapted) | `shutter/families/qwenimage/` | MIT, Copyright (c) 2026 Filip Strand (`NOTICE.md` next to the files) |
+| [ltx-2-mlx](https://github.com/xocialize/ltx-2-mlx) LTX-2.5 MLX port (vendored, imports rewritten) | `shutter/families/ltx25/vendor/ltx_core_mlx/`, `vendor/ltx_pipelines_mlx/` | MIT, Copyright (c) 2025 dgrauet (`LICENSE` and `NOTICE.md` next to the files) |
+| [mlx-lm](https://github.com/ml-explore/mlx-lm) Gemma-4 model code (vendored subset) | `shutter/families/ltx25/vendor/mlx_lm/` | MIT, Copyright © Apple Inc. (`LICENSE` next to the files) |
+| [mlx-arsenal](https://github.com/dgrauet/mlx-arsenal) 0.20.0 diffusion primitives (vendored subset) | `shutter/families/ltx25/vendor/mlx_arsenal/` | Apache-2.0 (`LICENSE` next to the files) |
 
 The Wan model code in `shutter/families/wan/model/` was adapted for Shuttrr (bounded-memory VAE decode, loader
 changes) and keeps its MIT notice. The Z-Image code in `shutter/families/zimage/` is mflux's, trimmed to text to

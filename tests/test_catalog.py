@@ -551,3 +551,44 @@ def test_fasth3_makes_line_by_mac_size(monkeypatch):
     assert C.makes_line("fasth3-8step-4bit", 16 * C.GB) == \
         "Makes 5 s 640x352 clips with sound, about 7 min each on this Mac (estimate)"
     assert C.makes_line("fasth3-8step-4bit", 32 * C.GB).startswith("Makes 5 s 1280x704 clips with sound, about ")
+
+
+# ---------------------------------------------------------------- LTX-2.5: the port's device runs are the fit
+
+
+def test_ltx25_row_uses_the_measured_device_runs():
+    mid = "ltx-2.5-8bit"
+    e = cat.CATALOG[mid]
+    # still listed as a local-only build: publishing a package is a separate decision
+    assert e["local_only"] and e["coming_soon"]
+    assert (e["min_memory_gb"], e["min_total_gb"]) == (32, 32)
+    assert e["size_gb"] == 51.6 and e["size_approximate"]
+    default = next(c for c in e["checked_on"] if c["size"] == "448x704" and c["frames"] == 97)
+    assert (default["mac"], default["memory_gb"], default["chip"], default["gpu_cores"]) == \
+        ("Mac Studio M5 Max (Mac17,14)", 64, "Apple M5 Max", 40)
+    assert default["mlx"] == "0.32.5" and default["steps"] == 11 and default["identical"] is True
+    assert default["peaks_gb"] == {"stream_tight": 22.3, "resident": 41.5}
+    assert default["seconds"] == {"stream_tight": 40.0, "resident": 37.3}
+    assert default["gen_peak_gb"] == 20.3 and "35.2 s warm" in default["note"]
+    # the calibration clips (stream_tight): 9 and 25 frames sit on the 20.3 GB text-encoder floor, not on the decode
+    runs = {(c["size"], c["frames"]): c for c in e["checked_on"]}
+    for size, frames, peak, secs in (("448x704", 9, 20.3, 15.9), ("448x704", 25, 20.3, 17.5),
+                                     ("224x352", 97, 20.3, 16.5), ("448x704", 193, 43.5, 62.9)):
+        assert runs[(size, frames)]["peaks_gb"]["stream_tight"] == peak
+        assert runs[(size, frames)]["seconds"]["stream_tight"] == secs
+    # a 64 GB Mac: measured, full speed (resident 41.5 GB) with room for apps
+    fit = cat.classify_fit(mid, 64 * GB)
+    assert fit["measured"] and fit["level"] == "recommended" and fit["label"] == "Recommended"
+    assert fit["at"] == "448x704, 97 frames" and fit["reason"] == "Runs at full speed on this Mac."
+    assert abs(fit["peak_bytes"] - int(41.5 * GB)) < 0.05 * GB
+    mem = cat.memory_line(mid, 64 * GB)
+    assert mem == ("Uses about 41.5 GB of memory at full speed, 22.3 GB at its lowest step "
+                   "(measured on a 64 GB Mac Studio M5 Max).")
+    assert "not measured yet" not in mem.lower() and "not tested" not in fit["reason"].lower()
+    assert cat.makes_line(mid, 64 * GB) == "Makes 4.0 s 704x448 clips with sound on this Mac"
+    # 32 GB: the streamed step fits with room for apps; 24 GB and under are below the model's floor
+    assert cat.classify_fit(mid, 32 * GB)["level"] == "barely"
+    assert cat.classify_fit(mid, 32 * GB)["measured"]
+    for g in (16, 24):
+        f = cat.classify_fit(mid, g * GB)
+        assert f["level"] == "no_fit" and f["reason"] == f"Needs a Mac with 32 GB or more. This Mac has {g} GB."
