@@ -201,6 +201,8 @@ turn it on, and it matches the full decode at 46.6 dB.
 | [Wan 2.1 T2V 1.3B, 8-bit low-memory](https://huggingface.co/SarthakRawool/Wan2.1-T2V-1.3B-MLX-8bit-LowMem) | text to video | 7.9 GB (7.3 GiB), one click (`shutter download wan2.1-t2v-1.3b-8bit`) | supported, starter model on 16 GB Macs |
 | [Z-Image Turbo, 8-bit](https://huggingface.co/mflux-community/z-image-turbo-mflux-q8) (Tongyi-MAI, Apache 2.0) | pictures from text, LoRAs | 11.0 GB, one click (`shutter download z-image-turbo-8bit`) | supported; 1024x1024 in about 1 min on a 16 GB M5 |
 | [Qwen-Image-2.1, 4-bit](https://huggingface.co/mflux-community/qwen-image-2-1-mflux-q4) (Qwen Research License, **non-commercial**) | pictures from text, reference editing (up to 10 pictures) | 10.6 GB, one click (`shutter download qwen-image-2.1-q4`) | supported through mflux 0.24 (`uv tool install --upgrade mflux`); see `docs/QWENIMAGE21.md` |
+| LTX-2.5, 8-bit (Lightricks, LTX-2.x Community License) | 4-second video with sound, from text or a first frame | **local only, no download package**: put a build in `~/.shutter/models/LTX-2.5-MLX-8bit` and it is picked up | supported, 704x448 in 40 s using 22.3 GB on a 64 GB M5 Max; 32 GB minimum; see `docs/LTX25.md` |
+| MiniMax H3 Singularity V2 Ref2VA, converted 8-bit (MiniMax licence) | video with joint audio, dense four steps | **local only, no download package**: an installed converted build in `~/.shutter/models/MiniMax-H3-Singularity-V2-Ref2VA-MLX-8bit` | supported, 320x320x22 frames in 24.3 s using 22.2 GB on a 64 GB M5 Max; see `docs/SINGULARITY-V2.md` |
 | Wan 2.1 family (other 2.1 checkpoints and fine-tunes) | text to video | your own checkpoint, converted to 8-bit low-memory with `shutter convert` | early support |
 
 Shuttrr accepts Wan 2.1 checkpoints in the official, diffusers and ComfyUI layouts, bare fine-tune files, and
@@ -266,7 +268,7 @@ Press **Copy Diagnostics** on the app's Server tab and paste it into a
 
 [Install guide](docs/INSTALL.md) · [API](docs/API.md) · [Agents](docs/AGENTS.md) · [Modes](docs/MODES.md) ·
 [Integrations](docs/INTEGRATIONS.md) · [Architecture](docs/ARCHITECTURE.md) · [Developing](docs/DEVELOPING.md) ·
-[Singularity V2 Ref2VA (worktree-only)](docs/SINGULARITY-V2.md)
+[LTX-2.5](docs/LTX25.md) · [Singularity V2 Ref2VA](docs/SINGULARITY-V2.md)
 
 ## License
 
