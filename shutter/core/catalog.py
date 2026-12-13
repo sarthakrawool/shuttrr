@@ -738,6 +738,35 @@ CATALOG["fasth3-omni-8step-4bit"] = {
     ],
 }
 
+# Singularity V2 Ref2VA is an installed local conversion of MiniMax H3. Its pruned checkpoint has no
+# VSA gate-compression weights, so the verified final contract uses dense attention. Keep it listed
+# but non-downloadable until a distributable package and its files are approved.
+CATALOG["singularity-v2-ref2va"] = {
+    "name": "MiniMax H3 Singularity V2 Ref2VA",
+    "summary": "Installed, usable local converted build: dense four-step Ref2VA video with joint audio. "
+               "No public download package is available.",
+    "kind": "video", "adapter": "singularity-v2-ref2va", "family": "fasth3",
+    "variant": "singularity-v2-ref2va", "group": "singularity-v2-ref2va",
+    "beta": True, "local_only": True, "coming_soon": True,
+    "repo": "SarthakRawool/MiniMax-H3-Singularity-V2-Ref2VA-MLX-8bit",
+    "source": "Local converted build", "folder": "MiniMax-H3-Singularity-V2-Ref2VA-MLX-8bit",
+    "files": [], "size_gb": 55.0, "min_memory_gb": 32, "min_total_gb": 32,
+    "default_request": (320, 320, 22), "default_steps": 4,
+    "checked_on": [
+        {
+            "date": "2026-12-13", "mac": "Mac Studio M5 Max (Mac17,14)", "chip": "Apple M5 Max",
+            "memory_gb": 64, "size": "320x320", "frames": 22, "steps": 4,
+            "peaks_gb": {"resident": 23_846_458_814 / GB},
+            "seconds": {"resident": 24.3}, "gen_peak_gb": 23_846_458_814 / GB,
+            "note": "Live verified job 9f85cf86f973; dense attention, joint audio, seed 1941",
+        },
+    ],
+    "licence": FASTH3_LICENCE,
+    "needs": ["mlx>=0.31", "tokenizers>=0.20"],
+    "check_files": ["fasth3.json", "fastvideo_inference.json", "transformer/model.safetensors.index.json",
+                    "text_encoder", "vision", "video_vae", "audio_vae", "tokenizer"],
+}
+
 AUDIO_FRAMES_PER_S = 44100 / 2048
 
 # Kandinsky ImageSR 2.0 (photo upscaling) and Kandinsky 6.0 VSR 2.0 (clip upscaling), both on MLX
@@ -1229,6 +1258,8 @@ def default_steps(model_id: str, total_bytes: int) -> int:
     opt = preset_for(model_id, total_bytes)["options"].get("default_steps")
     if opt:
         return int(opt)
+    if CATALOG[model_id].get("default_steps"):
+        return int(CATALOG[model_id]["default_steps"])
     if CATALOG[model_id].get("kind") == "image":
         return int(CATALOG[model_id].get("image_default_steps", 9))
     from shutter.families.wan.spec import VARIANTS

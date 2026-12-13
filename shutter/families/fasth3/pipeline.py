@@ -331,8 +331,10 @@ class FastH3Pipeline:
         q4 = self.dir / "transformer-q4"
         self.has_q4 = (q4 / "model.safetensors.index.json").exists()
         self.has_w8 = (self.dir / "transformer-w8" / "model.safetensors.index.json").exists()
-        self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()))
         self.contract = json.loads((self.dir / "fastvideo_inference.json").read_text())
+        self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()),
+                                    attention_backend=self.contract.get("attention_backend",
+                                                                       "VIDEO_SPARSE_ATTN_H3"))
         self.n_blocks = len({int(m.group(1)) for n in self.dit_c.weight_map for m in [_BLOCK.match(n)] if m})
         self.stream_stats: dict[str, Any] = {}
         self.stream_window: Optional[int] = None
@@ -763,11 +765,11 @@ class FastH3Pipeline:
         self.report(0.06, "loading FastH3")
         tl = time.time()
         dit, blocks, release = self.dit(rung)
-        if blocks is None:
-            if self.lora_hook is not None:
-                self.lora_hook(dit, -1)
-            else:                             # a warm model may still carry the last request's LoRAs
-                _clear_loras(dit)
+        if self.lora_hook is not None:
+            # Also installs token-refiner adapters when the transformer blocks are streamed.
+            self.lora_hook(dit, -1)
+        elif blocks is None:                  # a warm model may still carry the last request's LoRAs
+            _clear_loras(dit)
         self.timings["load_s"] = round(time.time() - tl, 1)
         steps = len(vs)
         step_s = []

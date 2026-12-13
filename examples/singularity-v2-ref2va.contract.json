@@ -1,0 +1,20 @@
+{
+  "schema": "fasth3-inference-contract-v1",
+  "schema_version": "fasth3-inference-contract-v1",
+  "model_type": "ref2va",
+  "base_model_revision": "hf://MiniMaxAI/MiniMax-H3@9bfb6693f2cf6de171db46d1aa586f67d773a1da",
+  "conditioning": "fixed_ordered_references_target_only_flow",
+  "attention_backend": "dense",
+  "video_scheduler_shift": 12.0,
+  "audio_scheduler_shift": 3.0,
+  "grid_max_t": 0.999,
+  "dmd_denoising_steps": [
+    1000,
+    700,
+    400,
+    150
+  ],
+  "num_inference_steps": 4,
+  "transformer_forwards": 4,
+  "guidance_scale": 1.0
+}

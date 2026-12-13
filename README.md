@@ -265,7 +265,8 @@ Press **Copy Diagnostics** on the app's Server tab and paste it into a
 ## Docs
 
 [Install guide](docs/INSTALL.md) · [API](docs/API.md) · [Agents](docs/AGENTS.md) · [Modes](docs/MODES.md) ·
-[Integrations](docs/INTEGRATIONS.md) · [Architecture](docs/ARCHITECTURE.md) · [Developing](docs/DEVELOPING.md)
+[Integrations](docs/INTEGRATIONS.md) · [Architecture](docs/ARCHITECTURE.md) · [Developing](docs/DEVELOPING.md) ·
+[Singularity V2 Ref2VA (worktree-only)](docs/SINGULARITY-V2.md)
 
 ## License
 

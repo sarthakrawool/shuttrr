@@ -530,6 +530,36 @@ def test_fasth3_coming_soon_switch(monkeypatch):
     assert asked == []                    # the Hub is not even asked while a package is Coming soon
 
 
+def test_singularity_v2_is_listed_local_only_and_uses_four_steps(cfg, monkeypatch):
+    from shutter.core import catalog as C
+    from shutter.core.registry import BUILTIN_FAMILIES
+
+    mid = "singularity-v2-ref2va"
+    entry = C.CATALOG[mid]
+    assert entry["adapter"] == mid
+    assert entry["local_only"] and entry["coming_soon"]
+    assert BUILTIN_FAMILIES[mid].endswith(":FastH3Adapter")
+    assert C.default_steps(mid, 64 * C.GB) == 4
+    with pytest.raises(C.DownloadError, match="has no download yet"):
+        C.download(mid, cfg, fetch=lambda *_: pytest.fail("local-only model must not fetch"))
+
+
+def test_singularity_v2_catalog_uses_live_measured_memory_on_64gb(cfg, monkeypatch):
+    from shutter.core import catalog as C
+
+    mid = "singularity-v2-ref2va"
+    peak_bytes = 23_846_458_814
+    monkeypatch.setattr(C, "total_memory", lambda: 64 * C.GB)
+    monkeypatch.setattr(C, "macos_baseline", lambda _total: 3 * C.GB)
+
+    row = next(r for r in C.catalog_rows(cfg) if r["id"] == mid)
+    assert row["name"] == "MiniMax H3 Singularity V2 Ref2VA"
+    assert row["fit"]["level"] != "no_fit"
+    assert row["fit"]["measured"]
+    assert row["fit"]["peak_bytes"] == peak_bytes
+    assert row["memory"] == "Uses about 22.2 GB of memory (measured on a 64 GB Mac Studio M5 Max)."
+
+
 def test_remote_ready_small_files_without_hub_sha(monkeypatch):
     from shutter.core import catalog as C
     mid = "fasth3-8step-4bit"

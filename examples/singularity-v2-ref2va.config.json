@@ -1,0 +1,8 @@
+{
+  "models": {
+    "singularity-v2-ref2va": {
+      "adapter": "singularity-v2-ref2va",
+      "dir": "/Users/sarthakrawool/models/MiniMax-H3-Singularity-V2-Ref2VA-MLX-8bit"
+    }
+  }
+}

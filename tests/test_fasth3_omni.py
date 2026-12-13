@@ -202,8 +202,8 @@ def test_validate_limits(tmp_path):
     assert R2.validate([R2.Ref("image", str(p)), R2.Ref("audio", str(a))], probe=False) == []
 
 
-def _build(tmp_path: Path, omni: bool) -> Path:
-    d = tmp_path / ("omni" if omni else "v2")
+def _build(tmp_path: Path, omni: bool, name: str | None = None) -> Path:
+    d = tmp_path / (name or ("omni" if omni else "v2"))
     for sub in ("transformer", "text_encoder", "tokenizer", "video_vae", "audio_vae", "vision"):
         (d / sub).mkdir(parents=True)
     (d / "transformer" / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
@@ -227,6 +227,13 @@ def test_adapter_takes_references_only_on_omni(tmp_path):
                      inputs={"ref_picture_1": str(p)})
     s = omni.settings_for(req)
     assert [r.kind for r in s.references] == ["image"] and s.reference_max_pixels == R2.DEFAULT_REFERENCE_MAX_PIXELS
+    assert s.steps == 8
+    singularity_dir = _build(tmp_path, True, name="singularity")
+    (singularity_dir / "fasth3.json").write_text(json.dumps({"variant": "singularity-v2-ref2va"}))
+    singularity = FastH3Adapter("singularity-v2-ref2va", singularity_dir)
+    singularity_req = JobRequest("singularity-v2-ref2va", prompt="<Picture 1> waves", width=640, height=352,
+                                 frames=22, inputs={"ref_picture_1": str(p)})
+    assert singularity.settings_for(singularity_req).steps == 4
     with pytest.raises(ValueError, match="FastH3 Omni"):
         v2.settings_for(req)
     with pytest.raises(ValueError, match="first or last frame"):
