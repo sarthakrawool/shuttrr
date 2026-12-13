@@ -46,19 +46,30 @@ class Config:
     norm_eps: float = 1e-5
     qk_norm_eps: float = 1e-5
     final_norm_eps: float = 1e-5
+    #: Optional frequencies stored by a pruned ComfyUI H3 checkpoint; otherwise derived from rope_theta.
+    rope_inv_freq: tuple[float, ...] = ()
+    #: pruned H3 checkpoints store the timestep embedding curve directly (1025 x 8) and use
+    #: 8-wide AdaLN projections without the timestep MLP or the usual SiLU.
+    adaln_curve_grid: int = 0
     #: a PDD student (FastH3 Omni) widens both output projections to this many heads, one per interval of a fixed fine
     #: time grid; a sampling step fuses one block of them (pdd.fuse_heads). 0 = an ordinary single-head model.
     pdd_steps: int = 0
+    #: Sparse FastVideo attention uses a learned gate-compression projection; dense contracts omit it.
+    attention_backend: str = "VIDEO_SPARSE_ATTN_H3"
 
     @property
     def inner_dim(self) -> int:
         return self.num_attention_heads * self.attention_head_dim
 
     @classmethod
-    def from_dict(cls, raw: dict) -> "Config":
+    def from_dict(cls, raw: dict, *, attention_backend: Optional[str] = None) -> "Config":
         known = {k: raw[k] for k in cls.__dataclass_fields__ if k in raw}
+        if attention_backend is not None:
+            known["attention_backend"] = attention_backend
         if "patch_size" in known:
             known["patch_size"] = tuple(known["patch_size"])
+        if "rope_inv_freq" in known:
+            known["rope_inv_freq"] = tuple(known["rope_inv_freq"])
         return cls(**known)
 
 
@@ -113,7 +124,8 @@ def timestep_embedding(t: mx.array, dim: int, max_period: float = 10000.0) -> mx
 def rotary_tables(cfg: Config, positions: mx.array) -> tuple[mx.array, mx.array]:
     """cos, sin (rows, 2 * 3 * rope_freq_dim) from (rows, 3) positions over (t, h, w)."""
     n = cfg.rope_freq_dim
-    inv = 1.0 / (cfg.rope_theta ** (mx.arange(0, 2 * n, 2, dtype=mx.float32) / (2 * n)))
+    inv = mx.array(cfg.rope_inv_freq, dtype=mx.float32) if cfg.rope_inv_freq else \
+        1.0 / (cfg.rope_theta ** (mx.arange(0, 2 * n, 2, dtype=mx.float32) / (2 * n)))
     f = positions.astype(mx.float32)[..., None] * inv.reshape(1, 1, -1)
     f = mx.concatenate([f[:, 0], f[:, 1], f[:, 2]], axis=-1)
     f = mx.concatenate([f, f], axis=-1)
@@ -248,15 +260,16 @@ class Block(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
         self.hidden = cfg.hidden_size
+        self.curve_adaln = bool(cfg.adaln_curve_grid)
         self.norm1 = nn.RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
-        self.attn = Attention(cfg, gate=True)
+        self.attn = Attention(cfg, gate=cfg.attention_backend == "VIDEO_SPARSE_ATTN_H3")
         self.norm2 = nn.RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
         self.ff = FeedForward(cfg.hidden_size, cfg.ffn_dim)
         self.adaln_proj = AdaLN(cfg.time_embed_dim, 6 * MODALITIES * cfg.hidden_size)
 
     def modulation(self, temb: mx.array) -> mx.array:
         """(T, time_embed_dim) -> (T * 3, 6, hidden) bfloat16: row t * 3 + modality."""
-        m = lin(self.adaln_proj.linear, nn.silu(temb))
+        m = lin(self.adaln_proj.linear, temb if self.curve_adaln else nn.silu(temb))
         return m.reshape(-1, 6, self.hidden).astype(mx.bfloat16)
 
     def __call__(self, x: mx.array, temb: mx.array, segs: Segments, rope, route=None) -> mx.array:
@@ -312,7 +325,10 @@ class FastH3DiT(nn.Module):
         self.proj_in = nn.Linear(patch, cfg.hidden_size, bias=True)
         self.audio_proj_in = nn.Linear(cfg.audio_in_channels, cfg.hidden_size, bias=True)
         self.context_embedder = nn.Linear(cfg.text_dim, cfg.hidden_size, bias=True)
-        self.time_embedder = TimeEmbedder(cfg)
+        if cfg.adaln_curve_grid:
+            self.adaln_t_table = mx.zeros((cfg.adaln_curve_grid, cfg.time_embed_dim), dtype=mx.float32)
+        else:
+            self.time_embedder = TimeEmbedder(cfg)
         self.token_refiner = TokenRefiner(cfg)
         if build_blocks:
             self.transformer_blocks = [Block(cfg) for _ in range(cfg.num_layers)]
@@ -327,7 +343,16 @@ class FastH3DiT(nn.Module):
         return self.token_refiner(t).astype(mx.bfloat16)
 
     def temb(self, table: mx.array) -> mx.array:
-        return self.time_embedder(table, self.cfg.freq_dim)
+        if not self.cfg.adaln_curve_grid:
+            return self.time_embedder(table, self.cfg.freq_dim)
+        # ComfyUI's curve checkpoint convention: clamped t in [0, 1], then linear
+        # interpolation between adjacent rows of the shared 1025 x 8 table.
+        t = table.astype(mx.float32)
+        pos = mx.clip(t, 0.0, 1.0) * (self.cfg.adaln_curve_grid - 1)
+        lo = mx.floor(pos).astype(mx.int32)
+        lo = mx.minimum(lo, self.cfg.adaln_curve_grid - 2)
+        frac = (pos - lo.astype(mx.float32))[:, None]
+        return self.adaln_t_table[lo] + frac * (self.adaln_t_table[lo + 1] - self.adaln_t_table[lo])
 
     def forward(self, video: mx.array, audio: mx.array, text_rows: mx.array, temb: mx.array, plan_rows,
                 packed, rope, route=None, blocks=None, heads=None) -> tuple[mx.array, mx.array]:
@@ -350,7 +375,8 @@ class FastH3DiT(nn.Module):
                 mx.eval(x)
         else:
             x = blocks(x, temb, segs, rope, route)
-        fm = lin(self.norm_out.linear, nn.silu(temb)).astype(mx.bfloat16)          # (T, 2 * hidden)
+        final_input = temb if self.cfg.adaln_curve_grid else nn.silu(temb)
+        fm = lin(self.norm_out.linear, final_input).astype(mx.bfloat16)            # (T, 2 * hidden)
         hs = self.cfg.hidden_size
         fsegs = Segments.of(np.asarray(plan_rows))
         h = self.norm_out.norm(x)
@@ -380,7 +406,8 @@ class FastH3DiT(nn.Module):
                 mx.eval(x)
         else:
             x = blocks(x, temb, segs, rope, kv)
-        fm = lin(self.norm_out.linear, nn.silu(temb)).astype(mx.bfloat16)
+        final_input = temb if self.cfg.adaln_curve_grid else nn.silu(temb)
+        fm = lin(self.norm_out.linear, final_input).astype(mx.bfloat16)
         hs = self.cfg.hidden_size
         h = self.norm_out.norm(x)
         h = mx.concatenate([h[:, a:b] * (1.0 + fm[r, hs:]) + fm[r, :hs] for a, b, r in Segments.of(rows)], axis=1)

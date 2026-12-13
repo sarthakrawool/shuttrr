@@ -32,6 +32,7 @@ _ORIG = {"attn.qkv_proj": "qkv", "attn.out_proj": "attn.to_out.0", "mlp.fc1": "f
          "attn.to_v": "attn.to_v", "attn.to_out.0": "attn.to_out.0", "ff.net.0.proj": "ff.net.0.proj",
          "ff.net.2": "ff.net.2"}
 _BLOCK = re.compile(r"^(?:diffusion_model\.|transformer\.|base_model\.model\.)?(?:blocks|transformer_blocks)\.(\d+)\.(.+)$")
+_REFINER = re.compile(r"^(?:diffusion_model\.|transformer\.|base_model\.model\.)?token_refiner\.blocks\.(\d+)\.(.+)$")
 
 
 def _meta(path: Path) -> dict:
@@ -47,6 +48,7 @@ def read(path: str, strength: float, heads: int, head_dim: int) -> tuple[dict[tu
     meta = _meta(p)
     folded = str(meta.get("peft_scale_folded_into_B", "")) == "1"
     contiguous = "contiguous" in str(meta.get("qkv_layout", "")) or folded
+    block_diagonal = "block diagonal" in str(meta.get("qkv_fusion", "")).lower()
     raw = mx.load(str(p))
     mods: dict[tuple[int, str], dict[str, Any]] = {}
     skipped = 0
@@ -56,11 +58,19 @@ def read(path: str, strength: float, heads: int, head_dim: int) -> tuple[dict[tu
             if name.endswith(suf):
                 kind, base = k, name[: -len(suf)]
                 break
-        m = _BLOCK.match(base or "")
-        if kind is None or m is None or m.group(2) not in _ORIG:
+        m = _REFINER.match(base or "")
+        if m is not None:
+            block, target = -(int(m.group(1)) + 1), m.group(2)
+        else:
+            m = _BLOCK.match(base or "")
+            if m is None:
+                block, target = None, None
+            else:
+                block, target = int(m.group(1)), m.group(2)
+        if kind is None or block is None or target not in _ORIG:
             skipped += 1
             continue
-        mods.setdefault((int(m.group(1)), _ORIG[m.group(2)]), {})[kind] = arr
+        mods.setdefault((block, _ORIG[target]), {})[kind] = arr
     out: dict[tuple[int, str], list] = {}
     ranks = set()
     for (blk, mod), d in mods.items():
@@ -68,21 +78,34 @@ def read(path: str, strength: float, heads: int, head_dim: int) -> tuple[dict[tu
             skipped += len(d)
             continue
         a, b = d["A"].astype(mx.float32), d["B"].astype(mx.float32)
-        rank = int(a.shape[0])
+        factor_rank = int(a.shape[0])
+        rank = factor_rank // 3 if mod == "qkv" and block_diagonal and factor_rank % 3 == 0 else factor_rank
         ranks.add(rank)
-        scale = float(strength) * (1.0 if folded or "alpha" not in d else float(d["alpha"].item()) / rank)
+        scale = float(strength) * (1.0 if folded or "alpha" not in d else
+                                   float(d["alpha"].item()) / factor_rank)
         if mod == "qkv":
             inner = heads * head_dim
             if b.shape[0] != 3 * inner:
                 skipped += 2
                 continue
-            if contiguous:
+            if block_diagonal:
+                if factor_rank % 3 or b.shape[1] != factor_rank:
+                    skipped += 2
+                    continue
+                parts = []
+                for i in range(3):
+                    part_a = a[i * rank:(i + 1) * rank]
+                    part_b = b[i * inner:(i + 1) * inner, i * rank:(i + 1) * rank]
+                    parts.append((part_a, part_b))
+            elif contiguous:
                 parts = [b[:inner], b[inner:2 * inner], b[2 * inner:]]
+                parts = [(a, part) for part in parts]
             else:
                 bh = b.reshape(heads, 3, head_dim, rank)
-                parts = [bh[:, i].reshape(inner, rank) for i in range(3)]
-            for proj, part in zip(("attn.to_q", "attn.to_k", "attn.to_v"), parts):
-                out.setdefault((blk, proj), []).append((a.astype(mx.bfloat16), part.astype(mx.bfloat16), scale))
+                parts = [(a, bh[:, i].reshape(inner, rank)) for i in range(3)]
+            for proj, (part_a, part_b) in zip(("attn.to_q", "attn.to_k", "attn.to_v"), parts):
+                out.setdefault((blk, proj), []).append((part_a.astype(mx.bfloat16),
+                                                       part_b.astype(mx.bfloat16), scale))
         elif mod == "fc1":                    # [gate; value] -> the checkpoint's [value; gate]
             half = b.shape[0] // 2
             b = mx.concatenate([b[half:], b[:half]], axis=0)
@@ -95,7 +118,8 @@ def read(path: str, strength: float, heads: int, head_dim: int) -> tuple[dict[tu
     if not out:
         raise ValueError(f"{p.name} has no LoRA tensors for MiniMax H3 / FastH3")
     return out, {"path": str(p), "strength": strength, "modules": len(out), "skipped_tensors": skipped,
-                 "rank": sorted(ranks), "layout": "runner" if folded else ("contiguous" if contiguous else "per-head")}
+                 "rank": sorted(ranks), "layout": "block-diagonal" if block_diagonal else
+                 ("runner" if folded else ("contiguous" if contiguous else "per-head"))}
 
 
 def _get(mod, path: str):
@@ -134,13 +158,19 @@ class Hook:
         from shutter.families.wan.loader import _lora_cls
         cls = _lora_cls()
         for t in self.targets:
-            lin = _get(block, t)
+            try:
+                lin = _get(block, t)
+            except (AttributeError, IndexError, TypeError):
+                continue
             if not isinstance(lin, cls):
                 _set(block, t, cls(lin))
 
     def _point(self, block, i: int) -> None:
         for t in self.targets:
-            _get(block, t).set_adapters(self.adapters.get((i, t), []))
+            try:
+                _get(block, t).set_adapters(self.adapters.get((i, t), []))
+            except (AttributeError, IndexError, TypeError):
+                continue
 
     def __call__(self, module, i: Optional[int], local: Optional[dict] = None):
         if not self.targets:
@@ -149,9 +179,13 @@ class Hook:
             self._wrap(module)
             return None
         if i == -1:                           # a resident model: every block
-            for j, blk in enumerate(module.transformer_blocks):
+            for j, blk in enumerate(getattr(module, "transformer_blocks", [])):
                 self._wrap(blk)
                 self._point(blk, j)
+            refiner = getattr(getattr(module, "token_refiner", None), "refiner_blocks", [])
+            for j, blk in enumerate(refiner):
+                self._wrap(blk)
+                self._point(blk, -(j + 1))
             return None
         self._point(module, i)
         if local is None:

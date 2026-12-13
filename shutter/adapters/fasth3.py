@@ -161,7 +161,9 @@ class FastH3Adapter(H3ImageAdapter):
         d = super().describe()
         if self.is_omni():
             from shutter.families.fasth3.ref2va import LIMITS, MAX_REFERENCES
-            d.update(label="FastH3 Omni (MiniMax H3)", variant=self.variant(), task="ref2va",
+            label = "MiniMax H3 Singularity V2" if self.variant() == "singularity-v2-ref2va" \
+                else "FastH3 Omni (MiniMax H3)"
+            d.update(label=label, variant=self.variant(), task="ref2va",
                      references={**LIMITS, "total": MAX_REFERENCES, "needs": "image or video"},
                      licence="MiniMax H3 Community License Agreement", kind="video")
             return d
@@ -192,7 +194,8 @@ class FastH3Adapter(H3ImageAdapter):
             raise ValueError(f"frames must be 17n+5 (22, 39, 56, 73, 90, 107, 124, 141, ...), got {frames}")
         if frames > MAX_FRAMES:
             raise ValueError(f"FastH3 clips are at most {MAX_FRAMES - (MAX_FRAMES - 5) % 17} frames (15 s)")
-        steps = int(request.steps or p.get("steps") or 8)
+        default_steps = 4 if self.variant() == "singularity-v2-ref2va" else 8
+        steps = int(request.steps or p.get("steps") or default_steps)
         if steps not in ALLOWED_STEPS:
             raise ValueError("steps must be between 1 and 40")
         first = ins.get("image") or ins.get("first_frame") or p.get("first_frame")
