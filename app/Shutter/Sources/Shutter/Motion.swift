@@ -19,8 +19,8 @@ enum Motion {
 /// assembles from top to bottom instead of popping in.
 private struct Rise: ViewModifier {
     let index: Int
-    @State private var shown = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var shown = false
+    @ViewEnvironment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
@@ -51,8 +51,8 @@ struct PulseDot: View {
     var active = false
     var size: CGFloat = 6
 
-    @State private var pulsing = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var pulsing = false
+    @ViewEnvironment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Circle()
@@ -80,8 +80,8 @@ struct PulseDot: View {
 
 /// Lifts a card slightly while the pointer is over it.
 private struct HoverLift: ViewModifier {
-    @State private var hovering = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var hovering = false
+    @ViewEnvironment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content

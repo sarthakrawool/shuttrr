@@ -5,10 +5,10 @@ import SwiftUI
 struct ModelsView: View {
     @EnvironmentObject private var store: EngineStore
     @EnvironmentObject private var flow: OnboardingFlow
-    @Environment(\.openWindow) private var openWindow
+    @ViewEnvironment(\.openWindow) private var openWindow
     let onNewJob: (String?) -> Void
-    @State private var showingDownloads = false
-    @State private var defaultsModel: ModelInfo?
+    @ViewState private var showingDownloads = false
+    @ViewState private var defaultsModel: ModelInfo?
 
     init(onNewJob: @escaping (String?) -> Void) {
         self.onNewJob = onNewJob

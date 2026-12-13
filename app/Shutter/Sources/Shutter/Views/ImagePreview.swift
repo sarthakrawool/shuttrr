@@ -13,7 +13,7 @@ extension Job {
 /// A small thumbnail of a finished image request; click for a larger preview with Open and Reveal in Finder.
 struct ImageThumbButton: View {
     let files: [String]
-    @State private var showing = false
+    @ViewState private var showing = false
 
     var body: some View {
         Button { showing.toggle() } label: {
@@ -31,7 +31,7 @@ struct ImageThumbButton: View {
 /// The pictures of one request, large, each with Open and Reveal in Finder.
 struct ImagePreviewPanel: View {
     let files: [String]
-    @State private var index = 0
+    @ViewState private var index = 0
 
     var body: some View {
         let path = files.indices.contains(index) ? files[index] : (files.first ?? "")

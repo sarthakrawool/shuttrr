@@ -19,8 +19,8 @@ struct SkeletonBlock: View {
 
 /// A light band that sweeps left to right every 1.6 s, clipped to the block.
 struct Shimmer: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: CGFloat = -1
+    @ViewEnvironment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var phase: CGFloat = -1
 
     func body(content: Content) -> some View {
         if reduceMotion {

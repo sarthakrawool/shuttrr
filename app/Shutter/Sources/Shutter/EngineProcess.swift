@@ -48,7 +48,27 @@ final class EngineProcess: ObservableObject {
     // MARK: Start / stop
 
     func start() {
-        guard process == nil else { return }
+        guard process == nil, !startProbeInFlight else { return }
+        startProbeInFlight = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.startProbeInFlight = false }
+            guard self.process == nil else { return }
+            // Something already answers on the engine's port (an engine started outside the app,
+            // or one whose last polls were missed because it was busy): never spawn a second one
+            // over it. The store adopts it by polling; this process stays unowned and Stop keeps
+            // leaving it alone.
+            if await EngineProbe.answers() {
+                self.append("An engine is already answering on the port; not starting another one.\n")
+                return
+            }
+            self.spawn()
+        }
+    }
+
+    private var startProbeInFlight = false
+
+    private func spawn() {
         let logURL = Self.logURL
         do {
             try FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(),

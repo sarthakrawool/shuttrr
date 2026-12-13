@@ -109,12 +109,12 @@ struct RequestDraft: Equatable {
 /// Size, length, steps, guidance, shift and tiled decode: the same fields in the new request sheet and in a
 /// model's defaults. Issues from the estimate show under the row of their field, with "Use N" when there is a fix.
 struct RequestValueFields: View {
-    @Binding var draft: RequestDraft
+    @ViewBinding var draft: RequestDraft
     let options: RequestOptions
     let estimate: RequestEstimate?
 
     private enum Field { case frames, duration }
-    @FocusState private var focus: Field?
+    @ViewFocusState private var focus: Field?
 
     private static let custom = "custom"
 

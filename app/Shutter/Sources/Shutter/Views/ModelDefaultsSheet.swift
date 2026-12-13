@@ -9,15 +9,15 @@ struct ModelDefaultsSheet: View {
 
     private enum Phase { case loading, ready, unsupported, failed(String) }
 
-    @State private var phase: Phase = .loading
-    @State private var options: RequestOptions?
-    @State private var draft = RequestDraft()
-    @State private var estimate: RequestEstimate?
-    @State private var busy = false
-    @State private var error: String?
-    @State private var vaePick = ""
-    @State private var vaeBusy = false
-    @State private var vaeNote: String?
+    @ViewState private var phase: Phase = .loading
+    @ViewState private var options: RequestOptions?
+    @ViewState private var draft = RequestDraft()
+    @ViewState private var estimate: RequestEstimate?
+    @ViewState private var busy = false
+    @ViewState private var error: String?
+    @ViewState private var vaePick = ""
+    @ViewState private var vaeBusy = false
+    @ViewState private var vaeNote: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

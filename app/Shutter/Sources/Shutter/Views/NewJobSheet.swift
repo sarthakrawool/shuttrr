@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// strength instead of a prompt. An engine without request options shows the plain sheet.
 struct NewJobSheet: View {
     @EnvironmentObject private var store: EngineStore
-    @Environment(\.dismiss) private var dismiss
+    @ViewEnvironment(\.dismiss) private var dismiss
 
     let initialModel: String?
 
@@ -16,60 +16,60 @@ struct NewJobSheet: View {
         self.initialModel = initialModel
     }
 
-    @State private var model = ""
-    @State private var prompt = ""
-    @State private var imagePath = ""
-    @State private var audioPath = ""
-    @State private var framing = "auto"
-    @State private var seed = 42
-    @State private var priority = 0
-    @State private var durationText = ""
+    @ViewState private var model = ""
+    @ViewState private var prompt = ""
+    @ViewState private var imagePath = ""
+    @ViewState private var audioPath = ""
+    @ViewState private var framing = "auto"
+    @ViewState private var seed = 42
+    @ViewState private var priority = 0
+    @ViewState private var durationText = ""
     // Voice models (Fish Audio Drama 3): what the reference clip says, takes, splitting long text
-    @State private var refText = ""
-    @State private var takes = 1
-    @State private var splitText = true
+    @ViewState private var refText = ""
+    @ViewState private var takes = 1
+    @ViewState private var splitText = true
     // Image models (Z-Image): negative prompt, how many pictures, look preset, LoRA
-    @State private var negativePrompt = ""
-    @State private var imageCount = 1
-    @State private var style = ""
-    @State private var loraPath = ""
-    @State private var loraStrength = 1.0
+    @ViewState private var negativePrompt = ""
+    @ViewState private var imageCount = 1
+    @ViewState private var style = ""
+    @ViewState private var loraPath = ""
+    @ViewState private var loraStrength = 1.0
     /// Reference pictures for models that read them (MiniMax-H3-Image), referred to as <Picture 1>, <Picture 2>, …
-    @State private var refPaths: [String] = ["", "", ""]
-    @State private var cleanTexture = true
+    @ViewState private var refPaths: [String] = ["", "", ""]
+    @ViewState private var cleanTexture = true
     /// FastH3 face fix: on (recommended, 1 step) / strong (2 steps) / off.
-    @State private var faceFixOn = true
-    @State private var faceFixStrong = false
+    @ViewState private var faceFixOn = true
+    @ViewState private var faceFixStrong = false
     // Qwen-Image-Edit: Portrait preset (skin LoRA + Preserve face), Preserve face, skin LoRA strength
-    @State private var portrait = false
-    @State private var preserveFace = "off"
-    @State private var skinStrength = 0.6
+    @ViewState private var portrait = false
+    @ViewState private var preserveFace = "off"
+    @ViewState private var skinStrength = 0.6
     // Upscalers (Kandinsky ImageSR 2.0): how many times bigger, and the strength ladder (-1 = the model's own)
-    @State private var upscaleFactor = 2
-    @State private var videoPath = ""
-    @State private var videoFactor = "2"
+    @ViewState private var upscaleFactor = 2
+    @ViewState private var videoPath = ""
+    @ViewState private var videoFactor = "2"
     /// Kandinsky VSR expert choices (Advanced): memory plan, decode order, attention, precision ("auto" = the engine's)
-    @State private var vsrMemory = "auto"
-    @State private var vsrDecode = "canvas"
-    @State private var vsrAttention = "dense"
-    @State private var vsrPrecision = "auto"
-    @State private var creativity = -1
+    @ViewState private var vsrMemory = "auto"
+    @ViewState private var vsrDecode = "canvas"
+    @ViewState private var vsrAttention = "dense"
+    @ViewState private var vsrPrecision = "auto"
+    @ViewState private var creativity = -1
     /// Optional Upscale step after a picture or clip (params.upscale; the engine queues the upscaler afterwards).
-    @State private var afterUpscale = "off"
-    @State private var submitting = false
-    @State private var error: String?
+    @ViewState private var afterUpscale = "off"
+    @ViewState private var submitting = false
+    @ViewState private var error: String?
 
     /// Request options of the chosen model; nil while loading and on an engine that has none.
-    @State private var options: RequestOptions?
-    @State private var draft = RequestDraft()
-    @State private var estimate: RequestEstimate?
+    @ViewState private var options: RequestOptions?
+    @ViewState private var draft = RequestDraft()
+    @ViewState private var estimate: RequestEstimate?
     /// Testing: SHUTTER_TEST_ADVANCED=1 opens the Advanced section.
-    @State private var advancedOpen = ProcessInfo.processInfo.environment["SHUTTER_TEST_ADVANCED"] != nil
-    @State private var formHeight: CGFloat = 380
+    @ViewState private var advancedOpen = ProcessInfo.processInfo.environment["SHUTTER_TEST_ADVANCED"] != nil
+    @ViewState private var formHeight: CGFloat = 380
     /// Memory step for this request: starts from the engine's setting.
-    @State private var mode = "fast"
-    @State private var rungIndex = 0
-    @State private var modeTouched = false
+    @ViewState private var mode = "fast"
+    @ViewState private var rungIndex = 0
+    @ViewState private var modeTouched = false
 
     private var editable: Bool { options?.editable == true }
     private var showsMemoryStep: Bool { options != nil && options?.memoryStep != false && store.settings != nil }
@@ -1175,7 +1175,7 @@ struct LabeledField<Content: View>: View {
 
 /// Editable path with a "Choose…" button that opens a file panel.
 struct PathField: View {
-    @Binding var path: String
+    @ViewBinding var path: String
     let placeholder: String
     let types: [UTType]
     let title: String

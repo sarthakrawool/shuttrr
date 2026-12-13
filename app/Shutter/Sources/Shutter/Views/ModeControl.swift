@@ -7,7 +7,7 @@ struct ModeControl: View {
     var compact = false
 
     /// The step under the finger while dragging (the label and numbers follow it before the release commits it).
-    @State private var previewIndex: Int?
+    @ViewState private var previewIndex: Int?
 
     private static let modes = [KitOption(value: "fast", label: "Fast"),
                                 KitOption(value: "adaptive", label: "Adaptive"),

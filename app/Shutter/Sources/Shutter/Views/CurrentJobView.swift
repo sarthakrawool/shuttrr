@@ -41,7 +41,7 @@ struct CurrentJobView: View {
                             .foregroundStyle(Theme.Palette.faint)
                     }
                     .buttonStyle(.plain)
-                    .help("Cancel this request")
+                    .help("Cancel this request (asks first)")
                     .accessibilityLabel("Cancel request")
                 }
             }

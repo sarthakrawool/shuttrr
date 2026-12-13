@@ -6,7 +6,7 @@ import SwiftUI
 struct LicenceSheet: View {
     @EnvironmentObject private var store: EngineStore
     let model: CatalogModel
-    @State private var agreed = false
+    @ViewState private var agreed = false
 
     var body: some View {
         let lic = model.licence ?? CatalogLicence()

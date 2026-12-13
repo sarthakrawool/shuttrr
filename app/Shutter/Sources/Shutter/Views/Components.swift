@@ -10,7 +10,7 @@ struct KitButtonStyle: ButtonStyle {
 
     var kind: Kind
     var small: Bool
-    @Environment(\.isEnabled) private var isEnabled
+    @ViewEnvironment(\.isEnabled) private var isEnabled
 
     init(kind: Kind = .line, small: Bool = false) {
         self.kind = kind
@@ -52,8 +52,8 @@ struct KitOption<Value: Hashable>: Identifiable {
 
 struct KitSegmented<Value: Hashable>: View {
     let options: [KitOption<Value>]
-    @Binding var selection: Value
-    @Namespace private var thumb
+    @ViewBinding var selection: Value
+    @ViewNamespace private var thumb
 
     var body: some View {
         HStack(spacing: 0) {

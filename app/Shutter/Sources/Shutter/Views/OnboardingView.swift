@@ -32,8 +32,8 @@ struct OnboardingView: View {
     @EnvironmentObject private var engine: EngineProcess
     @EnvironmentObject private var setup: SetupRunner
     @EnvironmentObject private var flow: OnboardingFlow
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
+    @ViewEnvironment(\.openWindow) private var openWindow
+    @ViewEnvironment(\.dismissWindow) private var dismissWindow
 
     /// About 960 x 800 points, clamped to the screen's visible frame; the window can be resized from there.
     static let minWidth: CGFloat = 640
@@ -282,7 +282,7 @@ private struct WelcomePage: View {
 private struct SetupPage: View {
     @EnvironmentObject private var setup: SetupRunner
     let onRetry: () -> Void
-    @State private var showLog = false
+    @ViewState private var showLog = false
 
     private var failure: String? {
         if case .failed(let reason) = setup.phase { return reason }
@@ -405,10 +405,10 @@ private struct StepRow: View {
 private struct ModelPage: View {
     @EnvironmentObject private var store: EngineStore
     let onContinue: () -> Void
-    @State private var waitedLong = false
+    @ViewState private var waitedLong = false
     /// A Download button on this page was pressed: once the download runs, move on by ourselves.
-    @State private var startedHere = false
-    @State private var advancing = false
+    @ViewState private var startedHere = false
+    @ViewState private var advancing = false
 
     private var anyInstalled: Bool { store.catalog.contains { $0.installed } }
     private var downloading: [CatalogModel] { store.catalog.filter { $0.isDownloading } }
@@ -489,7 +489,7 @@ private struct ModelPage: View {
 private struct ImprovePage: View {
     @EnvironmentObject private var store: EngineStore
     let onContinue: () -> Void
-    @State private var saving = false
+    @ViewState private var saving = false
 
     var body: some View {
         PageLayout {

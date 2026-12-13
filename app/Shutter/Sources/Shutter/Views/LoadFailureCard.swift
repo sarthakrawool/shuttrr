@@ -5,7 +5,7 @@ import SwiftUI
 struct LoadFailureCard: View {
     @EnvironmentObject private var store: EngineStore
     let failure: LoadFailure
-    @State private var copied = false
+    @ViewState private var copied = false
 
     private func copyDiagnostics() {
         Task { @MainActor in

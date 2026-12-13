@@ -8,14 +8,14 @@ struct QueueView: View {
 
     let query: String
     let filter: QueueFilter
-    @Binding var selectedJob: Job.ID?
+    @ViewBinding var selectedJob: Job.ID?
     let onNewJob: () -> Void
     let onShowAll: () -> Void
 
     /// Testing: SHUTTER_TEST_OLDER=1 opens the page with older requests shown.
-    @State private var showOlder = ProcessInfo.processInfo.environment["SHUTTER_TEST_OLDER"] == "1"
+    @ViewState private var showOlder = ProcessInfo.processInfo.environment["SHUTTER_TEST_OLDER"] == "1"
 
-    @State private var confirmForceStop = false
+    @ViewState private var confirmForceStop = false
 
     /// Finished requests stay in the list for this long...
     static let recentWindow: Double = 24 * 60 * 60
@@ -334,7 +334,7 @@ private struct JobRow: View {
                 } else if job.state.isLive {
                     Button("Cancel", action: onCancel)
                         .buttonStyle(.kit(.line, small: true))
-                        .help("Cancel this request")
+                        .help("Cancel this request (asks first)")
                 } else if job.state == .done && !job.audioOutputs.isEmpty {
                     PlayButton(files: job.audioOutputs)
                 } else if job.state == .done && !job.imageOutputs.isEmpty {
@@ -400,7 +400,7 @@ private struct JobMenu: View {
         }
         if job.state.isLive {
             Divider()
-            Button("Cancel Request", action: onCancel)
+            Button("Cancel Request…", action: onCancel)
         }
     }
 }

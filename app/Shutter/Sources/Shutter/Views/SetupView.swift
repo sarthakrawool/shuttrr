@@ -31,9 +31,9 @@ struct SetupCard: View {
 struct SectionedModelList: View {
     let models: [CatalogModel]
     /// Testing: SHUTTER_SHOW_NOFIT=1 opens the Doesn't fit section, for screenshots.
-    @State private var showNoFit = ProcessInfo.processInfo.environment["SHUTTER_SHOW_NOFIT"] != nil
+    @ViewState private var showNoFit = ProcessInfo.processInfo.environment["SHUTTER_SHOW_NOFIT"] != nil
     /// The package chosen per group (default: the one recommended for this Mac).
-    @State private var chosen: [String: String] = [:]
+    @ViewState private var chosen: [String: String] = [:]
 
     /// Packages of one model, in catalog order.
     private func members(_ key: String) -> [CatalogModel] { models.filter { $0.groupKey == key } }
@@ -159,7 +159,7 @@ struct ModelDownloadRow: View {
     @EnvironmentObject private var store: EngineStore
     @EnvironmentObject private var engine: EngineProcess
     let model: CatalogModel
-    @State private var showDetails = false
+    @ViewState private var showDetails = false
 
     private var pending: Bool { store.catalogPending.contains(model.id) }
     private var state: String { model.download?.state ?? "" }

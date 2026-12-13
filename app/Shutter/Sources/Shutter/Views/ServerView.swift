@@ -7,12 +7,12 @@ struct ServerView: View {
     @EnvironmentObject private var store: EngineStore
     @EnvironmentObject private var engine: EngineProcess
 
-    @AppStorage(APIClient.baseURLKey) private var engineURL = APIClient.defaultBaseURL
-    @AppStorage(EngineProcess.autoStartKey) private var autoStart = true
-    @State private var copied: String?
-    @State private var restarting = false
-    @State private var showLog = false
-    @State private var diagnostics: DiagState = .idle
+    @ViewAppStorage(APIClient.baseURLKey) private var engineURL = APIClient.defaultBaseURL
+    @ViewAppStorage(EngineProcess.autoStartKey) private var autoStart = true
+    @ViewState private var copied: String?
+    @ViewState private var restarting = false
+    @ViewState private var showLog = false
+    @ViewState private var diagnostics: DiagState = .idle
 
     enum DiagState { case idle, working, copied }
 
@@ -215,6 +215,7 @@ struct ServerView: View {
     private var statusColor: Color {
         switch store.connection {
         case .connected: return Theme.Palette.good
+        case .degraded: return Theme.Palette.warn
         case .connecting: return Theme.Palette.warn
         case .disconnected: return Theme.Palette.danger
         }
@@ -223,6 +224,10 @@ struct ServerView: View {
     private var engineState: String {
         switch store.connection {
         case .connected: return engine.isRunning ? "Running (started by Shuttrr)" : "Running (started outside Shuttrr)"
+        case .degraded:
+            return engine.isRunning
+                ? "Running (started by Shuttrr); its status is catching up"
+                : "Running (started outside Shuttrr); its status is catching up"
         case .connecting: return "Connecting…"
         case .disconnected(let why): return "Stopped. \(why)"
         }

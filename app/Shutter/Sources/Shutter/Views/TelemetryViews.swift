@@ -43,7 +43,7 @@ struct TelemetryLists: View {
 /// Settings › See What's Sent: the two lists, the last payload as it was sent, and when.
 struct TelemetryDetailsSheet: View {
     @EnvironmentObject private var store: EngineStore
-    @Environment(\.dismiss) private var dismiss
+    @ViewEnvironment(\.dismiss) private var dismiss
 
     var body: some View {
         let t = store.telemetry
@@ -153,7 +153,7 @@ struct HelpTheDevCard: View {
     let busy: Bool
     let answer: (Bool) -> Void
     // Testing: SHUTTER_TEST_WHATS_SENT=open shows the lists, =bottom also scrolls them to the last line
-    @State private var showWhat = ProcessInfo.processInfo.environment["SHUTTER_TEST_WHATS_SENT"] != nil
+    @ViewState private var showWhat = ProcessInfo.processInfo.environment["SHUTTER_TEST_WHATS_SENT"] != nil
 
     var body: some View {
         VStack(spacing: 0) {

@@ -178,6 +178,13 @@ class LoadUnsupported(SubmitError):
     """POST /v1/models/<id>/load for a model whose adapter cannot load ahead of a request."""
 
 
+class OutputUnwritable(SubmitError):
+    """The request's output file cannot be written: its folder cannot be made (a path at the filesystem root, a
+    read-only volume, a typo like "/vo/out.wav"). `plain` because the sentence is for people: fix the path."""
+
+    plain = True
+
+
 #: programs a model runs as a subprocess (subprocess sets FileNotFoundError.filename to the command)
 TOOLS = ("ffmpeg", "ffprobe")
 
@@ -1478,6 +1485,7 @@ class Engine:
             self._wait(self.config.memory_poll_s)
             return
 
+        failure: Optional[tuple[BaseException, str]] = None
         try:
             with self._lock:
                 cur = self.store.get(job.id)
@@ -1495,7 +1503,12 @@ class Engine:
                 self._abort_reason = None
                 self._running = job
                 self.store.update(job)
-            self._run(job, adapter, est)
+            try:
+                self._run(job, adapter, est)
+            except Exception as e:
+                # The run raised before it could report anything (0.4.3: an output folder it cannot make).
+                # Finish it after the locks are given back, so no request is ever left stored as `running`.
+                failure = (e, traceback.format_exc()[-4000:])
         finally:
             with self._lock:
                 self._running = None
@@ -1506,6 +1519,27 @@ class Engine:
                 self.pool.evict_idle(0)
             else:
                 self._idle_maintenance(force=True)
+        if failure is not None:
+            self._fail_unfinished(job, *failure)
+
+    def _fail_unfinished(self, job: Job, e: BaseException, tb: str = "") -> None:
+        """End a request whose run raised outside its own error handling, so the stored row never stays
+        `running` for ever. Before 0.4.4 a run that raised in its setup (e.g. an output folder that cannot be
+        made, such as output "/vo/x.wav") was only recorded in `worker_errors`: the row kept the `running`
+        state and the app showed "Working" until someone force-stopped it. A request that already ended is
+        left exactly as it is."""
+        detail = f"{type(e).__name__}: {e}"
+        try:
+            import sys as _sys
+            print(f"shutter: job {job.id} ({job.request.model}) failed outside its run: {detail}\n{tb}",
+                  file=_sys.stderr, flush=True)
+        except Exception:
+            pass
+        stored = self.store.get(job.id)
+        if stored is not None and stored.state in FINISHED_STATES:
+            return
+        job.result = {"error_detail": detail[:2000], "traceback": tb}
+        self._finish(job, JobState.FAILED, plain_error(e, model_name(job.request.model), is_load(job.request)))
 
     def _run(self, job: Job, adapter: Any, est: Any) -> None:
         req = job.request
@@ -1516,7 +1550,14 @@ class Engine:
             ext = getattr(adapter, "extension", None) or ("png" if getattr(adapter, "kind", "video") == "image" else "mp4")
             req.output = os.path.join(self.config.output_dir, f"{job.id}.{ext}")
         if req.output:
-            Path(req.output).parent.mkdir(parents=True, exist_ok=True)
+            parent = Path(req.output).parent
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                why = str(e.strerror or e).strip().rstrip(".")
+                raise OutputUnwritable(
+                    f"Shuttrr cannot write the output file to {req.output}: the folder {parent} cannot be made "
+                    f"({why}). Choose a path inside your home folder, or one the engine may write to.") from e
 
         base = self.guard.begin_run()
         peak = {"used": base.used, "swap": base.swap_used, "avail_min": base.available,
