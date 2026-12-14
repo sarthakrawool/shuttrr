@@ -44,11 +44,26 @@ QWEN21_SIZES = [(1024, 1024, "1024x1024 (square)"), (768, 768, "768x768 (square,
 LIMITS_H3IMAGE = dict(LIMITS_IMAGE, max_side=4096, size_multiple=32)
 H3IMAGE_SIZES = [(512, 640, "512x640 (portrait, fastest)")] + IMAGE_SIZES[:4] + [
     (2048, 2048, "2048x2048 (4 MP)"), (4096, 4096, "4096x4096 (16 MP, needs lots of memory)")]
+#: Ideogram 4.6: 16 px grid, 256..8192 a side, 16 MP, 6:1, 12 CFG-free steps by default
+LIMITS_IDEOGRAM = dict(LIMITS_IMAGE, max_side=8192, size_multiple=16, max_area=4096 * 4096,
+                       max_area_label="16 MP (4096x4096)", max_aspect=6.0)
+IDEOGRAM_SIZES = [
+    (1536, 2048, "1536x2048 (portrait, 3:4)"),
+    (2048, 1536, "2048x1536 (landscape, 4:3)"),
+    (1024, 1024, "1024x1024 (square, faster)"),
+    (1024, 1536, "1024x1536 (portrait, 2:3)"),
+    (1536, 1024, "1536x1024 (landscape, 3:2)"),
+    (864, 1536, "864x1536 (tall, 9:16)"),
+    (1536, 864, "1536x864 (wide, 16:9)"),
+    (2048, 2048, "2048x2048 (square, 4 MP, needs lots of memory)"),
+]
 
 
 def image_limits(adapter: Optional[str]) -> dict[str, Any]:
     if adapter == "qwen-image-21":
         return LIMITS_QWEN21
+    if adapter in ("ideogram", "ideogram4mlx"):
+        return LIMITS_IDEOGRAM
     return LIMITS_H3IMAGE if adapter == "h3-image" else LIMITS_IMAGE
 #: style presets for image models: words added around the prompt (named for the look, never a studio)
 IMAGE_STYLES = {
@@ -68,8 +83,9 @@ class OptionsError(ValueError):
     pass
 
 
-#: image adapters; H3-Image always runs its own 6 steps without guidance and has no LoRA support yet
-IMAGE_ADAPTERS = ("z-image", "h3-image", "qwen-image-21")
+#: image adapters; H3-Image always runs its own 6 steps without guidance and has no LoRA support yet.
+#: Ideogram 4.6 is a reference/identity editor too; its magic prompt stays off by default.
+IMAGE_ADAPTERS = ("z-image", "h3-image", "qwen-image-21", "ideogram", "ideogram4mlx")
 FIXED_STEP_IMAGE = {"h3-image": 6}
 
 
@@ -78,6 +94,9 @@ def _is_image(spec: dict[str, Any]) -> bool:
 
 
 def _image_mac(model_id: str, total: int, adapter: str = "z-image") -> dict[str, Any]:
+    if adapter in ("ideogram", "ideogram4mlx"):
+        # 3:4 poster at the size this port was asked for; 12 CFG-free steps (V4_6_TURBO_12).
+        return {"width": 1536, "height": 2048, "steps": 12, "guidance": 0.0}
     e = cat.CATALOG.get(model_id) or {}
     h, w = e.get("image_default_size") or (1024, 1024)
     if adapter == "qwen-image-21":
@@ -103,19 +122,21 @@ def _image_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int)
             if k in ("width", "height", "steps", "guidance")}
     defaults = {**mac, **user}
     adapter = spec.get("adapter")
-    sizes = (QWEN21_SIZES if adapter == "qwen-image-21" else H3IMAGE_SIZES if adapter == "h3-image"
-             else IMAGE_SIZES)
+    ideogram_like = adapter in ("ideogram", "ideogram4mlx")
+    sizes = (QWEN21_SIZES if adapter == "qwen-image-21" else IDEOGRAM_SIZES if ideogram_like
+             else H3IMAGE_SIZES if adapter == "h3-image" else IMAGE_SIZES)
     return {"model": model_id, "kind": "image", "editable": True, "defaults": defaults, "mac_defaults": mac,
             "user_defaults": user,
-            "sizes": [{"width": w, "height": h, "label": lab}
-                      for w, h, lab in sizes],
-            "limits": image_limits(spec.get("adapter")),
-            "styles": ([] if adapter == "qwen-image-21"
+            "sizes": [{"width": w, "height": h, "label": lab} for w, h, lab in sizes],
+            "limits": image_limits(adapter),
+            "styles": ([] if adapter == "qwen-image-21" or ideogram_like
                        else [{"id": k, "label": v["label"]} for k, v in IMAGE_STYLES.items()]),
-            "lora": spec.get("adapter") == "z-image",
-            # reference pictures the model reads (<Picture 1>, ...): 0 = text to image only
-            "references": 10 if adapter == "qwen-image-21" else 3 if spec.get("adapter") == "h3-image" else 0,
-            "fixed_steps": FIXED_STEP_IMAGE.get(spec.get("adapter") or ""),
+            "lora": adapter == "z-image",
+            # reference pictures the model reads (<Picture 1>, ...): Ideogram edits 1-8; Qwen-Image-2.1 up to 10;
+            # H3-Image composes up to 3; 0 = text to image only
+            "references": (10 if adapter == "qwen-image-21" else 8 if ideogram_like
+                           else 3 if adapter == "h3-image" else 0),
+            "fixed_steps": FIXED_STEP_IMAGE.get(adapter or ""),
             # H3-Image: cleaner fine texture (steering + re-noise steps), a recommended switch, on unless the model's
             # options say texture_fix false; text to image only
             "texture_fix": spec.get("adapter") == "h3-image",
@@ -134,6 +155,13 @@ def _image_issues(v: dict[str, Any], lim: Optional[dict[str, Any]] = None) -> li
             fix = min(lim["max_side"], max(lim["min_side"], int(x // m) * m))
             out.append({"field": k, "message": f"{k.capitalize()} must be a multiple of {m} between "
                         f"{lim['min_side']} and {lim['max_side']}; it would be made {fix}.", "fix": fix})
+    if lim.get("max_area") and v["width"] * v["height"] > lim["max_area"]:
+        area = lim.get("max_area_label") or f"{lim['max_area'] / 1_000_000:.0f} MP"
+        out.append({"field": "width", "message": f"At most {area}; lower the size to fit.", "fix": None})
+    aspect = (lim.get("max_aspect") or 0)
+    if aspect and max(v["width"], v["height"]) > aspect * min(v["width"], v["height"]):
+        out.append({"field": "height", "message": f"The aspect ratio must be at most {aspect:g}:1.",
+                    "fix": None})
     for k in ("steps", "guidance"):
         lo, hi = lim[f"{k}_min"], lim[f"{k}_max"]
         if not lo <= v[k] <= hi:
@@ -170,6 +198,126 @@ def _image_estimate(cfg: Config, model_id: str, body: dict[str, Any], total: int
             "peak_bytes": int(peak or 0), "fit": fit or {"level": "unknown", "reason": ""},
             "warnings": warnings, "issues": issues}
 
+
+def _ideogram_estimate(cfg: Config, model_id: str, body: dict[str, Any], total: int,
+                       defaults: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Time, memory and fit for Ideogram 4.6 from the verified runs and the local weight size."""
+    from shutter.families.ideogram import protocol
+
+    spec = _spec(cfg, model_id)
+    defaults = defaults or _image_options(cfg, model_id, spec, total)["defaults"]
+    v = {**defaults, **{k: x for k, x in _clean_values(body or {}).items()
+                        if k in ("width", "height", "steps", "guidance")}}
+    count = int((body or {}).get("count") or 1)
+    h, w, steps = int(v["height"]), int(v["width"]), int(v["steps"])
+    issues = _image_issues(v, LIMITS_IDEOGRAM)
+    if not 1 <= count <= 8:
+        issues.append({"field": "count", "message": "Count should be between 1 and 8.",
+                       "fix": min(8, max(1, count))})
+    weights = protocol.DEFAULT_WEIGHTS_BYTES
+    if spec.get("dir"):
+        try:
+            from shutter.families.ideogram.bridge import weights_bytes
+            weights = weights_bytes(Path(str(spec["dir"])).expanduser())
+        except Exception:  # noqa: BLE001 - the estimate still works without the folder
+            pass
+    peak = protocol.estimate_peak_bytes(weights, w, h)
+    sec = protocol.estimate_seconds(w, h, steps, count)
+    label = f"About {cat._seconds(sec)} on this Mac (estimate)" + (f" for {count} images" if count > 1 else "")
+    usable = max(0, total - cat.macos_baseline(total)) if total else 0
+    fit = {"level": "unknown", "reason": ""}
+    warnings = [
+        "The ~35 GB of weights load in a separate process for this request (about a minute) and are closed "
+        "afterwards; they are not kept warm between jobs.",
+        "Magic prompt is off: the prompt is used verbatim (the verified --no-magic-prompt path).",
+    ]
+    if count > 1:
+        warnings.append(f"{count} images are sampled one after another, then decoded one by one, from one "
+                        "model load.")
+    if usable:
+        if peak > usable:
+            fit = {"level": "no_fit", "reason": f"Needs about {peak / GB:.1f} GB (an estimate); this Mac can give "
+                   f"about {usable / GB:.0f} GB."}
+            warnings.append(f"Likely too big for this Mac's memory (needs about {peak / GB:.1f} GB). Try "
+                            "1024x1536 or 1024x1024, or wait for other renders to finish.")
+        elif peak + cat.EVERYDAY_APPS > usable:
+            fit = {"level": "barely", "reason": f"About {peak / GB:.1f} GB (an estimate): tight on this Mac."}
+            warnings.append("Tight on this Mac's memory. Close other apps first; Shuttrr checks again before "
+                            "starting the child process.")
+        else:
+            fit = {"level": "recommended", "reason": f"About {peak / GB:.1f} GB (an estimate)."}
+    return {"seconds": sec, "label": label, "measured": False,
+            "basis": "scaled from verified MPS runs (1024x1024 in 125.5 s, 608x1024 in 72.8 s); includes the "
+                     "one-time model load",
+            "peak_bytes": int(peak), "fit": fit, "warnings": warnings, "issues": issues}
+
+
+def _ideogram4mlx_estimate(cfg: Config, model_id: str, body: dict[str, Any], total: int,
+                           defaults: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Memory, fit and (once measured) time for the MLX Ideogram 4.6 build.
+
+    Memory is the adapter's own rung formula until this Mac has a measured peak in
+    ``measured.json``; time is reported only when the final MLX sweep recorded it.
+    """
+    from shutter.adapters.ideogram4mlx import MAX_COUNT, Ideogram4MLXAdapter
+    from shutter.core import modes as M
+    from shutter.types import JobRequest
+
+    spec = _spec(cfg, model_id)
+    defaults = defaults or _image_options(cfg, model_id, spec, total)["defaults"]
+    v = {**defaults, **{k: x for k, x in _clean_values(body or {}).items()
+                        if k in ("width", "height", "steps", "guidance")}}
+    count = int((body or {}).get("count") or 1)
+    h, w, steps = int(v["height"]), int(v["width"]), int(v["steps"])
+    issues = _image_issues(v, LIMITS_IDEOGRAM)
+    if not 1 <= count <= MAX_COUNT:
+        issues.append({"field": "count", "message": f"Count should be between 1 and {MAX_COUNT}.",
+                       "fix": min(MAX_COUNT, max(1, count))})
+    model_dir = Path(str(spec.get("dir") or "")).expanduser()
+    adapter = Ideogram4MLXAdapter(model_id, model_dir, spec.get("options") or {})
+    usable = max(0, total - cat.macos_baseline(total)) if total else 0
+    params: dict[str, Any] = {"count": count, "total_bytes": total}
+    if usable:
+        params["budget_bytes"] = usable
+    req = JobRequest(model=model_id, prompt=str((body or {}).get("prompt") or ""), width=w, height=h,
+                     steps=steps, params=params)
+    try:
+        s = adapter.settings_for(req)
+        pick = adapter.choose_rung(req, None, s)
+        peak = int(pick["estimates"][pick["rung"]].peak)
+        rung = pick["rung"]
+    except Exception:  # noqa: BLE001 - the estimate must not break on an incomplete folder
+        peak, rung = 0, "resident"
+    sec = None
+    m = M.measured_for(model_id, f"{h}x{w}", rung)
+    if m and m.get("seconds"):
+        sec = float(m["seconds"])
+        if count > 1:
+            sec *= count
+    label = (f"About {cat._seconds(sec)} on this Mac" + (f" for {count} images" if count > 1 else "")) if sec else ""
+    fit = {"level": "unknown", "reason": ""}
+    warnings = [
+        "The 8-bit MLX transformer runs in this process; the Qwen3-VL text tower and the VAE are the released "
+        "bf16 tensors and load for their stage.",
+        "Magic prompt is off: the prompt is used verbatim.",
+    ]
+    if count > 1:
+        warnings.append(f"{count} images are sampled from one model load, seeds seed..seed+{count - 1}.")
+    if usable and peak:
+        if peak > usable:
+            fit = {"level": "no_fit", "reason": f"Needs about {peak / GB:.1f} GB (an estimate); this Mac can give "
+                   f"about {usable / GB:.0f} GB."}
+            warnings.append(f"Likely too big for this Mac's memory (needs about {peak / GB:.1f} GB). Try "
+                            "1024x1536 or 1024x1024, or wait for other renders to finish.")
+        elif peak + cat.EVERYDAY_APPS > usable:
+            fit = {"level": "barely", "reason": f"About {peak / GB:.1f} GB (an estimate): tight on this Mac."}
+            warnings.append("Tight on this Mac's memory. Close other apps first.")
+        else:
+            fit = {"level": "recommended", "reason": f"About {peak / GB:.1f} GB (an estimate)."}
+    return {"seconds": sec, "label": label, "measured": bool(sec), "peak_bytes": int(peak), "fit": fit,
+            "basis": ("measured by the MLX sweep" if sec else
+                      "MLX memory formula from docs/IDEOGRAM4MLX.md §8; time has not been measured yet"),
+            "warnings": warnings, "issues": issues}
 
 def _spec(cfg: Config, model_id: str) -> dict[str, Any]:
     spec = (cfg.models or {}).get(model_id)
@@ -606,6 +754,12 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
     if spec.get("adapter") == "ltx25":
         return _ltx25_estimate(model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _user=_ltx25_user(spec))
+    if spec.get("adapter") == "ideogram":
+        return _ideogram_estimate(cfg, model_id, body or {},
+                                  cat.total_memory() if total_bytes is None else total_bytes, _defaults)
+    if spec.get("adapter") == "ideogram4mlx":
+        return _ideogram4mlx_estimate(cfg, model_id, body or {},
+                                      cat.total_memory() if total_bytes is None else total_bytes, _defaults)
     if _is_image(spec):
         return _image_estimate(cfg, model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _defaults)

@@ -138,10 +138,16 @@ PATHS: dict[str, dict[str, Any]] = {
         "App crash report", "Used by the Shuttrr app only.", {"200": _json(OBJ)}, body=_body(OBJ),
         tags=("settings",))},
     "/v1/jobs": {
-        "get": _op("List requests", "Requests newest first.", {"200": _json(
+        "get": _op("List requests", "Requests newest first. This server's own first, then (0.4.5) the "
+                   "requests of the other local Shuttrr servers on this Mac (an isolated SHUTTER_HOME on "
+                   "another port), each marked with server / server_home. Peer rows are display-only: they "
+                   "never enter this server's queue. ?peers=0 lists this server's own only.",
+                   {"200": _json(
             {"type": "object", "properties": {"jobs": {"type": "array", "items": _ref("Job")}}})},
             params=[_p("state", "query", "Comma separated states: queued, waiting_memory, running, done, failed, "
-                                         "cancelled."), _p("limit", "query", "Max rows (1..1000).", "integer")],
+                                         "cancelled."), _p("limit", "query", "Max rows (1..1000).", "integer"),
+                    _p("peers", "query", "0 to list this server's own requests only (default: local peers "
+                                         "included).", "integer")],
             tags=("requests",)),
         "post": _op("Submit request", "Queue a generation. Returns 201 with the request. Send an "
                     "Idempotency-Key header so a retried submit returns the same request (200, "
@@ -152,10 +158,13 @@ PATHS: dict[str, dict[str, Any]] = {
                     body=_body(_ref("JobRequest")), tags=("requests",))},
     "/v1/jobs/{job_id}": {
         "get": _op("Get request", "One request: state, progress 0..1, stage, eta_s, message, result.output. "
-                   "?wait=<s> long-polls until it ends. Polling also renews a client lease.",
+                   "?wait=<s> long-polls until it ends. Polling also renews a client lease. 404 here falls "
+                   "back to the other local servers (a request running on an isolated home is returned with "
+                   "server / server_home set).",
                    {"200": _json(_ref("Job"))}, params=[JOB_ID, WAIT], tags=("requests",)),
         "delete": _op("Cancel request", "Cancel: a queued request stops at once, a running one at its next "
-                      "check (cancel_requested is true until then).", {"200": _json(_ref("Job"))},
+                      "check (cancel_requested is true until then). A request that runs on another local "
+                      "server is cancelled there.", {"200": _json(_ref("Job"))},
                       params=[JOB_ID], tags=("requests",)),
         "patch": _op("Change priority", "{\"priority\": <int>} on a queued request; higher runs first. 409 "
                      "code=not_queued once it started.", {"200": _json(_ref("Job"))}, params=[JOB_ID],
@@ -260,6 +269,12 @@ SCHEMAS: dict[str, Any] = {
         "created_at": {"type": "number"}, "started_at": {"type": ["number", "null"]},
         "finished_at": {"type": ["number", "null"]}, "cancel_requested": {"type": "boolean"},
         "client": {"type": ["string", "null"]},
+        "server": {"type": ["string", "null"], "description":
+                   "host:port of the local server that runs the request. Set only on rows merged in from "
+                   "another local Shuttrr server (an isolated SHUTTER_HOME on another port); this server's "
+                   "own requests have none."},
+        "server_port": {"type": ["integer", "null"], "description": "That server's port."},
+        "server_home": {"type": ["string", "null"], "description": "That server's SHUTTER_HOME."},
         "result": {"type": "object", "additionalProperties": True,
                    "description": "output (path of the file), seconds, peak_bytes, ..."},
         "request": _ref("JobRequest")}, "additionalProperties": True},

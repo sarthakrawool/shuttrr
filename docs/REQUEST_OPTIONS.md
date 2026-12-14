@@ -60,6 +60,14 @@ starting values back. Both answer with the new request-options. Takes effect for
 POST /v1/jobs already takes `width`, `height`, `frames` (or `duration_s`), `steps`, `guidance`, `seed`, `mode`;
 `shift` and `vae_tile` go in `params`.
 
+## Ideogram 4.6 dev
+
+`kind: image`, editable width/height (multiples of 16, 256..8192, at most 16 MP and 6:1), steps (default 12) and
+guidance (0: the sampler is CFG-free). Defaults are 1536x2048 at 12 steps. `references: 8`, `styles: []`,
+`lora: false`. The estimate includes the one-shot ~35 GB load in a child process and the chunked VAE decode, and
+warns that magic prompt is off. The model is code-only, not in the catalog: configure a local weights folder and a
+torch venv as described in [IDEOGRAM.md](IDEOGRAM.md), which also records the dev-weights Non-Commercial terms.
+
 ## Qwen-Image-Edit
 
 `kind: image`, `editable: false` (no size, steps or guidance fields: the edit keeps the first picture's shape at

@@ -99,6 +99,24 @@ Conventions:
 - `GET /v1/jobs?state=done,failed&limit=200` returns `{"jobs": [...]}`.
 - `DELETE /v1/jobs/{id}` cancels the job and returns it, or 404.
 
+### Local peers (0.4.5): one view of every local render
+
+Other Shuttrr servers on this Mac (an isolated `SHUTTER_HOME` on another port, e.g. one an
+agent renders in so its jobs never wait behind the studio's) register themselves in a
+same-user file (`~/Library/Application Support/Shuttrr/servers.json`). A server reads that
+registry and:
+
+- `GET /v1/jobs` merges the peers' jobs in after its own (rows from a peer carry `server`
+  host:port and `server_home`). `?peers=0` lists this server's own only.
+- `GET /v1/jobs/{id}` and `DELETE /v1/jobs/{id}` fall back to the peers, so reading and
+  cancelling work wherever the request runs.
+- Peer rows are display-only: they never enter this server's queue or counts, a duplicate id
+  is won by this server's own job, and a peer that is gone (dead pid, stale entry, failed
+  fetch) contributes nothing.
+- The dashboard shows the merged list with live progress bars (it keeps its 3 s refresh for
+  peer rows, because server-sent events only carry this server's own updates).
+
+
 ### Client leases (`params.lease_s`, `POST /v1/jobs/{id}/heartbeat`)
 
 A client that must not leave a render running after it dies (a script killed with SIGKILL, a crashed app)

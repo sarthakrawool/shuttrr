@@ -28,8 +28,10 @@ BUILTIN_FAMILIES: dict[str, str] = {
     "fasth3": "shutter.adapters.fasth3:FastH3Adapter",
     "ltx25": "shutter.adapters.ltx25:Ltx25Adapter",
     "singularity-v2-ref2va": "shutter.adapters.fasth3:FastH3Adapter",
+    "ideogram4mlx": "shutter.adapters.ideogram4mlx:Ideogram4MLXAdapter",
     "qwen-image-edit": "shutter.adapters.qwenimage:QwenImageEditAdapter",
     "qwen-image-21": "shutter.adapters.qwenimage21:QwenImage21Adapter",
+    "ideogram": "shutter.adapters.ideogram:IdeogramAdapter",
     "kandinsky-sr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",   # the 0.3.x PyTorch adapter's id, now MLX
     "kandinsky-isr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",
     "kandinsky-vsr": "shutter.adapters.kandinsky_vsr:KandinskyVSRAdapter",

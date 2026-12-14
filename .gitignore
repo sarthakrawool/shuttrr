@@ -25,3 +25,6 @@ outputs/
 
 .DS_Store
 !shutter/families/h3image/data/*.safetensors
+
+# Ideogram 4.6 MLX test goldens; restored on demand from the build repo (see tests/ideogram4mlx/REMOVED_GOLDENS.md)
+tests/ideogram4mlx/goldens/

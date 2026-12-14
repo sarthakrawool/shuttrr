@@ -28,6 +28,8 @@ from shutter.core.engine import Engine, LoadRefused, LoadUnsupported, SubmitErro
 from shutter.core.files import UploadError, content_type_for
 from shutter.core.stats import client_label
 from shutter.server import openai_images
+from shutter.server import peers as peers_mod
+from shutter.server.peers import PeerJobs
 from shutter.types import LEGACY_INPUT_KEYS, JobRequest, JobState
 
 __all__ = ["create_app", "check_bind", "is_loopback", "serve"]
@@ -187,6 +189,7 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
     if api_key is None:
         api_key = getattr(engine.config, "api_key", None)
     idem = _IdempotencyKeys()
+    peers = PeerJobs(engine)
 
     async def system(request: Request) -> Response:
         return JSONResponse(await asyncio.to_thread(engine.system))
@@ -372,8 +375,20 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
                 states = [JobState(s.strip()) for s in q["state"].split(",") if s.strip()]
             except ValueError:
                 return _err(400, "state must be one of: " + ", ".join(s.value for s in JobState))
-        jobs = await asyncio.to_thread(engine.list, states, max(1, min(limit, 1000)))
-        return JSONResponse({"jobs": [_job_json(j) for j in jobs]})
+        own = await asyncio.to_thread(engine.list, states, max(1, min(limit, 1000)))
+        jobs_json = [_job_json(j) for j in own]
+        # 0.4.5: also show the progress of jobs on other local Shuttrr servers (a second
+        # SHUTTER_HOME on another port, docs/API.md "Local peers"). Own jobs win, peer jobs are
+        # display-only, ?peers=0 turns the merge off. A fetch that carries the peers header
+        # comes from another server and lists own jobs only, so peers cannot ask each other
+        # for their peers' jobs in a loop.
+        merge_on = q.get("peers", "1").lower() not in ("0", "false", "no") \
+            and request.headers.get(peers_mod.PEER_HEADER.lower()) != "1"
+        if merge_on:
+            jobs_json = await asyncio.to_thread(
+                peers.merge, jobs_json, states=None if states is None else [s.value for s in states],
+                limit=1000)
+        return JSONResponse({"jobs": jobs_json})
 
     async def get_job(request: Request) -> Response:
         jid = request.path_params["job_id"]
@@ -388,6 +403,9 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         else:
             job = await asyncio.to_thread(engine.get, jid)
         if job is None:
+            peer = await asyncio.to_thread(peers.get, jid)   # running on another local server
+            if peer is not None:
+                return JSONResponse(peer)
             return _err(404, f"no job {request.path_params['job_id']}")
         return JSONResponse(_job_json(job))
 
@@ -402,6 +420,9 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
     async def cancel_job(request: Request) -> Response:
         job = await asyncio.to_thread(engine.cancel, request.path_params["job_id"])
         if job is None:
+            peer = await asyncio.to_thread(peers.cancel, request.path_params["job_id"])
+            if peer is not None:
+                return JSONResponse(peer)    # it runs on another local server: cancel it there
             return _err(404, f"no job {request.path_params['job_id']}")
         return JSONResponse(_job_json(job))
 
@@ -882,20 +903,32 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
     app = Starlette(routes=routes, middleware=[Middleware(_AuthMiddleware, api_key=api_key,
                                                                        seen=engine.clients.seen)])
     app.state.engine = engine
+    app.state.peers = peers
     return app
 
 
 def serve(engine: Engine, host: Optional[str] = None, port: Optional[int] = None,
-          log_level: str = "info") -> None:
-    """Run the API with uvicorn in this thread (starts and stops the engine)."""
+          log_level: str = "info", _run: Any = None) -> None:
+    """Run the API with uvicorn in this thread (starts and stops the engine).
+
+    The server also enters the same-user local registry (core/local_registry), so other
+    Shuttrr servers on this Mac can show the progress of the jobs that run here."""
     import uvicorn
+
+    from shutter.core import local_registry
+    from shutter.core.engine import version
 
     host = host or engine.config.host
     port = int(port or engine.config.port)
+    check_bind(host, engine.config.api_key)   # on the requested host, before any normalization
+    host = local_registry.public_host(host)
     check_bind(host, engine.config.api_key)
     app = create_app(engine)
+    app.state.peers.set_self(host, port)
+    token = local_registry.register(engine.config, host, port, version=version())
     engine.start()
     try:
-        uvicorn.run(app, host=host, port=port, log_level=log_level)
+        (_run or uvicorn.run)(app, host=host, port=port, log_level=log_level)
     finally:
+        local_registry.unregister(token)
         engine.stop()

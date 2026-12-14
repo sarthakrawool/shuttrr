@@ -22,6 +22,8 @@ nothing from these projects is modified.
 | [ltx-2-mlx](https://github.com/xocialize/ltx-2-mlx) LTX-2.5 MLX port (vendored, imports rewritten) | `shutter/families/ltx25/vendor/ltx_core_mlx/`, `vendor/ltx_pipelines_mlx/` | MIT, Copyright (c) 2025 dgrauet (`LICENSE` and `NOTICE.md` next to the files) |
 | [mlx-lm](https://github.com/ml-explore/mlx-lm) Gemma-4 model code (vendored subset) | `shutter/families/ltx25/vendor/mlx_lm/` | MIT, Copyright © Apple Inc. (`LICENSE` next to the files) |
 | [mlx-arsenal](https://github.com/dgrauet/mlx-arsenal) 0.20.0 diffusion primitives (vendored subset) | `shutter/families/ltx25/vendor/mlx_arsenal/` | Apache-2.0 (`LICENSE` next to the files) |
+| [Ideogram 4.6](https://github.com/ideogram-oss/ideogram4.6) reference inference code (vendored) | `shutter/families/ideogram/vendor/` | Apache-2.0 (`IDEOGRAM4-LICENSE.md` next to the files) |
+| Shuttrr Ideogram 4.6 MLX port and 8-bit converter | `shutter/families/ideogram4mlx/` | MIT (Shuttrr's own code; the model weights are not bundled, see `NOTICE.md` and "Model weights" below) |
 
 The Wan model code in `shutter/families/wan/model/` was adapted for Shuttrr (bounded-memory VAE decode, loader
 changes) and keeps its MIT notice. The Z-Image code in `shutter/families/zimage/` is mflux's, trimmed to text to
@@ -54,6 +56,44 @@ LongCat-Video-Avatar model card from Meituan. Check those terms before commercia
 Z-Image Turbo (Tongyi-MAI, Apache License 2.0, https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) is downloaded on
 request as the mflux-community 8-bit build (https://huggingface.co/mflux-community/z-image-turbo-mflux-q8,
 Apache License 2.0), pinned to one revision and checked file by file against its SHA-256.
+
+Ideogram 4.6 dev (Ideogram, Inc.) is governed by the **Ideogram Non-Commercial Model Agreement**, last updated
+December 9, 2026 (upstream model: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev; the Shuttrr
+`Ideogram-4.6-MLX-8bit` build is hosted at https://huggingface.co/SarthakRawool/Ideogram-4.6-MLX-8bit, which
+carries a copy of the agreement as `LICENSE`; the release also ships the reference-code licence
+`shutter/families/ideogram/vendor/IDEOGRAM4-LICENSE.md` for the Apache-2.0 code). The weights are not included in
+Shuttrr.app or this repository; they are downloaded or converted locally on request. Key terms:
+
+- **Non-commercial use** is permitted (including personal, research, testing/evaluation and non-production use by
+  charities); generating output to advertise or promote revenue-generating products, or training/fine-tuning/
+  distilling for commercial use, is not a non-commercial purpose.
+- **Commercial use** is allowed only while your combined Annual Revenue with all affiliates over the last 12
+  months is **under US$1,000,000**. If you use the model for an employer or client, their revenue counts too.
+  The agreement requires a written officer certification of revenue below the cap on request and terminates the
+  commercial grant 60 days after the month you exceed it unless a separate written agreement is signed.
+- **No Model Service or hosting/API for commercial use** without a separate written agreement from Ideogram
+  (offering the model or a derivative through an API, SDK, endpoint, hosting/marketplace, or white-label/resale).
+  Selling outputs yourself is allowed if customers do not receive the model or programmatic access to it.
+- **Redistribution** of the model or derivatives requires no-less-restrictive terms, a copy of the agreement, the
+  Ideogram attribution notice, notices on modified files, warranty/liability disclaimers and no claim of
+  endorsement; each recipient's commercial eligibility is based on their own revenue.
+- **Use restrictions (§4):** comply with applicable laws and trade compliance laws and the Ideogram Acceptable Use
+  Policy (https://ideogram.ai/legal/usage-policy); no military or surveillance use, no biometric processing, no
+  violation of third-party rights including publicity rights, no unlawful content, no privacy/data-protection
+  violations, and no high-risk automated decisions (finance, legal, employment, healthcare, housing, insurance,
+  social welfare and similar). The agreement text contains **no list of excluded territories/countries**; it
+  requires compliance with applicable laws including trade compliance. Read the full agreement before use, and
+  note it also covers what you may do with generated images.
+
+The release bundles a Qwen3-VL-8B-Instruct text encoder and Flux2 VAE as part of that model; consult their model
+cards and the agreement for their terms.
+
+Qwen-Image-2.1 (Alibaba Qwen, https://huggingface.co/Qwen/Qwen-Image-2.1) is downloaded on request as the
+mflux-community 4-bit MLX conversion (https://huggingface.co/mflux-community/qwen-image-2-1-mflux-q4) and is under
+the **Qwen Research License Agreement**, **non-commercial research and evaluation only**. Commercial use requires a
+separate licence from Qwen (model-business@notice.qwencloud.com). Sharing the weights or derivatives requires
+passing on the licence, marking changed files and keeping Qwen's attribution. Shuttrr asks the user to accept
+these terms before the first run.
 
 Qwen-Image-Edit-2511 (Alibaba Qwen, Apache License 2.0, https://huggingface.co/Qwen/Qwen-Image-Edit-2511) is
 downloaded on request as the mflux-community 6-bit build
