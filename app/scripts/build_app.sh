@@ -21,7 +21,13 @@ PKG_DIR="$APP_ROOT/Shutter"
 REPO_ROOT="$(cd "$APP_ROOT/.." && pwd)"
 BUILD_DIR="$APP_ROOT/build"
 APP="$BUILD_DIR/Shuttrr.app"
-VERSION="${SHUTTER_VERSION:-0.4.3}"
+# The version comes from the engine sources, so an app built by hand cannot drift from pyproject.toml and
+# shutter/__init__.py; SHUTTER_VERSION (set by scripts/release.sh) overrides it.
+VERSION="${SHUTTER_VERSION:-$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$REPO_ROOT/shutter/__init__.py")}"
+[[ -n "$VERSION" ]] || { echo "error: could not read __version__ from shutter/__init__.py" >&2; exit 1; }
+TOML_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/pyproject.toml" | head -1)"
+[[ "$TOML_VERSION" == "$VERSION" ]] \
+    || { echo "error: pyproject.toml says $TOML_VERSION, shutter/__init__.py says $VERSION" >&2; exit 1; }
 # The bundle id stays com.shutter.app for releases. Test builds may set another one so they keep their own settings
 # (and may then point Sparkle at a local feed, see Updater.swift).
 BUNDLE_ID="${SHUTTER_BUNDLE_ID:-com.shutter.app}"

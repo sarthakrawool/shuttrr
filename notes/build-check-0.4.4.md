@@ -1,5 +1,15 @@
 # 0.4.4 build check — what `scripts/release.sh` needs, and why nothing was built
 
+> **Superseded for the current state (2026-12-14, later the same day):** `scripts/release.sh` was made runnable on
+> branch `shuttrr-0.4.4-prep`. `swift package resolve` did fetch Sparkle 2.10.1, so
+> `app/Shutter/.build/artifacts/sparkle/Sparkle/bin/sign_update` now exists (it is gitignored build output), and the
+> script resolves it automatically, accepts an exported key via `SPARKLE_ED_KEY_FILE`/`SPARKLE_ED_KEY_SECRET`, and
+> refuses to sign when no key is present. The one remaining human input is the Sparkle EdDSA private key itself: it
+> is **not** in this Mac's login Keychain (`security find-generic-password -s https://sparkle-project.org -a
+> shuttrr` finds nothing), so no update
+> can be signed here. Current status, evidence and the exact publish commands: `RELEASE-PREFLIGHT.md` at the repo
+> root. The text below records the original, read-only check.
+
 Date: 2026-12-14. `scripts/release.sh` was **read only**. It was not run, with or without
 `--publish`, nothing was signed, no app was built or installed. No dependency was installed.
 

@@ -613,6 +613,10 @@ def test_big_mac_or_image_or_size_keeps_the_full_plan():
 
 def test_adapter_load_estimate_is_sized_for_480p_on_a_small_mac(monkeypatch):
     ad = L.LongCatAvatarAdapter("lc", Path("/nonexistent"))
+    # Without a run context the rung budget comes from this Mac's *current* free memory, not from the
+    # monkeypatched total, so a busy machine (e.g. ~35 GB free on a 64 GB Mac) stepped the big plan down to a
+    # smaller rung than the small plan and failed this assertion. Pin the room the two plans are judged against.
+    monkeypatch.setattr(ad, "budget_for", lambda *args, **kwargs: 48 * GB)
     monkeypatch.setattr(L, "_total_memory", lambda: 64 * GB)
     big = ad.estimate(_load_req())
     monkeypatch.setattr(L, "_total_memory", lambda: 32 * GB)
