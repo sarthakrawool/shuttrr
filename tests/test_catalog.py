@@ -622,3 +622,72 @@ def test_ltx25_row_uses_the_measured_device_runs():
     for g in (16, 24):
         f = cat.classify_fit(mid, g * GB)
         assert f["level"] == "no_fit" and f["reason"] == f"Needs a Mac with 32 GB or more. This Mac has {g} GB."
+
+
+# ---------------------------------------------------------------- Ideogram 4.6 MLX: local build and licence
+
+
+def test_ideogram_row_is_local_only_with_click_through_licence(cfg, monkeypatch):
+    from shutter.core.registry import BUILTIN_FAMILIES
+
+    # this Mac has a local build in ~/.shutter/models: keep the catalogue test independent of it
+    monkeypatch.setattr(cat, "find_on_disk", lambda *a, **k: None)
+    mid = "ideogram-4.6-8bit"
+    e = cat.CATALOG[mid]
+    assert e["adapter"] == "ideogram4mlx" and e["kind"] == "image" and e["task"] == "t2i"
+    assert BUILTIN_FAMILIES["ideogram4mlx"].endswith(":Ideogram4MLXAdapter")
+    assert e["local_only"] and e["coming_soon"] and e["no_rungs"]
+    assert (e["min_memory_gb"], e["min_total_gb"]) == (24, 24)
+    assert e["size_gb"] == 23.44
+    assert e["repo"] == "SarthakRawool/Ideogram-4.6-MLX-8bit" and e["folder"] == "Ideogram-4.6-MLX-8bit"
+    assert e["image_default_size"] == (2048, 1536) and e["image_default_steps"] == 12
+    assert cat.default_request_any(mid, 64 * GB) == (2048, 1536, 1)
+    assert cat.default_steps(mid, 64 * GB) == 12
+    assert cat.preset_for(mid, 16 * GB)["notes"] == []      # only resident is enabled, so no streaming note
+    assert e["licence"]["name"] == "Ideogram Non-Commercial Model Agreement"
+    assert "click_through" not in e["licence"]             # asks for acceptance before the first run
+    assert "non-commercial" in e["licence_note"]
+    assert not cat.licence_accepted(cfg, mid)
+    row = next(r for r in cat.catalog_rows(cfg) if r["id"] == mid)
+    assert row["coming_soon"] and not row["installed"] and not row["available"]
+    assert row["licence_accepted"] is False
+    cat.accept_licence(cfg, mid)
+    assert cat.licence_accepted(cfg, mid)
+    assert next(r for r in cat.catalog_rows(cfg) if r["id"] == mid)["licence_accepted"] is True
+    with pytest.raises(cat.DownloadError, match="has no download yet"):
+        cat.download(mid, cfg, fetch=lambda *_: pytest.fail("local-only model must not fetch"))
+
+
+def test_ideogram_measured_run_is_recorded_without_claiming_whole_process_peak(monkeypatch):
+    mid = "ideogram-4.6-8bit"
+    e = cat.CATALOG[mid]
+    run = next(c for c in e["checked_on"] if c["size"] == "1280x704")
+    assert (run["mac"], run["memory_gb"], run["chip"], run["gpu_cores"]) == \
+        ("Mac Studio M5 Max (Mac17,14)", 64, "Apple M5 Max", 40)
+    assert run["mlx"] == "0.32.5" and run["steps"] == 12 and run["frames"] == 1 and run["identical"] is True
+    assert run["mlx_peaks_gb"] == {"resident": 18.418} and run["seconds"] == {"resident": 55.34}
+    assert "peaks_gb" not in run
+    monkeypatch.setattr(cat, "chip_info", lambda: {"name": "Apple M5 Max", "gpu_cores": 40, "tier": "max"})
+    t = cat.expected_time(mid, 64 * GB, h=1280, w=704)
+    assert t["measured"] is True and t["seconds"] == 55
+    # fit stays an estimate at the default size: an MLX peak alone is not a whole-process peak
+    fit = cat.classify_fit(mid, 64 * GB)
+    assert fit["measured"] is False and fit["level"] == "barely"
+    assert "estimate" in cat.memory_line(mid, 64 * GB)
+    assert cat.makes_line(mid, 64 * GB) == "Makes 1536x2048 images, about 3 min each on this Mac (estimate)"
+
+
+def test_ideogram_image_estimates_use_its_adapter():
+    from shutter.adapters.ideogram4mlx import Ideogram4MLXAdapter
+    from shutter.types import JobRequest
+
+    mid = "ideogram-4.6-8bit"
+    est = cat._image_estimates(mid, 2048, 1536)
+    a = Ideogram4MLXAdapter(mid, Path("/nonexistent"), {})
+    want = a.rung_estimates(JobRequest(model=mid, prompt="x", width=1536, height=2048))
+    assert est == {r: int(v.peak) for r, v in want.items()}
+    assert est["resident"] > est["stream_tight"]
+    # 16 GB is below the model's floor; 24 GB passes the floor but the default portrait does not fit resident
+    f16 = cat.classify_fit(mid, 16 * GB)
+    assert f16["level"] == "no_fit" and f16["reason"] == "Needs a Mac with 24 GB or more. This Mac has 16 GB."
+    assert cat.classify_fit(mid, 24 * GB)["level"] == "no_fit"

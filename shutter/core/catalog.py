@@ -362,6 +362,13 @@ def _image_estimates(model_id: str, h: int, w: int) -> dict[str, int]:
         req = JobRequest(model=model_id, params={"input_size": f"{h // f}x{w // f}", "upscale_factor": f})
         ests = KandinskyISRAdapter(model_id, Path("/nonexistent"), {}).rung_estimates(req)
         return {r: int(ests[r].peak) for r in M.RUNG_IDS}
+    if CATALOG[model_id].get("adapter") == "ideogram4mlx":
+        from shutter.adapters.ideogram4mlx import Ideogram4MLXAdapter
+        from shutter.core import modes as M
+        from shutter.types import JobRequest
+        a = Ideogram4MLXAdapter(model_id, Path("/nonexistent"), {})
+        ests = a.rung_estimates(JobRequest(model=model_id, prompt="x", width=w, height=h))
+        return {r: int(ests[r].peak) for r in M.RUNG_IDS}
     from shutter.adapters.h3image import H3ImageAdapter
     from shutter.adapters.zimage import ZImageAdapter
     from shutter.types import JobRequest
@@ -979,6 +986,68 @@ CATALOG["qwen-image-2.1-q4"] = {
                     "licence from Qwen.",
     "sample": {"prompt": "A puffin standing on a sea cliff at golden hour, soft coastal light", "width": 1024,
                "height": 1024, "steps": 40, "seed": 42},
+}
+
+# Ideogram 4.6 dev (text to image and reference/identity edits; shutter/adapters/ideogram4mlx.py, family in
+# shutter/families/ideogram4mlx). The 8-bit MLX build is made on this Mac and stays local (local_only): no download
+# flow yet; register its folder in config.json. Licence: Ideogram Non-Commercial Model Agreement (last updated
+# December 9, 2026) — click-through, like Qwen-Image-2.1. See THIRD_PARTY_NOTICES.md and the family NOTICE.md.
+IDEOGRAM_LICENCE = {
+    "name": "Ideogram Non-Commercial Model Agreement",
+    "url": "https://huggingface.co/SarthakRawool/Ideogram-4.6-MLX-8bit/blob/main/LICENSE",
+    "points": [
+        "Non-commercial use is allowed (personal, research, testing/evaluation and non-production use by charities). "
+        "Commercial use is allowed only while your combined annual revenue with all affiliates is under "
+        "US$1,000,000; if you use it for an employer or client, their revenue counts too. Ideogram can ask for a "
+        "written officer certification of revenue and ends the commercial grant 60 days after the month you exceed "
+        "the cap unless you sign a separate agreement with Ideogram.",
+        "No commercial API, hosting or model service: offering the model or a derivative through an API, SDK, "
+        "endpoint, hosting/marketplace or white-label/resale needs a separate written agreement from Ideogram. "
+        "Selling the pictures you make is allowed if customers do not receive the model or programmatic access to it.",
+        "If you share the model or derivatives, pass on these or stricter terms, include a copy of this agreement "
+        "and Ideogram's attribution, mark changed files and make no endorsement claim; each recipient's commercial "
+        "eligibility is based on their own revenue.",
+        "Comply with applicable laws, trade-compliance rules and the Ideogram Acceptable Use Policy "
+        "(https://ideogram.ai/legal/usage-policy): no military or surveillance use, no biometric processing, no "
+        "violation of third-party or publicity rights, no unlawful content, no privacy or data-protection "
+        "violations, and no high-risk automated decisions (finance, legal, employment, healthcare, housing, "
+        "insurance, social welfare and similar).",
+        "The agreement has no list of excluded territories; it requires compliance with applicable laws including "
+        "trade compliance. Read the full agreement before use; it also covers what you may do with generated "
+        "pictures.",
+    ],
+}
+_IDEOGRAM_STUDIO = {"date": "2026-12-15", "mac": "Mac Studio M5 Max (Mac17,14)", "memory_gb": 64, "mlx": "0.32.5",
+                    "chip": "Apple M5 Max", "gpu_cores": 40, "frames": 1, "steps": 12, "identical": True}
+# 704x1280 (width x height) with two reference pictures, seed 1234, 12 steps, resident step: 55.34 s and an 18.418 GiB
+# MLX peak (mx.get_peak_memory(), docs/IDEOGRAM4MLX.md §9.2). Only the MLX peak was recorded, so peaks_gb (whole
+# process) is left out and the catalogue fit stays an estimate; only resident is enabled in this build (no_rungs).
+IDEOGRAM_CHECKED: list[dict[str, Any]] = [
+    dict(_IDEOGRAM_STUDIO, size="1280x704", seconds={"resident": 55.34}, mlx_peaks_gb={"resident": 18.418},
+         note="704x1280 with 2 reference pictures; resident memory step; MLX peak 18.418 GiB (mx.get_peak_memory())"),
+]
+CATALOG["ideogram-4.6-8bit"] = {
+    "name": "Ideogram 4.6",
+    "summary": "Pictures from a prompt, and reference edits with up to 8 pictures: keep a person, product or style "
+               "from the pictures you give it. 12 steps, 8-bit MLX.",
+    "kind": "image", "adapter": "ideogram4mlx", "family": "ideogram4mlx", "variant": "ideogram-4.6-dev",
+    "task": "t2i",
+    "repo": "SarthakRawool/Ideogram-4.6-MLX-8bit", "folder": "Ideogram-4.6-MLX-8bit",
+    "local_only": True, "coming_soon": True,
+    # 25,168,068,868 B: 23.44 GiB (~25.2 GB decimal) for the four loaded parts
+    "size_gb": 23.44, "min_memory_gb": 24, "min_total_gb": 24,
+    "needs": ["mlx>=0.31", "Pillow"],
+    "check_files": ["ideogram4mlx.json", "transformer", "text_encoder", "vae", "tokenizer/tokenizer.json"],
+    "checked_on": IDEOGRAM_CHECKED,
+    "no_rungs": True,
+    # (height, width): 2048x1536 = the 1536x2048 portrait default (width x height) in request_options
+    "image_default_size": (2048, 1536), "image_default_steps": 12,
+    "licence": IDEOGRAM_LICENCE,
+    "licence_note": "Ideogram Non-Commercial Model Agreement: non-commercial use is allowed; commercial use only "
+                    "while you and your affiliates earn under US$1,000,000 a year; no commercial API or hosting "
+                    "without a separate written agreement from Ideogram.",
+    "sample": {"prompt": "A coastal lighthouse at dusk, soft sea mist, warm window light", "width": 1536,
+               "height": 2048, "steps": 12, "seed": 42},
 }
 
 
