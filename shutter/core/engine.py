@@ -1465,7 +1465,7 @@ class Engine:
                    if self._is_needed(e["key"], keys, prefix))
         need = max(0, int(est.peak) - warm)
         # On borderline jobs reclaim idle weights before swap starts. Never relax the watchdog.
-        if getattr(adapter, "family", "") in {"h3-image", "kromoss", "fish-drama3", "kandinsky-vsr"}:
+        if getattr(adapter, "family", "") in {"fasth3", "h3-image", "kromoss", "fish-drama3", "kandinsky-vsr"}:
             sample = self.probe.sample()
             idle = sum(int(e["size_bytes"]) for e in self.pool.stats()["entries"]
                        if not self._is_needed(e["key"], keys, prefix))
