@@ -85,7 +85,7 @@ class OptionsError(ValueError):
 
 #: image adapters; H3-Image always runs its own 6 steps without guidance and has no LoRA support yet.
 #: Ideogram 4.6 is a reference/identity editor too; its magic prompt stays off by default.
-IMAGE_ADAPTERS = ("z-image", "h3-image", "qwen-image-21", "ideogram", "ideogram4mlx")
+IMAGE_ADAPTERS = ("z-image", "krea2", "kromoss", "h3-image", "qwen-image-21", "ideogram", "ideogram4mlx")
 FIXED_STEP_IMAGE = {"h3-image": 6}
 
 
@@ -97,6 +97,11 @@ def _image_mac(model_id: str, total: int, adapter: str = "z-image") -> dict[str,
     if adapter in ("ideogram", "ideogram4mlx"):
         # 3:4 poster at the size this port was asked for; 12 CFG-free steps (V4_6_TURBO_12).
         return {"width": 1536, "height": 2048, "steps": 12, "guidance": 0.0}
+    if adapter in ("krea2", "kromoss"):
+        # Krea 2 Turbo / Kromoss: 8-step guidance-distilled; sizes come from the model's own options.
+        e = cat.CATALOG.get(model_id) or {}
+        dh, dw = e.get("image_default_size") or (1024, 1024)
+        return {"width": int(dw), "height": int(dh), "steps": int(e.get("image_default_steps", 8)), "guidance": 0.0}
     e = cat.CATALOG.get(model_id) or {}
     h, w = e.get("image_default_size") or (1024, 1024)
     if adapter == "qwen-image-21":
@@ -131,7 +136,7 @@ def _image_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int)
             "limits": image_limits(adapter),
             "styles": ([] if adapter == "qwen-image-21" or ideogram_like
                        else [{"id": k, "label": v["label"]} for k, v in IMAGE_STYLES.items()]),
-            "lora": adapter == "z-image",
+            "lora": adapter in ("z-image", "krea2", "kromoss"),
             # reference pictures the model reads (<Picture 1>, ...): Ideogram edits 1-8; Qwen-Image-2.1 up to 10;
             # H3-Image composes up to 3; 0 = text to image only
             "references": (10 if adapter == "qwen-image-21" else 8 if ideogram_like
@@ -141,6 +146,13 @@ def _image_options(cfg: Config, model_id: str, spec: dict[str, Any], total: int)
             # options say texture_fix false; text to image only
             "texture_fix": spec.get("adapter") == "h3-image",
             "texture_fix_default": spec.get("adapter") == "h3-image" and _truthy_opt(opts.get("texture_fix", True)),
+            # Krea 2 Turbo / Kromoss: the recommended realism LoRA switch. On = the sheet sends no loras and the
+            # model's default_loras apply; off = the sheet sends params.loras [], which skips the defaults (an
+            # explicit params.loras from the caller always wins). On unless the model's options say realism_lora
+            # false or configure no default_loras at all.
+            "realism_lora": adapter in ("krea2", "kromoss"),
+            "realism_lora_default": adapter in ("krea2", "kromoss") and bool(opts.get("default_loras"))
+                                    and _truthy_opt(opts.get("realism_lora", True)),
             # H3-Image: the picture decoder (Smooth VAE, recommended, or the original); PUT /v1/models/<id>/vae
             "vae": _vae_rows(cfg, model_id, opts),
             "estimate": estimate(cfg, model_id, defaults, total_bytes=total, _defaults=defaults)}
@@ -192,8 +204,10 @@ def _image_estimate(cfg: Config, model_id: str, body: dict[str, Any], total: int
     peak, fit = cat.request_peak(model_id, total, h, w, 1, False) if model_id in cat.CATALOG else (0, None)
     warnings = []
     if float(v.get("guidance") or 0) > 1:
-        warnings.append("Guidance above 1 runs the model twice per step (about twice as long). Z-Image Turbo is "
-                        "made to run without it.")
+        warnings.append("Guidance above 1 runs the model twice per step (about twice as long). "
+                        + ("Kromoss is made to run without it." if spec.get("adapter") == "kromoss"
+                           else "Krea 2 Turbo is made to run without it." if spec.get("adapter") == "krea2"
+                           else "Z-Image Turbo is made to run without it."))
     return {"seconds": t["seconds"], "label": t["label"], "measured": t["measured"], "basis": t["basis"],
             "peak_bytes": int(peak or 0), "fit": fit or {"level": "unknown", "reason": ""},
             "warnings": warnings, "issues": issues}
@@ -567,7 +581,7 @@ def _qwen_edit_options(cfg: Config, model_id: str, spec: dict[str, Any]) -> dict
     return {"model": model_id, "kind": "image", "editable": False, "defaults": {}, "mac_defaults": {},
             "user_defaults": {}, "sizes": [], "limits": dict(LIMITS_IMAGE, count_max=4), "styles": [],
             "lora": True, "references": 3, "references_required": True, "texture_fix": False,
-            "texture_fix_default": False, "vae": None,
+            "texture_fix_default": False, "realism_lora": False, "realism_lora_default": False, "vae": None,
             # portrait preset (adapter param preset): skin LoRA + preserve_face full; both can be changed
             "portrait": True,
             "portrait_default": str(opts.get("default_preset") or "none").lower() == "portrait",

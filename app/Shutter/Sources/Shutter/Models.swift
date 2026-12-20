@@ -1214,6 +1214,10 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     /// MiniMax-H3-Image: the "Cleaner texture" switch is offered, and whether it starts on (recommended).
     var textureFix: Bool = false
     var textureFixDefault: Bool = false
+    /// Krea 2 Turbo / Kromoss: the recommended realism LoRA switch is offered, and whether it starts on. On = the
+    /// request sends no loras and the model's default_loras apply; off = the request sends an empty loras list.
+    var realismLora: Bool = false
+    var realismLoraDefault: Bool = false
     /// The clips carry a sound track (MAGI-2).
     var audio: Bool = false
     /// The model always makes this many frames (MAGI-2: 125, a 10 s clip): no frames or duration field.
@@ -1266,6 +1270,7 @@ struct RequestOptions: Decodable, Equatable, Sendable {
              decodeChoices = "decode_choices", attentionChoices = "attention_choices",
              precisionChoices = "precision_choices"
         case model, kind, styles, lora, references, editable, textureFix = "texture_fix", textureFixDefault = "texture_fix_default", defaults, macDefaults = "mac_defaults", userDefaults = "user_defaults"
+        case realismLora = "realism_lora", realismLoraDefault = "realism_lora_default"
         case sizes, limits, estimate, vae, downloadStarted = "download_started"
         case recommendedMode = "recommended_mode"
         case referencesRequired = "references_required", portrait, portraitDefault = "portrait_default"
@@ -1288,6 +1293,8 @@ struct RequestOptions: Decodable, Equatable, Sendable {
         references = c.value(.references, 0)
         textureFix = c.value(.textureFix, false)
         textureFixDefault = c.value(.textureFixDefault, false)
+        realismLora = c.value(.realismLora, false)
+        realismLoraDefault = c.value(.realismLoraDefault, false)
         audio = c.value(.audio, false)
         fixedFrames = c.optionalInt(.fixedFrames)
         clipSeconds = c.optional(.clipSeconds)

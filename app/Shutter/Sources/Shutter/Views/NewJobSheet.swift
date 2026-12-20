@@ -37,6 +37,8 @@ struct NewJobSheet: View {
     /// Reference pictures for models that read them (MiniMax-H3-Image), referred to as <Picture 1>, <Picture 2>, …
     @ViewState private var refPaths: [String] = ["", "", ""]
     @ViewState private var cleanTexture = true
+    /// Krea 2 Turbo / Kromoss: the realism LoRA the model ships with (recommended on; off sends loras []).
+    @ViewState private var realismLora = true
     /// FastH3 face fix: on (recommended, 1 step) / strong (2 steps) / off.
     @ViewState private var faceFixOn = true
     @ViewState private var faceFixStrong = false
@@ -345,6 +347,18 @@ struct NewJobSheet: View {
                     Text(referencePaths.isEmpty
                          ? "Smoother skin, fur and stone without losing detail. Turn off for the model's plain look."
                          : "Not used when you add reference pictures.")
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if options?.realismLora == true {
+                VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                    Toggle("Recommended realism (LoRA)", isOn: $realismLora)
+                        .help("Adds the realism LoRA this model was made with, so skin, light and texture read like a photo.")
+                    Text(realismLora
+                         ? "On for photos. Turn off for the model's plain look, or set your own Style LoRA."
+                         : "The realism LoRA is off: the model's plain look.")
                         .font(Theme.Fonts.meta)
                         .foregroundStyle(Theme.Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -788,6 +802,7 @@ struct NewJobSheet: View {
         if showsMemoryStep && mode != recommendedModeValue { return false }
         if let o = options {
             if o.textureFix && cleanTexture != o.textureFixDefault { return false }
+            if o.realismLora && realismLora != o.realismLoraDefault { return false }
             if o.faceFix && (faceFixOn != (o.faceFixDefault != "off") || faceFixStrong != (o.faceFixDefault == "strong")) {
                 return false
             }
@@ -805,6 +820,7 @@ struct NewJobSheet: View {
         if let o = options {
             draft = RequestDraft(o.defaults, image: o.isImage)
             cleanTexture = o.textureFixDefault
+            realismLora = o.realismLoraDefault
             faceFixOn = o.faceFixDefault != "off"
             faceFixStrong = o.faceFixDefault == "strong"
             preserveFace = portrait ? o.portraitPreserveFace : o.preserveFaceDefault
@@ -945,6 +961,7 @@ struct NewJobSheet: View {
         if !modeTouched, !loaded.recommendedMode.isEmpty { mode = loaded.recommendedMode }
         draft = RequestDraft(loaded.defaults, options: loaded)
         cleanTexture = loaded.textureFixDefault
+        realismLora = loaded.realismLoraDefault
         faceFixOn = loaded.faceFixDefault != "off"
         faceFixStrong = loaded.faceFixDefault == "strong"
         portrait = loaded.portraitDefault
@@ -1105,6 +1122,9 @@ struct NewJobSheet: View {
             if !loraPath.isEmpty && loraStrength != 0 {
                 params["loras"] = .array([.object(["path": .string((loraPath as NSString).expandingTildeInPath),
                                                    "strength": .number(loraStrength)])])
+            } else if options?.realismLora == true && !realismLora {
+                // realism off: an empty list means "no LoRA" and wins over the model's default_loras
+                params["loras"] = .array([])
             }
             if editable {
                 let v = draft.values
