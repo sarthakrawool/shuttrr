@@ -95,8 +95,17 @@ def stage_needs(width: int, height: int, prompt: str, reference_tokens: int = 0)
                         carried=96 * 1024 * 1024)
 
 
-def _check_output_size(width: int, height: int) -> None:
-    if width % 16 or height % 16:
+def _crop_to_request(image, size):
+    width, height = size
+    w, h = _image_width_height(image)
+    if w < width or h < height:
+        raise ValueError("Ideogram returned a smaller canvas than requested")
+    x, y = (w - width) // 2, (h - height) // 2
+    return image[y:y + height, x:x + width]
+
+
+def _check_output_size(width: int, height: int, *, aligned: bool = True) -> None:
+    if aligned and (width % 16 or height % 16):
         raise ValueError(f"Ideogram 4.6 draws on a 16 px grid: {width}x{height} is not a multiple of 16")
     for side in (width, height):
         if not 256 <= side <= 8192:
@@ -295,6 +304,12 @@ class Ideogram4MLXAdapter(Adapter):
         original: Optional[tuple[int, int]] = None
         if width is not None and height is not None:
             width, height = int(width), int(height)
+            _check_output_size(width, height, aligned=False)
+            if width % 16 or height % 16:
+                # Pad the generation canvas and crop at most 15 pixels per axis, never stretch.
+                original = (width, height)
+                width, height = (width + 15) // 16 * 16, (height + 15) // 16 * 16
+                notes.append(f"Ideogram canvas {width}x{height}, center cropped to {original[0]}x{original[1]}")
             _check_output_size(width, height)
         elif refs:
             original = _reference_size(refs[0])
@@ -572,6 +587,8 @@ class Ideogram4MLXAdapter(Adapter):
         ctx.report(1.0, "done")
         seeds = s.seeds
         outputs: list[str] = []
+        if s.original_size and not s.size_from_reference:
+            images_out = [_crop_to_request(im, s.original_size) for im in images_out]
         for i, image in enumerate(images_out):
             p = self.image_path(out_path, seeds, i)
             p.write_bytes(png_bytes(image))

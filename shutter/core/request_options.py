@@ -62,7 +62,9 @@ IDEOGRAM_SIZES = [
 def image_limits(adapter: Optional[str]) -> dict[str, Any]:
     if adapter == "qwen-image-21":
         return LIMITS_QWEN21
-    if adapter in ("ideogram", "ideogram4mlx"):
+    if adapter == "ideogram4mlx":
+        return dict(LIMITS_IDEOGRAM, size_multiple=1)
+    if adapter == "ideogram":
         return LIMITS_IDEOGRAM
     return LIMITS_H3IMAGE if adapter == "h3-image" else LIMITS_IMAGE
 #: style presets for image models: words added around the prompt (named for the look, never a studio)
@@ -269,7 +271,7 @@ def _ideogram4mlx_estimate(cfg: Config, model_id: str, body: dict[str, Any], tot
                         if k in ("width", "height", "steps", "guidance")}}
     count = int((body or {}).get("count") or 1)
     h, w, steps = int(v["height"]), int(v["width"]), int(v["steps"])
-    issues = _image_issues(v, LIMITS_IDEOGRAM)
+    issues = _image_issues(v, image_limits("ideogram4mlx"))
     if not 1 <= count <= MAX_COUNT:
         issues.append({"field": "count", "message": f"Count should be between 1 and {MAX_COUNT}.",
                        "fix": min(MAX_COUNT, max(1, count))})
