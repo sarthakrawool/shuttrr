@@ -847,6 +847,141 @@ class Engine:
         """End every request now, stuck ones included; none of them runs again (shutter/core/force_stop.py)."""
         return _force_stop.force_stop_all(self, self.force_stop_grace_s)
 
+    @staticmethod
+    def _job_output_paths(job: Job) -> list[str]:
+        """The generated output file paths recorded on a finished job, in order (output, outputs,
+        legacy keys; request.output only when the job finished)."""
+        result = job.result if isinstance(job.result, dict) else {}
+        raw: list[str] = []
+
+        def add(v: Any) -> None:
+            if isinstance(v, str) and v.strip():
+                raw.append(v)
+
+        add(result.get("output"))
+        outs = result.get("outputs")
+        if isinstance(outs, (list, tuple, set)):
+            for v in outs:
+                add(v)
+        for key in ("output_path", "path"):
+            add(result.get(key))
+        if not raw and job.state == JobState.DONE and job.request.output:
+            add(job.request.output)
+        seen: set[str] = set()
+        out: list[str] = []
+        for p in raw:
+            key = os.path.realpath(os.path.expanduser(p))
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
+        return out
+
+    def _delete_job_output_files(self, jobs: list[Job]) -> tuple[list[str], list[str], list[str]]:
+        """Delete only the generated output files recorded on `jobs` that resolve inside the
+        configured Shuttrr output directory. Never deletes paths outside that base (including
+        symlinks that resolve outside it), inputs, model/work/cache/config files, or directories.
+        Missing files inside the base are reported separately and never raise. Returns
+        (deleted, missing, skipped)."""
+        deleted: list[str] = []
+        missing: list[str] = []
+        skipped: list[str] = []
+        seen: set[str] = set()
+        output_base = Path(self.config.output_dir or os.path.join(self.config.home, "outputs")).expanduser().resolve()
+        models_root = Path(str(
+            self.config.extra.get("models_dir") or os.path.join(self.config.home, "models"))).expanduser().resolve()
+        protected_roots = [
+            models_root,
+            Path(self.config.work_dir).expanduser().resolve(),
+            Path(self.config.cache_dir).expanduser().resolve(),
+        ]
+        protected_files = {
+            Path(self.config.db_path).expanduser().resolve(),
+            Path(self.config.path).expanduser().resolve(),
+        }
+
+        def is_protected(real: Path) -> bool:
+            if real in protected_files:
+                return True
+            return any(real == root or real.is_relative_to(root) for root in protected_roots)
+
+        for job in jobs:
+            inputs = {
+                Path(v).expanduser().resolve()
+                for v in (job.request.inputs or {}).values()
+                if isinstance(v, str) and v.strip()
+            }
+            for raw in self._job_output_paths(job):
+                path = Path(os.path.expanduser(raw))
+                try:
+                    target = path.resolve()
+                except (OSError, RuntimeError):
+                    skipped.append(str(path))
+                    continue
+                if target in seen:
+                    continue
+                seen.add(target)
+                if target == output_base or not target.is_relative_to(output_base) or is_protected(target) \
+                        or target in inputs:
+                    skipped.append(str(path))
+                    continue
+                if not target.exists():
+                    missing.append(str(path))
+                    continue
+                if not target.is_file():          # directories, sockets, ... are never removed
+                    skipped.append(str(path))
+                    continue
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    missing.append(str(path))
+                except OSError:
+                    skipped.append(str(path))
+                else:
+                    deleted.append(str(path))
+        return deleted, missing, skipped
+
+    def delete_history(self, ids: Optional[Iterable[str]] = None, all_finished: bool = False) -> dict[str, Any]:
+        """Delete request-history entries (only rows in a terminal state: done, failed, cancelled)
+        together with their generated output files on disk. `all_finished=True` clears every
+        finished entry; otherwise only the given ids. Queued, waiting and running requests are
+        never deleted. Only regular files recorded as the deleted jobs' outputs that resolve
+        inside the configured output directory are removed; files outside that base, symlinks
+        resolving outside it, model files, work/cache/config files, inputs and directories are
+        never touched. Missing files inside the base are reported gracefully. Returns
+        {"deleted": [ids], "skipped": [{"id", "reason"}], "deleted_files": [paths],
+        "missing_files": [paths], "skipped_files": [paths]}."""
+        wanted: list[str] = []
+        if not all_finished:
+            wanted = list(dict.fromkeys(str(i) for i in (ids or []) if str(i)))
+            if not wanted:
+                return {"deleted": [], "skipped": [], "deleted_files": [], "missing_files": [], "skipped_files": []}
+        with self._lock:
+            running_id = self._running.id if self._running is not None else None
+        skipped: list[dict[str, str]] = []
+        if all_finished:
+            removed = self.store.delete_terminal_jobs()
+        else:
+            eligible: list[str] = []
+            for jid in wanted:
+                job = self.store.get(jid)
+                if job is None:
+                    skipped.append({"id": jid, "reason": "not_found"})
+                elif jid == running_id or job.state not in TERMINAL_STATES:
+                    skipped.append({"id": jid, "reason": "not_finished"})
+                else:
+                    eligible.append(jid)
+            removed = self.store.delete_terminal_jobs(eligible)
+        deleted = [job.id for job in removed]
+        if deleted:
+            self.joblog.forget(deleted)
+            with self._lock:
+                for jid in deleted:
+                    self._leases.pop(jid, None)
+                    self._wait_reasons.pop(jid, None)
+        deleted_files, missing_files, skipped_files = self._delete_job_output_files(removed)
+        return {"deleted": deleted, "skipped": skipped, "deleted_files": deleted_files,
+                "missing_files": missing_files, "skipped_files": skipped_files}
+
     def restart_process(self) -> None:  # pragma: no cover - replaces the process
         _force_stop.restart_process(self)
 

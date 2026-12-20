@@ -426,6 +426,32 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
             return _err(404, f"no job {request.path_params['job_id']}")
         return JSONResponse(_job_json(job))
 
+    async def delete_history(request: Request) -> Response:
+        body = await request.body()
+        try:
+            data = json.loads(body) if body.strip() else None
+        except (ValueError, UnicodeDecodeError):
+            return _err(400, "body must be JSON")
+        if not isinstance(data, dict):
+            return _err(400, 'body must be {"all": true} or {"ids": ["<request id>", ...]}')
+        extra = set(data) - {"all", "ids"}
+        if extra:
+            return _err(400, f"unexpected field: {sorted(extra)[0]} (send either all or ids)")
+        if ("all" in data) == ("ids" in data):
+            return _err(400, 'send either {"all": true} or {"ids": ["<request id>", ...]}')
+        if "all" in data:
+            if data["all"] is not True:
+                return _err(400, '"all" must be true')
+            ids = None
+            all_finished = True
+        else:
+            ids = data["ids"]
+            if not isinstance(ids, list) or not ids or not all(isinstance(x, str) and x.strip() for x in ids):
+                return _err(400, '"ids" must be a non-empty list of request ids')
+            all_finished = False
+        res = await asyncio.to_thread(engine.delete_history, ids, all_finished)
+        return JSONResponse(res)
+
     async def pause(request: Request) -> Response:
         engine.pause()
         return JSONResponse({"paused": True})
@@ -880,6 +906,7 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         Route("/v1/telemetry/app-crash", post_app_crash, methods=["POST"]),
         Route("/v1/jobs", list_jobs, methods=["GET"]),
         Route("/v1/jobs", submit, methods=["POST"]),
+        Route("/v1/jobs/history", delete_history, methods=["DELETE"]),
         Route("/v1/jobs/{job_id}", get_job, methods=["GET"]),
         Route("/v1/jobs/{job_id}", cancel_job, methods=["DELETE"]),
         Route("/v1/jobs/{job_id}", patch_job, methods=["PATCH"]),

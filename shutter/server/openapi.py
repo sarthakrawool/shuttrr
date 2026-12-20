@@ -156,6 +156,31 @@ PATHS: dict[str, dict[str, Any]] = {
                                                                          "200": _json(_ref("Job"), "Replay")},
                     params=[WAIT, _p("Idempotency-Key", "header", "Any unique string per intended request.")],
                     body=_body(_ref("JobRequest")), tags=("requests",))},
+    "/v1/jobs/history": {"delete": _op(
+        "Delete request history",
+        "Delete finished requests from the request history and their generated output files: {\"all\": true} "
+        "clears every done, failed and cancelled request; {\"ids\": [\"<id>\", ...]} deletes only those finished "
+        "requests. Running, waiting and queued requests are never deleted. Recorded output file(s) of deleted "
+        "requests are removed from disk only when they resolve inside the configured output directory; paths "
+        "outside it (and symlinks resolving outside), model/work/cache/config files and inputs are never touched. "
+        "Missing files inside the base are reported as missing and do not fail the deletion. Returns the deleted "
+        "ids, skipped ids, and deleted/missing/skipped file paths.",
+        {"200": _json({"type": "object", "properties": {
+            "deleted": {"type": "array", "items": {"type": "string"}},
+            "skipped": {"type": "array", "items": {"type": "object", "properties": {
+                "id": {"type": "string"},
+                "reason": {"type": "string", "enum": ["not_found", "not_finished"]}}}},
+            "deleted_files": {"type": "array", "items": {"type": "string"}},
+            "missing_files": {"type": "array", "items": {"type": "string"}},
+            "skipped_files": {"type": "array", "items": {"type": "string"}}
+        }})},
+        body=_body({"type": "object", "properties": {
+            "all": {"type": "boolean", "enum": [True],
+                    "description": "true clears every finished request from the history."},
+            "ids": {"type": "array", "items": {"type": "string"},
+                    "description": "Only delete these finished request ids."}},
+            "oneOf": [{"required": ["all"]}, {"required": ["ids"]}]}),
+        tags=("requests",))},
     "/v1/jobs/{job_id}": {
         "get": _op("Get request", "One request: state, progress 0..1, stage, eta_s, message, result.output. "
                    "?wait=<s> long-polls until it ends. Polling also renews a client lease. 404 here falls "

@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Iterable, Optional
 
-from shutter.types import Event, Job, JobState
+from shutter.types import TERMINAL_STATES, Event, Job, JobState
 
 __all__ = ["JobStore", "EventBus", "Subscription"]
 
@@ -176,6 +176,59 @@ class JobStore:
         with self._lock:
             cur = self._db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
         return cur.rowcount > 0
+
+    def delete_terminal(self, job_ids: Optional[Iterable[str]] = None) -> list[str]:
+        """Delete request-history rows in a terminal state (done, failed, cancelled).
+        With `job_ids`, only those ids; without it, every finished row. Queued, waiting
+        and running rows are never removed. Returns the ids deleted."""
+        return [job.id for job in self.delete_terminal_jobs(job_ids)]
+
+    def delete_terminal_jobs(self, job_ids: Optional[Iterable[str]] = None) -> list[Job]:
+        """Like `delete_terminal`, but returns the deleted `Job` records (with their result
+        output paths) so callers can clean up generated files for exactly the rows removed."""
+        states = [s.value for s in TERMINAL_STATES]
+        marks = ",".join("?" * len(states))
+        with self._lock:
+            if job_ids is None:
+                self._db.execute("BEGIN")
+                try:
+                    rows = self._db.execute(
+                        f"SELECT id, data FROM jobs WHERE state IN ({marks})", states
+                    ).fetchall()
+                    if not rows:
+                        self._db.execute("COMMIT")
+                        return []
+                    removed = [Job.from_dict(json.loads(r[1])) for r in rows]
+                    self._db.execute(f"DELETE FROM jobs WHERE state IN ({marks})", states)
+                    self._db.execute("COMMIT")
+                except BaseException:
+                    self._db.execute("ROLLBACK")
+                    raise
+                return removed
+            wanted = list(dict.fromkeys(str(i) for i in job_ids))
+            if not wanted:
+                return []
+            removed: list[Job] = []
+            self._db.execute("BEGIN")
+            try:
+                for i in range(0, len(wanted), 400):
+                    chunk = wanted[i:i + 400]
+                    id_marks = ",".join("?" * len(chunk))
+                    rows = self._db.execute(
+                        f"SELECT id, data FROM jobs WHERE state IN ({marks}) AND id IN ({id_marks})",
+                        states + chunk,
+                    ).fetchall()
+                    if rows:
+                        got = [Job.from_dict(json.loads(r[1])) for r in rows]
+                        ids = [job.id for job in got]
+                        del_marks = ",".join("?" * len(ids))
+                        self._db.execute(f"DELETE FROM jobs WHERE id IN ({del_marks})", ids)
+                        removed.extend(got)
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            return removed
 
     def close(self) -> None:
         with self._lock:

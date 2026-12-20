@@ -24,6 +24,8 @@ BUILTIN_FAMILIES: dict[str, str] = {
     "fish-drama3": "shutter.adapters.drama3:Drama3Adapter",
     "wan": "shutter.adapters.wan:WanAdapter",
     "z-image": "shutter.adapters.zimage:ZImageAdapter",
+    "krea2": "shutter.adapters.krea2:Krea2Adapter",
+    "kromoss": "shutter.adapters.kromoss:KromossAdapter",
     "h3-image": "shutter.adapters.h3image:H3ImageAdapter",
     "fasth3": "shutter.adapters.fasth3:FastH3Adapter",
     "ltx25": "shutter.adapters.ltx25:Ltx25Adapter",

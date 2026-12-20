@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict, deque
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from shutter.types import Event
 
@@ -67,3 +67,10 @@ class JobLog:
         if since is not None:
             q = [ln for ln in q if ln["ts"] > since]
         return q
+
+    def forget(self, job_ids: Iterable[str]) -> None:
+        """Drop the in-memory logs of requests whose history rows were deleted."""
+        with self._lock:
+            for jid in job_ids:
+                self._logs.pop(jid, None)
+                self._last_stage.pop(jid, None)
