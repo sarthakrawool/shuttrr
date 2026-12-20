@@ -45,3 +45,15 @@ def test_proactive_eviction_preserves_active_weights():
     engine.pool = SimpleNamespace(stats=lambda: {"entries": entries}, release=released.append)
     engine._free_unneeded(["active"], "model/", preserve_held=True)
     assert released == ["stale"]
+
+
+def test_native_four_bit_overrides_optional_bf16(tmp_path):
+    from shutter.families.fasth3.pipeline import FastH3Pipeline
+    p = FastH3Pipeline.__new__(FastH3Pipeline)
+    p.dir, p.has_q4, p.dit_c = tmp_path, False, object()
+    p.stream_precision, p.stream_c = "bf16", object()
+    (tmp_path / "transformer").mkdir()
+    index = tmp_path / "transformer/model.safetensors.index.json"
+    index.write_text(json.dumps({"metadata": {"quantization": {"bits": 4}}}))
+    p.use_stream_precision("4-bit")
+    assert p.stream_precision == "4-bit" and p.stream_c is p.dit_c

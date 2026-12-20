@@ -387,10 +387,10 @@ class FastH3Pipeline:
             self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-w8"), "w8a8"
         elif which == "4-bit" and self.has_q4:
             self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-q4"), "4-bit"
-        elif which == "8-bit":
+        elif which in ("4-bit", "8-bit"):
             actual = self._stack_precision(self.dir / "transformer")
-            if actual != "8-bit":
-                raise ValueError(f"Requested 8-bit streaming but the installed stack is {actual}")
+            if actual != which:
+                raise ValueError(f"Requested {which} streaming but the installed stack is {actual}")
             self.stream_c, self.stream_precision = self.dit_c, actual
         elif which == "bf16" and (self.dir / "transformer-bf16" / "model.safetensors.index.json").exists():
             self.stream_c, self.stream_precision = W.Component(self.dir / "transformer-bf16"), "bf16"

@@ -412,8 +412,8 @@ class FastH3Adapter(H3ImageAdapter):
         if prec == "auto":            # 4-bit streaming on Macs under 32 GB when the build has it (pipeline.has_q4)
             total = int(self.total_bytes(req, ctx) or 0)
             prec = "4-bit" if pipe.has_q4 and 0 < total < 32 * GB else ""
-            if not prec and self.model_id.endswith("-8bit") and pipe._stack_precision(self.model_dir / "transformer") == "8-bit":
-                prec = "8-bit"
+            if not prec and self.model_id.endswith(("-8bit", "-4bit")):
+                prec = pipe._stack_precision(self.model_dir / "transformer")
         if prec:
             pipe.use_stream_precision(prec)
             if (rid.startswith("stream") or rid == "adaptive") and pipe.stream_precision != prec:
