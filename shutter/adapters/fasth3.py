@@ -232,6 +232,12 @@ class FastH3Adapter(H3ImageAdapter):
                 loras.append((str(Path(item[0]).expanduser()), float(item[1] if len(item) > 1 else 1.0)))
             elif item:
                 loras.append((str(Path(str(item)).expanduser()), 1.0))
+        if self.variant() == "singularity-v2-ref2va" and steps == 4 and p.get("loras") is None:
+            turbo = self.model_dir / "loras" / "minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors"
+            if not turbo.is_file():
+                raise ValueError(f"Four-step Singularity V2 needs the LightX2V Ref2VA adapter at {turbo}. "
+                                 "See docs/SINGULARITY-V2.md or set loras=[] for an unadapted baseline.")
+            loras.append((str(turbo), 1.0))
         s = Settings(prompt=request.prompt or "", width=w, height=h, frames=frames, seed=int(request.seed),
                      steps=steps, first_frame=str(Path(first).expanduser()) if first else None,
                      last_frame=str(Path(last).expanduser()) if last else None, x2=x2, crop=crop, loras=loras,

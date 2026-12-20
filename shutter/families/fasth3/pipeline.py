@@ -304,11 +304,26 @@ def write_mp4(path: Path, frames: np.ndarray, wav: Optional[Path], fps: int = FP
 
 def _clear_loras(dit) -> None:
     from shutter.families.fasth3.lora import TARGETS, _get
-    for blk in getattr(dit, "transformer_blocks", []):
+    blocks = list(getattr(dit, "transformer_blocks", []))
+    blocks.extend(getattr(getattr(dit, "token_refiner", None), "refiner_blocks", []))
+    for blk in blocks:
         for t in TARGETS:
-            m = _get(blk, t)
+            try:
+                m = _get(blk, t)
+            except AttributeError:  # Refiner blocks have no AdaLN projection.
+                continue
             if hasattr(m, "set_adapters"):
                 m.set_adapters([])
+
+
+def _load_contract(folder: Path) -> dict:
+    contract = json.loads((folder / "fastvideo_inference.json").read_text())
+    # Correct the original local conversion without changing user files or other variants.
+    manifest = folder / "fasth3.json"
+    if (contract.get("dmd_denoising_steps") == [1000, 700, 400, 150] and manifest.is_file()
+            and json.loads(manifest.read_text()).get("variant") == "singularity-v2-ref2va"):
+        contract["dmd_denoising_steps"] = [1000, 750, 500, 250]
+    return contract
 
 
 class FastH3Pipeline:
@@ -331,7 +346,7 @@ class FastH3Pipeline:
         q4 = self.dir / "transformer-q4"
         self.has_q4 = (q4 / "model.safetensors.index.json").exists()
         self.has_w8 = (self.dir / "transformer-w8" / "model.safetensors.index.json").exists()
-        self.contract = json.loads((self.dir / "fastvideo_inference.json").read_text())
+        self.contract = _load_contract(self.dir)
         self.cfg = Config.from_dict(json.loads((self.dir / "transformer" / "config.json").read_text()),
                                     attention_backend=self.contract.get("attention_backend",
                                                                        "VIDEO_SPARSE_ATTN_H3"))
@@ -768,7 +783,7 @@ class FastH3Pipeline:
         if self.lora_hook is not None:
             # Also installs token-refiner adapters when the transformer blocks are streamed.
             self.lora_hook(dit, -1)
-        elif blocks is None:                  # a warm model may still carry the last request's LoRAs
+        else:  # A cached shell can retain token-refiner adapters even in streaming mode.
             _clear_loras(dit)
         self.timings["load_s"] = round(time.time() - tl, 1)
         steps = len(vs)

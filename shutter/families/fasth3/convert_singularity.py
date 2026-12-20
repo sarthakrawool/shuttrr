@@ -246,7 +246,7 @@ def validate_contract(inference: dict) -> None:
         "video_scheduler_shift": 12.0,
         "audio_scheduler_shift": 3.0,
         "grid_max_t": 0.999,
-        "dmd_denoising_steps": [1000, 700, 400, 150],
+        "dmd_denoising_steps": [1000, 750, 500, 250],
         "num_inference_steps": 4,
         "transformer_forwards": 4,
         "guidance_scale": 1.0,
