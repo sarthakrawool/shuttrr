@@ -160,6 +160,9 @@ def test_avatar_and_windows_workflow_controls_are_present():
     for marker in (
         'id="image-drop"', 'id="audio-drop"', 'id="image-prev"', 'id="audio-prev"',
         'id="f-image-file"', 'id="f-audio-file"',
+        'type="file" id="f-image-file" name="image"',
+        'type="file" id="f-audio-file" name="audio"',
+        'data-avatar="1"', 'data-state="', 'data-progress="',
         'accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"',
         'accept=".wav,audio/wav,audio/x-wav,audio/wave"',
         'new FormData()', 'fd.append("file", st.file, st.name || st.file.name)',
@@ -193,8 +196,9 @@ def test_avatar_and_windows_workflow_controls_are_present():
     # output preview/playback, open/download/copy path, retry and log polling
     for marker in (
         'data-copypath="', 'sh-outprev__path', 'sh-outprev__row',
-        '<video controls preload="metadata" src="', '<audio controls preload="metadata" src="',
-        '<img src="', '>Open</a>', '>Download</a>', '>Copy path</button>',
+        '<video data-preview="output" controls preload="metadata" src="',
+        '<audio data-preview="output" controls preload="metadata" src="',
+        '<img data-preview="output" src="', '>Open</a>', '>Download</a>', '>Copy path</button>',
         'data-retry="', 'data-logtoggle="', 'id="joblog"',
         'jobLogPath(id) + q', '?since=', 'error_detail', 'jobRetryPath(d.retry)',
         'jobOutputPath(j.id)', 'withKey(jobOutputPath(j.id))',

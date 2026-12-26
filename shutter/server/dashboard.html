@@ -223,7 +223,7 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
         <div class="sh-drop" id="image-drop">
           <div class="sh-drop__head"><span class="sh-drop__label">Image<span class="sh-req" id="req-image" hidden> *</span></span>
             <span class="sh-drop__act"><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="pick-image" data-pick="image">Choose image…</button><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="clear-image" data-clear="image" hidden>Clear</button></span></div>
-          <input class="sh-file" type="file" id="f-image-file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" aria-label="Choose a portrait image" tabindex="-1">
+          <input class="sh-file" type="file" id="f-image-file" name="image" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" aria-label="Choose a portrait image" tabindex="-1">
           <span class="sh-drop__file" id="image-name" hidden></span>
           <div class="sh-drop__prev" id="image-prev" hidden></div>
           <span class="sh-drop__or" id="image-or">or enter a path</span>
@@ -233,7 +233,7 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
         <div class="sh-drop" id="audio-drop">
           <div class="sh-drop__head"><span class="sh-drop__label">Audio (WAV)<span class="sh-req" id="req-audio" hidden> *</span></span>
             <span class="sh-drop__act"><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="pick-audio" data-pick="audio">Choose WAV…</button><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="clear-audio" data-clear="audio" hidden>Clear</button></span></div>
-          <input class="sh-file" type="file" id="f-audio-file" accept=".wav,audio/wav,audio/x-wav,audio/wave" aria-label="Choose a WAV audio clip" tabindex="-1">
+          <input class="sh-file" type="file" id="f-audio-file" name="audio" accept=".wav,audio/wav,audio/x-wav,audio/wave" aria-label="Choose a WAV audio clip" tabindex="-1">
           <span class="sh-drop__file" id="audio-name" hidden></span>
           <div class="sh-drop__prev" id="audio-prev" hidden></div>
           <span class="sh-drop__or" id="audio-or">or enter a path</span>
@@ -543,9 +543,9 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
     var url = withKey(jobOutputPath(j.id));
     var ext = String(path).replace(/[?#].*$/, "").split(".").pop().toLowerCase();
     var media = "";
-    if (/^(png|jpe?g|webp|gif|bmp)$/.test(ext)) media = '<img src="' + esc(url) + '" alt="Output preview" loading="lazy">';
-    else if (/^(mp4|m4v|mov|webm)$/.test(ext)) media = '<video controls preload="metadata" src="' + esc(url) + '"></video>';
-    else if (/^(wav|mp3|flac|m4a|ogg|aac)$/.test(ext)) media = '<audio controls preload="metadata" src="' + esc(url) + '"></audio>';
+    if (/^(png|jpe?g|webp|gif|bmp)$/.test(ext)) media = '<img data-preview="output" src="' + esc(url) + '" alt="Output preview" loading="lazy">';
+    else if (/^(mp4|m4v|mov|webm)$/.test(ext)) media = '<video data-preview="output" controls preload="metadata" src="' + esc(url) + '"></video>';
+    else if (/^(wav|mp3|flac|m4a|ogg|aac)$/.test(ext)) media = '<audio data-preview="output" controls preload="metadata" src="' + esc(url) + '"></audio>';
     return '<div class="sh-outprev"><div class="sh-outprev__row">' + media +
       '<a class="mac-btn mac-btn--line mac-btn--sm" href="' + esc(url) + '" target="_blank" rel="noopener">Open</a>' +
       '<a class="mac-btn mac-btn--line mac-btn--sm" href="' + esc(url) + '" download="' + esc(base(path)) + '">Download</a>' +
@@ -661,7 +661,7 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
     var r = j.request, title = r.prompt ? esc(mid(r.prompt.replace(/\s+/g, " "), 64)) : '<span class="sh-mono">' + esc(j.id) + "</span>";
     var sub = (r.prompt ? j.id + " · " : "") + detail(j), t = jobTime(j), p = jobPeak(j), pr = Math.round(100 * (j.progress || 0));
     var showBar = j.state === "running" || (j.state !== "done" && j.progress > 0);
-    return '<tr class="sh-row' + (selected === j.id ? " is-selected" : "") + '" data-job="' + esc(j.id) + '" tabindex="0">' +
+    return '<tr class="sh-row' + (selected === j.id ? " is-selected" : "") + '" data-job="' + esc(j.id) + '" data-state="' + esc(j.state) + '" data-progress="' + pr + '" tabindex="0">' +
       '<td class="sh-job"><span class="sh-cell"><span class="mac-row__title" title="' + esc(r.prompt || j.id) + '">' + title + '</span><span class="mac-row__sub" title="' + esc(j.message || sub) + '">' + esc(mid(sub, 90)) + "</span></span></td>" +
       '<td class="mac-hide-sm"><span class="sh-cell"><span>' + esc(r.model) + '</span><span class="mac-row__sub">' + esc(modelSub(j)) + "</span></span></td>" +
       '<td><span class="sh-status">' + badge(j) + (showBar ? '<span class="sh-prog"><i style="width:' + pr + '%"></i></span><span class="sh-pct">' + pr + "%</span>" : "") + "</span></td>" +
@@ -1110,7 +1110,7 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
   }
   function modelOptionHtml(m) {
     var note = m.error ? " (unavailable)" : (m.installed ? "" : " (not installed)");
-    return '<option value="' + esc(m.id) + '"' + (m.error ? " disabled" : "") + ">" + esc(m.id + note + (isAvatar(m) ? " · Avatar" : "")) + "</option>";
+    return '<option value="' + esc(m.id) + '"' + (m.error ? " disabled" : "") + (isAvatar(m) ? ' data-avatar="1"' : "") + ">" + esc(m.id + note + (isAvatar(m) ? " · Avatar" : "")) + "</option>";
   }
   function setModelValue(id) {
     if (!id) return false;
