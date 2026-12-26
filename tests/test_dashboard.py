@@ -1,5 +1,7 @@
 """The dashboard page and its static assets: served, offline, and wired to real API routes."""
 
+import hashlib
+import os
 import re
 
 import pytest
@@ -12,6 +14,10 @@ from shutter.core.memory import FakeProbe
 from shutter.server.api import DASHBOARD, STATIC, create_app
 
 PAGE = DASHBOARD.read_text(encoding="utf-8")
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+WAV = (b"RIFF" + (36).to_bytes(4, "little") + b"WAVE" + b"fmt " + (16).to_bytes(4, "little")
+       + b"\x01\x00\x01\x00" + (8000).to_bytes(4, "little") + (8000).to_bytes(4, "little")
+       + b"\x01\x00\x08\x00" + b"data" + (0).to_bytes(4, "little"))
 
 
 @pytest.fixture
@@ -119,6 +125,134 @@ def test_every_api_path_the_page_calls_exists(app):
     for method, path in calls:
         assert path in routes, path
         assert method in routes[path], (method, path)
+
+
+def test_workflow_path_helpers_target_real_routes(app):
+    helpers = [
+        ('function uploadsPath() { return "/v1/files"; }', "POST", "/v1/files",
+         'fetch(uploadsPath(), { method: "POST"'),
+        ('function modelOptionsPath(id) { return "/v1/models/" + encodeURIComponent(id) + "/request-options"; }',
+         "GET", "/v1/models/{model_id}/request-options", 'api("GET", modelOptionsPath(id))'),
+        ('function modelEstimatePath(id) { return "/v1/models/" + encodeURIComponent(id) + "/estimate"; }',
+         "POST", "/v1/models/{model_id}/estimate", 'api("POST", modelEstimatePath(id)'),
+        ('function jobOutputPath(id) { return "/v1/jobs/" + encodeURIComponent(id) + "/output"; }',
+         "GET", "/v1/jobs/{job_id}/output", 'withKey(jobOutputPath(j.id))'),
+        ('function jobRetryPath(id) { return "/v1/jobs/" + encodeURIComponent(id) + "/retry"; }',
+         "POST", "/v1/jobs/{job_id}/retry", 'api("POST", jobRetryPath(d.retry), {})'),
+        ('function jobLogPath(id) { return "/v1/jobs/" + encodeURIComponent(id) + "/log"; }',
+         "GET", "/v1/jobs/{job_id}/log", 'api("GET", jobLogPath(id) + q)'),
+    ]
+    routes = {r.path: r.methods or {"GET"} for r in app.routes if isinstance(r, Route)}
+    for definition, method, route, call in helpers:
+        assert definition in PAGE, definition
+        assert call in PAGE, call
+        assert route in routes, route
+        assert method in routes[route], (method, route)
+
+
+def test_avatar_and_windows_workflow_controls_are_present():
+    # model picker: Avatar group first; detection follows the adapter/id without hardcoding one model id
+    assert 'group("Avatar", av)' in PAGE and 'group("Other models", other)' in PAGE
+    assert "function isAvatar(m)" in PAGE and "/longcat|avatar/i" in PAGE
+    assert "options && m.options.adapter" in PAGE
+    assert "modelOptionHtml" in PAGE and "modelOptionHtml(m)" in PAGE
+    # image + WAV inputs: <input type=file>, drop zones, previews, upload to POST /v1/files and inputs ids
+    for marker in (
+        'id="image-drop"', 'id="audio-drop"', 'id="image-prev"', 'id="audio-prev"',
+        'id="f-image-file"', 'id="f-audio-file"',
+        'type="file" id="f-image-file" name="image"',
+        'type="file" id="f-audio-file" name="audio"',
+        'data-avatar="1"', 'data-state="', 'data-progress="',
+        'accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"',
+        'accept=".wav,audio/wav,audio/x-wav,audio/wave"',
+        'new FormData()', 'fd.append("file", st.file, st.name || st.file.name)',
+        'fetch(uploadsPath(), { method: "POST", headers: h, body: fd })',
+        'inputs[k] = v', 'body.inputs = inputs',
+        'document.createElement("img")', 'document.createElement("audio")',
+        'dragover', 'drop',
+    ):
+        assert marker in PAGE, marker
+    # Avatar framing, required markers/errors, and the job body mapping
+    for marker in (
+        'id="f-framing-wrap"', 'name="framing"', 'id="f-framing"',
+        '<option value="auto">Auto</option>', '<option value="full">Full</option>',
+        '<option value="small">Small</option>', 'id="req-image"', 'id="req-audio"',
+        'Avatar needs a portrait image.', 'Avatar needs a WAV audio clip.',
+        'Seed and priority must be whole numbers.', 'params.framing = fr',
+        'body[k] = vals[k]', 'params[k] = vals[k]',
+    ):
+        assert marker in PAGE, marker
+    # request options, fallback note, estimate panel and fix buttons
+    for marker in (
+        'id="f-adv"', 'id="f-adv-grid"', 'id="f-opt-note"', 'id="f-est"', 'id="f-est-big"',
+        'Options are unavailable for this model/adapter. Default settings will be used.',
+        'Estimate unavailable for this model.', 'Check the numbers above.',
+        'data-fix-field="', 'data-fix-val="', 'data-opt="', 'f-opt-size',
+        'optState.editable = false', 'd.editable === false',
+        'api("GET", modelOptionsPath(id))', 'api("POST", modelEstimatePath(id), parsed.values)',
+        'scheduleEstimate(', 'syncSizeSelect()',
+    ):
+        assert marker in PAGE, marker
+    # output preview/playback, open/download/copy path, retry and log polling
+    for marker in (
+        'data-copypath="', 'sh-outprev__path', 'sh-outprev__row',
+        '<video data-preview="output" controls preload="metadata" src="',
+        '<audio data-preview="output" controls preload="metadata" src="',
+        '<img data-preview="output" src="', '>Open</a>', '>Download</a>', '>Copy path</button>',
+        'data-retry="', 'data-logtoggle="', 'id="joblog"',
+        'jobLogPath(id) + q', '?since=', 'error_detail', 'jobRetryPath(d.retry)',
+        'jobOutputPath(j.id)', 'withKey(jobOutputPath(j.id))',
+    ):
+        assert marker in PAGE, marker
+    # Windows-aware modifier key, paths/placeholders, sheet copy, Mac markup preserved
+    assert 'var WIN = /Windows/i.test(navigator.userAgent || "");' in PAGE
+    assert 'applyPlatform();' in PAGE and 'document.querySelectorAll("[data-mod]")' in PAGE
+    assert 'data-mod' in PAGE and "⌘" in PAGE
+    assert 'C:\\\\Users\\\\you\\\\Pictures\\\\start.png' in PAGE
+    assert 'C:\\\\Users\\\\you\\\\Music\\\\voice.wav' in PAGE
+    assert 'Pick files or enter paths on this PC; uploads are copied to the engine.' in PAGE
+    assert 'Paths are files on this Mac.' in PAGE
+
+
+@pytest.mark.parametrize("model_id,adapter", [
+    ("longcat-avatar-1.6-8bit", None),
+    ("longcat-avatar-cuda", "longcat-avatar-cuda"),
+])
+def test_avatar_request_options_and_estimate_fallback(tmp_path, model_id, adapter):
+    # Avatar adapters (Mac MLX and Windows CUDA) may not implement request-options: serve an
+    # editable:false shape and an empty estimate instead of failing, so the sheet uses defaults.
+    cfg = Config(home=str(tmp_path / "home"), memory_poll_s=0.01, busy_process_pattern=None)
+    if adapter:
+        cfg.models[model_id] = {"adapter": adapter, "dir": str(tmp_path / "missing")}
+    eng = Engine(cfg, probe=FakeProbe(), protected=[], watch_interval_s=0, sample_interval_s=0.01)
+    c = TestClient(create_app(eng))
+    r = c.get(f"/v1/models/{model_id}/request-options")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["editable"] is False
+    assert d["defaults"] == {} and d["sizes"] == [] and d["limits"] == {}
+    assert d["estimate"] is None
+    e = c.post(f"/v1/models/{model_id}/estimate", json={})
+    assert e.status_code == 200
+    assert e.json()["seconds"] is None and e.json()["fit"]["level"] == "unknown"
+
+
+@pytest.mark.parametrize("filename,mime,data", [
+    ("portrait.png", "image/png", PNG),
+    ("voice.wav", "audio/wav", WAV),
+])
+def test_upload_endpoint_stores_image_and_wav(client, tmp_path, filename, mime, data):
+    # POST /v1/files (field name "file") returns the upload id the dashboard puts in inputs.image/audio.
+    r = client.post("/v1/files", files={"file": (filename, data, mime)})
+    assert r.status_code == 201, r.text
+    info = r.json()
+    assert re.fullmatch(r"[0-9a-f]{16}", info["id"])
+    assert info["name"] == filename and info["content_type"] == mime
+    assert info["size"] == len(data) and info["sha256"] == hashlib.sha256(data).hexdigest()
+    assert os.path.isfile(info["path"])
+    assert str(info["path"]).startswith(str(tmp_path))
+    with open(info["path"], "rb") as f:
+        assert f.read() == data
 
 
 def test_mode_control_is_accessible_and_static():

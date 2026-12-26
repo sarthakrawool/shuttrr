@@ -29,6 +29,46 @@
 .sh-fail__body{font-size:13px;color:#0B0B0C;line-height:1.45}
 .sh-fail__help{font-size:13px;color:#4F4F54;margin-top:4px}
 .sh-fail__act{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px}
+/* Browser dashboard parity (Mac + Windows): wide sheet, Avatar inputs, advanced options + estimate */
+.sh-sheet.sh-sheet--wide{width:720px;max-width:100%}
+.sh-inputs{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:12px;min-width:0}
+.sh-drop{display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px 12px;border:1px dashed rgba(11,11,12,.22);border-radius:12px;background:#fff}
+.sh-drop.is-over{border-color:#0B0B0C;background:rgba(11,11,12,.04)}
+.sh-drop__head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sh-drop__label{font-size:12px;font-weight:600;color:#0B0B0C}
+.sh-req{color:#A8660A}
+.sh-drop__act{display:flex;gap:6px;margin-left:auto}
+.sh-drop__file{font-size:12px;color:#4F4F54;overflow-wrap:anywhere}
+.sh-drop__prev img{display:block;max-width:100%;max-height:140px;border-radius:8px}
+.sh-drop__prev audio{display:block;width:100%}
+.sh-drop__or{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#4F4F54}
+.sh-drop__busy{font-size:12px;color:#4F4F54}
+.sh-drop.is-bad .sh-drop__busy{color:#B33A2B}
+.sh-drop .sh-f{grid-column:auto}
+.sh-file{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.sh-adv{grid-column:1/-1;padding:0 12px;border:1px solid rgba(11,11,12,.12);border-radius:12px;background:rgba(11,11,12,.02)}
+.sh-adv>summary{padding:10px 0;font-size:13px;font-weight:600;cursor:pointer}
+.sh-adv__grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px;padding-bottom:12px}
+.sh-field{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:12px;color:#4F4F54}
+.sh-field--full{grid-column:1/-1}
+.sh-check{display:flex;align-items:center;gap:8px;font-size:13px;color:#0B0B0C}
+.sh-optnote{grid-column:1/-1;font-size:12px;color:#4F4F54}
+.sh-est{grid-column:1/-1;display:flex;flex-direction:column;gap:4px;padding:12px;border:1px solid rgba(11,11,12,.12);border-radius:12px;background:#fff}
+.sh-est.is-off{opacity:.6}
+.sh-est__big{font-size:20px;font-weight:600}
+.sh-est__meta{font-size:12px;color:#4F4F54}
+.sh-est__warn{font-size:12px;color:#A8660A}
+.sh-issue{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#B33A2B}
+.sh-jobact{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.sh-outprev{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.sh-outprev__row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sh-outprev__path{font-size:12px;color:#4F4F54;overflow-wrap:anywhere}
+.sh-outprev img,.sh-outprev video{display:block;max-width:100%;max-height:320px;border-radius:10px;background:#000}
+.sh-outprev audio{display:block;width:100%}
+.sh-log{margin-top:8px;padding:10px 12px;border:1px solid rgba(11,11,12,.12);border-radius:12px;background:#fff;font-size:12px;max-height:260px;overflow:auto}
+.sh-log__line{display:flex;gap:8px;padding:2px 0;font-family:var(--font-mono);overflow-wrap:anywhere}
+.sh-log__ts{flex:none;color:#4F4F54}
+a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
 </style>
 <link rel="stylesheet" href="/static/shutter.css">
 <link rel="stylesheet" href="/static/brand.css">
@@ -109,6 +149,7 @@
         <div class="sh-memline" id="q-mem"></div>
         <div id="q-table"></div>
         <div id="q-detail"></div>
+        <div class="sh-log" id="joblog" hidden></div>
       </div>
 
       <!-- MODELS -->
@@ -153,7 +194,7 @@
           <div class="mac-group">
             <div class="sh-kv"><span>New request</span><span><span class="mac-kbd">N</span></span></div>
             <div class="sh-kv"><span>Search requests</span><span><span class="mac-kbd">/</span></span></div>
-            <div class="sh-kv"><span>Submit the new request</span><span class="mac-kbds"><span class="mac-kbd">⌘</span><span class="mac-kbd">return</span></span></div>
+            <div class="sh-kv"><span>Submit the new request</span><span class="mac-kbds"><span class="mac-kbd" data-mod>⌘</span><span class="mac-kbd">return</span></span></div>
             <div class="sh-kv"><span>Close the sheet, clear search or selection</span><span><span class="mac-kbd">esc</span></span></div>
           </div>
         </div>
@@ -172,24 +213,54 @@
 
 <!-- NEW JOB SHEET -->
 <div class="sh-scrim" id="sheet" hidden>
-  <form class="mac-window sh-sheet" id="newjob" role="dialog" aria-modal="true" aria-labelledby="sheet-title" novalidate>
-    <div class="sh-sheet__head"><div class="mac-h" id="sheet-title">New request</div><div class="mac-subtitle">Queued requests start when memory allows. Paths are files on this Mac.</div></div>
+  <form class="mac-window sh-sheet sh-sheet--wide" id="newjob" role="dialog" aria-modal="true" aria-labelledby="sheet-title" novalidate>
+    <div class="sh-sheet__head"><div class="mac-h" id="sheet-title">New request</div><div class="mac-subtitle" id="sheet-sub">Queued requests start when memory allows. Paths are files on this Mac.</div></div>
     <div class="sh-form">
-      <label class="sh-f"><span class="sh-label">Model</span><select class="sh-input" name="model" id="f-model"></select></label>
-      <label class="sh-f"><span class="sh-label">Prompt</span><textarea class="sh-input" name="prompt" placeholder="Optional. What should happen in the shot"></textarea></label>
-      <label class="sh-f sh-f--half"><span class="sh-label">Image path</span><input class="sh-input" name="image" placeholder="~/Pictures/start.png" autocomplete="off" spellcheck="false"></label>
-      <label class="sh-f sh-f--half"><span class="sh-label">Audio path</span><input class="sh-input" name="audio" placeholder="~/Music/voice.wav" autocomplete="off" spellcheck="false"></label>
+      <label class="sh-f sh-f--four"><span class="sh-label">Model</span><select class="sh-input" name="model" id="f-model"></select></label>
+      <label class="sh-f sh-f--two" id="f-framing-wrap" hidden><span class="sh-label">Framing</span><select class="sh-input" name="framing" id="f-framing"><option value="auto">Auto</option><option value="full">Full</option><option value="small">Small</option></select></label>
+      <label class="sh-f"><span class="sh-label">Prompt</span><textarea class="sh-input" name="prompt" id="f-prompt" placeholder="Optional. What should happen in the shot"></textarea></label>
+      <div class="sh-inputs">
+        <div class="sh-drop" id="image-drop">
+          <div class="sh-drop__head"><span class="sh-drop__label">Image<span class="sh-req" id="req-image" hidden> *</span></span>
+            <span class="sh-drop__act"><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="pick-image" data-pick="image">Choose image…</button><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="clear-image" data-clear="image" hidden>Clear</button></span></div>
+          <input class="sh-file" type="file" id="f-image-file" name="image" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" aria-label="Choose a portrait image" tabindex="-1">
+          <span class="sh-drop__file" id="image-name" hidden></span>
+          <div class="sh-drop__prev" id="image-prev" hidden></div>
+          <span class="sh-drop__or" id="image-or">or enter a path</span>
+          <label class="sh-f"><span class="sh-label">Image path</span><input class="sh-input" name="image" id="f-image" placeholder="~/Pictures/start.png" autocomplete="off" spellcheck="false"></label>
+          <span class="sh-drop__busy" id="image-busy" hidden></span>
+        </div>
+        <div class="sh-drop" id="audio-drop">
+          <div class="sh-drop__head"><span class="sh-drop__label">Audio (WAV)<span class="sh-req" id="req-audio" hidden> *</span></span>
+            <span class="sh-drop__act"><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="pick-audio" data-pick="audio">Choose WAV…</button><button type="button" class="mac-btn mac-btn--line mac-btn--sm" id="clear-audio" data-clear="audio" hidden>Clear</button></span></div>
+          <input class="sh-file" type="file" id="f-audio-file" name="audio" accept=".wav,audio/wav,audio/x-wav,audio/wave" aria-label="Choose a WAV audio clip" tabindex="-1">
+          <span class="sh-drop__file" id="audio-name" hidden></span>
+          <div class="sh-drop__prev" id="audio-prev" hidden></div>
+          <span class="sh-drop__or" id="audio-or">or enter a path</span>
+          <label class="sh-f"><span class="sh-label">Audio path</span><input class="sh-input" name="audio" id="f-audio" placeholder="~/Music/voice.wav" autocomplete="off" spellcheck="false"></label>
+          <span class="sh-drop__busy" id="audio-busy" hidden></span>
+        </div>
+      </div>
       <div class="sh-f sh-f--four"><span class="sh-label" id="jmode-l">Mode for this request</span>
         <div class="mac-seg" id="f-mode" role="radiogroup" aria-labelledby="jmode-l"><button type="button" role="radio" data-jmode="" class="is-on" aria-checked="true">Use default</button><button type="button" role="radio" data-jmode="fast" aria-checked="false">Fast</button><button type="button" role="radio" data-jmode="low_memory" aria-checked="false">Low memory</button></div>
         <span class="sh-hint" id="f-mode-hint">&nbsp;</span>
       </div>
       <label class="sh-f sh-f--two" id="f-rung-wrap"><span class="sh-label">Memory setting</span><select class="sh-input" name="rung" id="f-rung" disabled></select></label>
-      <label class="sh-f sh-f--half"><span class="sh-label">Seed</span><input class="sh-input" name="seed" type="number" value="42" step="1"></label>
-      <label class="sh-f sh-f--half"><span class="sh-label">Priority</span><input class="sh-input" name="priority" type="number" value="0" step="1"></label>
+      <label class="sh-f sh-f--half"><span class="sh-label">Seed</span><input class="sh-input" name="seed" id="f-seed" type="number" value="42" step="1"></label>
+      <label class="sh-f sh-f--half"><span class="sh-label">Priority</span><input class="sh-input" name="priority" id="f-priority" type="number" value="0" step="1"></label>
+      <details class="sh-adv" id="f-adv" hidden><summary>Advanced settings</summary><div class="sh-adv__grid" id="f-adv-grid"></div></details>
+      <div class="sh-optnote" id="f-opt-note" hidden>Options are unavailable for this model/adapter. Default settings will be used.</div>
+      <div class="sh-est" id="f-est" aria-live="polite" aria-label="Estimate">
+        <span class="sh-label">Estimate</span>
+        <span class="sh-est__big" id="f-est-big">–</span>
+        <span class="sh-est__meta" id="f-est-meta"></span>
+        <span class="sh-est__warn" id="f-est-warn"></span>
+        <div id="f-est-issues"></div>
+      </div>
     </div>
     <div class="sh-err" id="err" role="alert"></div>
     <div class="sh-sheet__foot">
-      <span class="mac-hints"><span class="mac-hint"><span class="mac-kbd mac-kbd--fill">esc</span><span class="mac-kbdtext">Cancel</span></span><span class="mac-hint"><span class="mac-kbds"><span class="mac-kbd mac-kbd--fill">⌘</span><span class="mac-kbd mac-kbd--fill">return</span></span><span class="mac-kbdtext">Submit</span></span></span>
+      <span class="mac-hints"><span class="mac-hint"><span class="mac-kbd mac-kbd--fill">esc</span><span class="mac-kbdtext">Cancel</span></span><span class="mac-hint"><span class="mac-kbds"><span class="mac-kbd mac-kbd--fill" data-mod>⌘</span><span class="mac-kbd mac-kbd--fill">return</span></span><span class="mac-kbdtext">Submit</span></span></span>
       <button type="button" class="mac-btn mac-btn--line" data-act="close">Cancel</button>
       <button type="submit" class="mac-btn mac-btn--ink" id="submitbtn">Add to queue</button>
     </div>
@@ -210,6 +281,27 @@
   var LIVE = { queued: 1, waiting_memory: 1, running: 1 };
   var LABEL = { queued: "Queued", waiting_memory: "Waiting", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled" };
   var $ = function (id) { return document.getElementById(id); };
+  var WIN = /Windows/i.test(navigator.userAgent || "");
+  var submitting = false, detailLastKey = null;
+  var inputState = {
+    image: { kind: "image", file: null, name: "", url: null, previewEl: null, uploading: false, upload: null, error: "", promise: null, token: 0 },
+    audio: { kind: "audio", file: null, name: "", url: null, previewEl: null, uploading: false, upload: null, error: "", promise: null, token: 0 }
+  };
+  var optState = {
+    model: "", loaded: false, loading: false, seq: 0, editable: false, fields: [], sizes: [], estimate: null,
+    estSeq: 0, estTimer: null
+  };
+  var logState = { job: null, open: false, lastTs: 0, lines: [], timer: null, seq: 0, busy: false, error: "", errorDetail: "" };
+  var OPT_FIELDS = [
+    { key: "width", kind: "int", label: "Width", min: "min_side", max: "max_side" },
+    { key: "height", kind: "int", label: "Height", min: "min_side", max: "max_side" },
+    { key: "frames", kind: "int", label: "Frames", min: "frames_min", max: "frames_max" },
+    { key: "steps", kind: "int", label: "Steps", min: "steps_min", max: "steps_max" },
+    { key: "guidance", kind: "float", label: "Guidance", min: "guidance_min", max: "guidance_max" },
+    { key: "shift", kind: "float", label: "Shift", min: "shift_min", max: "shift_max" },
+    { key: "vae_tile", kind: "bool", label: "Tiled decode" },
+    { key: "audio_guidance", kind: "float", label: "Audio guidance", min: "audio_guidance_min", max: "audio_guidance_max" }
+  ];
 
   // ---------- helpers ----------
   function api(method, path, body) {
@@ -224,6 +316,30 @@
         });
       });
   }
+  function uploadsPath() { return "/v1/files"; }
+  function modelOptionsPath(id) { return "/v1/models/" + encodeURIComponent(id) + "/request-options"; }
+  function modelEstimatePath(id) { return "/v1/models/" + encodeURIComponent(id) + "/estimate"; }
+  function jobOutputPath(id) { return "/v1/jobs/" + encodeURIComponent(id) + "/output"; }
+  function jobRetryPath(id) { return "/v1/jobs/" + encodeURIComponent(id) + "/retry"; }
+  function jobLogPath(id) { return "/v1/jobs/" + encodeURIComponent(id) + "/log"; }
+  function withKey(url) { return key ? url + (url.indexOf("?") >= 0 ? "&" : "?") + "key=" + encodeURIComponent(key) : url; }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).catch(function () {}); return; }
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+  function applyPlatform() {
+    var mod = WIN ? "Ctrl" : "⌘";
+    document.querySelectorAll("[data-mod]").forEach(function (el) { el.textContent = mod; });
+    $("sheet-sub").textContent = WIN
+      ? "Queued requests start when memory allows. Pick files or enter paths on this PC; uploads are copied to the engine."
+      : "Queued requests start when memory allows. Paths are files on this Mac.";
+    $("f-image").placeholder = WIN ? "C:\\Users\\you\\Pictures\\start.png" : "~/Pictures/start.png";
+    $("f-audio").placeholder = WIN ? "C:\\Users\\you\\Music\\voice.wav" : "~/Music/voice.wav";
+  }
   function gb(n) { return (n / 1073741824).toFixed(1) + " GB"; }
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
     return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
@@ -232,7 +348,7 @@
     return (h ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (x < 10 ? "0" : "") + x; }
   function dur(s) { if (s == null) return ""; s = Math.round(s); return s < 90 ? s + " s" : Math.round(s / 60) + " min"; }
   function mid(s, n) { s = String(s || ""); if (s.length <= n) return s; var a = Math.ceil((n - 1) * 0.6); return s.slice(0, a) + "…" + s.slice(s.length - (n - 1 - a)); }
-  function base(p) { return String(p || "").split("/").pop(); }
+  function base(p) { return String(p || "").split(/[\\/]/).pop(); }
   function plural(n, w) { return n + " " + w + (n === 1 ? "" : "s"); }
   function now() { return Date.now() / 1000; }
   function memParts(s) {
@@ -353,7 +469,20 @@
         '<th class="num">Time</th><th class="num mac-hide-sm">Peak</th><th class="sh-act"><span class="mac-hide-sm" aria-hidden="true"></span></th></tr></thead><tbody>' +
         list.map(rowHtml).join("") + "</tbody></table>";
     }
-    $("q-detail").innerHTML = selected && jobs[selected] ? detailHtml(jobs[selected]) : "";
+    var dj = selected && jobs[selected] ? jobs[selected] : null;
+    if (dj) {
+      var dk = selected + "|" + detailKey(dj);
+      if (dk !== detailLastKey) {
+        detailLastKey = dk;
+        $("q-detail").innerHTML = detailHtml(dj);
+      }
+      if (logState.job && logState.job !== selected) resetLog();
+      syncLogButton();
+    } else {
+      if (detailLastKey !== null) { $("q-detail").innerHTML = ""; detailLastKey = null; }
+      if (logState.job) resetLog();
+      else { $("joblog").hidden = true; syncLogButton(); }
+    }
     updateModeNote();
     renderStatus();
   }
@@ -399,13 +528,142 @@
         st.map(function (x) { return '<tr><td class="sh-job"><span class="sh-cell"><span>' + esc(x.name) + '</span></span></td><td class="num">' + secs(x.seconds) +
           '</td><td class="num">' + (x.peak ? gb(x.peak) : "–") + "</td></tr>"; }).join("") + "</tbody></table>";
     }
-    return '<div class="sh-section sh-detail"><div class="mac-h">Selected request</div><div class="mac-group">' + rows.join("") + "</div>" + table + "</div>";
+    var out = (res.output || (j.request && j.request.output) || "");
+    var outHtml = j.state === "done" && out ? outputHtml(j, out) : "";
+    var open = !!(logState.open && logState.job === j.id);
+    var acts = '<div class="sh-jobact">' +
+      (LIVE[j.state] ? "" : '<button type="button" class="mac-btn mac-btn--line mac-btn--sm" data-retry="' + esc(j.id) + '">Retry</button>') +
+      '<button type="button" class="mac-btn mac-btn--line mac-btn--sm" data-logtoggle="' + esc(j.id) + '" aria-expanded="' + (open ? "true" : "false") + '">' + (open ? "Hide log" : "Show log") + "</button></div>";
+    return '<div class="sh-section sh-detail"><div class="mac-h">Selected request</div><div class="mac-group">' + rows.join("") + "</div>" + table + outHtml + acts + "</div>";
+  }
+  function detailKey(j) {
+    return [j.id, j.state, j.message || "", (j.request && j.request.output) || "", JSON.stringify(j.result || null)].join("|");
+  }
+  function outputHtml(j, out) {
+    var path = out || (j.result && j.result.output) || (j.request && j.request.output) || "";
+    if (!path) return "";
+    var url = withKey(jobOutputPath(j.id));
+    var ext = String(path).replace(/[?#].*$/, "").split(".").pop().toLowerCase();
+    var media = "";
+    if (/^(png|jpe?g|webp|gif|bmp)$/.test(ext)) media = '<img data-preview="output" src="' + esc(url) + '" alt="Output preview" loading="lazy">';
+    else if (/^(mp4|m4v|mov|webm)$/.test(ext)) media = '<video data-preview="output" controls preload="metadata" src="' + esc(url) + '"></video>';
+    else if (/^(wav|mp3|flac|m4a|ogg|aac)$/.test(ext)) media = '<audio data-preview="output" controls preload="metadata" src="' + esc(url) + '"></audio>';
+    return '<div class="sh-outprev"><div class="sh-outprev__row">' + media +
+      '<a class="mac-btn mac-btn--line mac-btn--sm" href="' + esc(url) + '" target="_blank" rel="noopener">Open</a>' +
+      '<a class="mac-btn mac-btn--line mac-btn--sm" href="' + esc(url) + '" download="' + esc(base(path)) + '">Download</a>' +
+      '<button type="button" class="mac-btn mac-btn--line mac-btn--sm" data-copypath="' + esc(path) + '">Copy path</button></div>' +
+      '<div class="sh-outprev__path sh-mono">' + esc(path) + "</div></div>";
+  }
+  function stopLogPoll() {
+    if (logState.timer) { clearInterval(logState.timer); logState.timer = null; }
+  }
+  function syncLogButton() {
+    var btn = document.querySelector("#q-detail [data-logtoggle]");
+    var open = !!(logState.open && logState.job && logState.job === selected);
+    if (btn) {
+      btn.textContent = open ? "Hide log" : "Show log";
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    var el = $("joblog");
+    if (el) el.hidden = !open;
+  }
+  function resetLog() {
+    stopLogPoll();
+    logState.seq++;
+    logState.job = null; logState.open = false; logState.lastTs = 0; logState.lines = [];
+    logState.busy = false; logState.error = ""; logState.errorDetail = "";
+    var el = $("joblog");
+    if (el) { el.hidden = true; el.innerHTML = ""; }
+    syncLogButton();
+  }
+  function closeLogPanel() {
+    stopLogPoll();
+    logState.seq++;
+    logState.busy = false;
+    logState.open = false;
+    var el = $("joblog");
+    if (el) el.hidden = true;
+    syncLogButton();
+  }
+  function logLineText(ln) {
+    var parts = [String(ln.kind || "")];
+    if (ln.stage) parts.push(String(ln.stage));
+    if (ln.message) parts.push(String(ln.message));
+    else if (ln.state) parts.push(String(ln.state));
+    if (ln.reason) parts.push(String(ln.reason));
+    if (ln.action) parts.push(String(ln.action));
+    if (ln.progress != null && !ln.stage) parts.push(Math.round(100 * ln.progress) + "%");
+    if (ln.eta_s != null) parts.push(dur(ln.eta_s) + " left");
+    if (ln.output) parts.push(base(ln.output));
+    return parts.filter(Boolean).join(" · ");
+  }
+  function renderJobLog() {
+    var el = $("joblog");
+    if (!el) return;
+    if (!logState.open || !logState.job) { el.hidden = true; el.innerHTML = ""; return; }
+    el.hidden = false;
+    var html = "";
+    if (logState.error) html += '<div class="sh-issue">' + esc(logState.error) + "</div>";
+    if (logState.lines.length) {
+      html += logState.lines.map(function (ln) {
+        return '<div class="sh-log__line"><span class="sh-log__ts">' + esc(clock(ln.ts)) + "</span><span>" + esc(logLineText(ln)) + "</span></div>";
+      }).join("");
+    } else if (!logState.error) {
+      html += '<div class="sh-log__line"><span class="is-muted">No log lines yet.</span></div>';
+    }
+    if (logState.errorDetail) html += '<div class="sh-log__line"><span class="sh-log__ts">Error</span><span>' + esc(logState.errorDetail) + "</span></div>";
+    el.innerHTML = html;
+  }
+  function pollLog() {
+    var id = logState.job;
+    if (!id || !logState.open) { stopLogPoll(); renderJobLog(); return; }
+    if (logState.busy) return;
+    logState.busy = true;
+    var seq = logState.seq;
+    var q = logState.lastTs ? "?since=" + encodeURIComponent(String(logState.lastTs)) : "";
+    api("GET", jobLogPath(id) + q).then(function (d) {
+      if (seq !== logState.seq || !logState.open || logState.job !== id) return;
+      logState.busy = false;
+      logState.error = "";
+      if (d && d.error_detail) logState.errorDetail = d.error_detail;
+      if (!logState.errorDetail && jobs[id] && jobs[id].result && jobs[id].result.error_detail) logState.errorDetail = jobs[id].result.error_detail;
+      if (d && Array.isArray(d.lines)) {
+        d.lines.forEach(function (ln) {
+          if (!ln) return;
+          if (typeof ln.ts === "number") {
+            if (ln.ts > logState.lastTs) logState.lastTs = ln.ts;
+            logState.lines.push(ln);
+          }
+        });
+      }
+      renderJobLog();
+      if (!d || !LIVE[d.state]) stopLogPoll();
+      else if (!logState.timer) logState.timer = setInterval(pollLog, 2000);
+    }).catch(function (e) {
+      if (seq !== logState.seq || !logState.open || logState.job !== id) return;
+      logState.busy = false;
+      logState.error = (e && e.message) || "Could not load the log.";
+      renderJobLog();
+      stopLogPoll();
+    });
+  }
+  function openLog(id) {
+    if (!id) return;
+    if (logState.job !== id) resetLog();
+    logState.job = id; logState.open = true; logState.busy = false;
+    renderJobLog();
+    syncLogButton();
+    pollLog();
+  }
+  function toggleLog(id) {
+    if (logState.open && logState.job === id) closeLogPanel();
+    else openLog(id);
   }
   function rowHtml(j) {
     var r = j.request, title = r.prompt ? esc(mid(r.prompt.replace(/\s+/g, " "), 64)) : '<span class="sh-mono">' + esc(j.id) + "</span>";
     var sub = (r.prompt ? j.id + " · " : "") + detail(j), t = jobTime(j), p = jobPeak(j), pr = Math.round(100 * (j.progress || 0));
     var showBar = j.state === "running" || (j.state !== "done" && j.progress > 0);
-    return '<tr class="sh-row' + (selected === j.id ? " is-selected" : "") + '" data-job="' + esc(j.id) + '" tabindex="0">' +
+    return '<tr class="sh-row' + (selected === j.id ? " is-selected" : "") + '" data-job="' + esc(j.id) + '" data-state="' + esc(j.state) + '" data-progress="' + pr + '" tabindex="0">' +
       '<td class="sh-job"><span class="sh-cell"><span class="mac-row__title" title="' + esc(r.prompt || j.id) + '">' + title + '</span><span class="mac-row__sub" title="' + esc(j.message || sub) + '">' + esc(mid(sub, 90)) + "</span></span></td>" +
       '<td class="mac-hide-sm"><span class="sh-cell"><span>' + esc(r.model) + '</span><span class="mac-row__sub">' + esc(modelSub(j)) + "</span></span></td>" +
       '<td><span class="sh-status">' + badge(j) + (showBar ? '<span class="sh-prog"><i style="width:' + pr + '%"></i></span><span class="sh-pct">' + pr + "%</span>" : "") + "</span></td>" +
@@ -642,6 +900,443 @@
     });
   })();
 
+  // ---------- avatar inputs, options and estimate ----------
+  function inputEls(kind) {
+    var cap = kind === "audio" ? "audio" : "image";
+    return {
+      kind: cap, state: inputState[cap],
+      drop: $(cap + "-drop"), fileInput: $("f-" + cap + "-file"),
+      pick: $("pick-" + cap), clear: $("clear-" + cap),
+      name: $(cap + "-name"), prev: $(cap + "-prev"), or: $(cap + "-or"),
+      pathEl: $("f-" + cap), busy: $(cap + "-busy"), req: $("req-" + cap)
+    };
+  }
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1073741824) return (n / 1073741824).toFixed(1) + " GB";
+    if (n >= 1048576) return Math.round(n / 1048576) + " MB";
+    return Math.max(1, Math.round(n / 1024)) + " KB";
+  }
+  function buildPreview(st) {
+    var el = inputEls(st.kind), prev = el.prev;
+    prev.innerHTML = "";
+    st.previewEl = null;
+    if (!st.url) return;
+    var node;
+    if (st.kind === "audio") {
+      node = document.createElement("audio");
+      node.controls = true; node.preload = "metadata"; node.src = st.url;
+    } else {
+      node = document.createElement("img");
+      node.alt = "Selected image preview"; node.src = st.url;
+    }
+    st.previewEl = node;
+    prev.appendChild(node);
+  }
+  function setInputUi(st) {
+    var el = inputEls(st.kind), hasFile = !!st.file;
+    el.pick.hidden = false;
+    el.clear.hidden = !hasFile;
+    el.name.hidden = !hasFile;
+    el.name.textContent = hasFile ? st.name + (st.file && st.file.size != null ? " · " + fmtBytes(st.file.size) : "") : "";
+    el.prev.hidden = !hasFile || !st.url;
+    el.or.hidden = hasFile;
+    if (el.pathEl.parentNode) el.pathEl.parentNode.hidden = hasFile;
+    el.pathEl.disabled = hasFile;
+    var msg = "", bad = false;
+    if (st.error) { msg = st.error; bad = true; }
+    else if (st.uploading) msg = "Uploading…";
+    else if (hasFile && st.upload) msg = "Uploaded · ready to add";
+    el.busy.hidden = !msg;
+    el.busy.textContent = msg;
+    el.drop.classList.toggle("is-bad", bad);
+    el.drop.classList.toggle("has-file", hasFile);
+  }
+  function dropFileState(st) {
+    st.token += 1;
+    if (st.url && window.URL && URL.revokeObjectURL) { try { URL.revokeObjectURL(st.url); } catch (e) {} }
+    st.file = null; st.name = ""; st.url = null; st.previewEl = null;
+    st.uploading = false; st.upload = null; st.error = ""; st.promise = null;
+    var prev = $(st.kind + "-prev");
+    if (prev) prev.innerHTML = "";
+  }
+  function resetInput(kind) {
+    var cap = kind === "audio" ? "audio" : "image", st = inputState[cap], el = inputEls(cap);
+    dropFileState(st);
+    el.pathEl.value = "";
+    el.fileInput.value = "";
+    setInputUi(st);
+  }
+  function clearPicked(kind) { resetInput(kind); }
+  function validateFile(kind, file) {
+    if (!file) return "Pick a file first.";
+    if (!file.size) return "That file is empty.";
+    var name = String(file.name || ""), type = String(file.type || "").toLowerCase();
+    if (kind === "audio") {
+      var wavExt = /\.wav$/i.test(name);
+      var wavMime = /^audio\/(wav|x-wav|wave|vnd\.wave)$/.test(type);
+      if (!wavExt && !wavMime) return "Use a WAV audio file (.wav).";
+      return "";
+    }
+    var imgExt = /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
+    var imgMime = /^image\/(png|jpeg|jpg|webp|gif|bmp|x-ms-bmp)$/.test(type);
+    if (!imgExt && !imgMime) return "Use a PNG, JPG, WebP, GIF or BMP image.";
+    return "";
+  }
+  function uploadFile(kind, st) {
+    st.uploading = true; st.upload = null; st.error = "";
+    var token = st.token, fd = new FormData();
+    fd.append("file", st.file, st.name || st.file.name);
+    var h = {};
+    if (key) h["Authorization"] = "Bearer " + key;
+    setInputUi(st);
+    var pr = fetch(uploadsPath(), { method: "POST", headers: h, body: fd })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) {
+          if (!r.ok) throw new Error(d.error || ("Upload failed (HTTP " + r.status + ")."));
+          return d;
+        });
+      })
+      .then(function (d) {
+        if (token !== st.token) return;
+        if (!d || !d.id) throw new Error("The engine did not return an upload id.");
+        st.upload = d.id; st.uploading = false; st.error = "";
+      })
+      .catch(function (e) {
+        if (token !== st.token) return;
+        st.uploading = false; st.upload = null;
+        st.error = (e && e.message) || "Upload failed.";
+      })
+      .then(function () {
+        if (token === st.token) { st.promise = null; setInputUi(st); }
+      });
+    st.promise = pr;
+    return pr;
+  }
+  function acceptInputFile(kind, file) {
+    var cap = kind === "audio" ? "audio" : "image", st = inputState[cap], el = inputEls(cap);
+    var err = validateFile(cap, file);
+    dropFileState(st);
+    el.fileInput.value = "";
+    if (err) { st.error = err; setInputUi(st); return null; }
+    st.file = file; st.name = String(file.name || cap);
+    try { st.url = URL.createObjectURL(file); } catch (e) { st.url = null; }
+    el.prev.innerHTML = "";
+    buildPreview(st);
+    el.pathEl.value = "";
+    setInputUi(st);
+    uploadFile(cap, st);
+    return st.promise;
+  }
+  function hasInput(kind) {
+    var cap = kind === "audio" ? "audio" : "image", st = inputState[cap];
+    if (st.file) return true;
+    return !!String($("f-" + cap).value || "").trim();
+  }
+  function inputValue(kind) {
+    var cap = kind === "audio" ? "audio" : "image", st = inputState[cap];
+    if (st.file) return st.upload || "";
+    return String($("f-" + cap).value || "").trim();
+  }
+  function pendingUploads() {
+    var out = [];
+    ["image", "audio"].forEach(function (k) {
+      var st = inputState[k];
+      if (st.file && st.promise) out.push(st.promise);
+    });
+    return out;
+  }
+  function uploadError() {
+    var out = "";
+    ["image", "audio"].forEach(function (k) {
+      var st = inputState[k];
+      if (out || !st.file) return;
+      if (st.error) out = st.error;
+      else if (!st.uploading && !st.upload && !st.promise) out = "The file could not be uploaded. Pick it again.";
+    });
+    return out;
+  }
+  function wireInputs() {
+    ["image", "audio"].forEach(function (kind) {
+      var st = inputState[kind], el = inputEls(kind);
+      el.fileInput.addEventListener("change", function () {
+        var f = this.files && this.files[0];
+        if (f) acceptInputFile(kind, f);
+        this.value = "";
+      });
+      ["dragenter", "dragover"].forEach(function (ev) {
+        el.drop.addEventListener(ev, function (e) {
+          if (!e.dataTransfer) return;
+          e.preventDefault();
+          try { e.dataTransfer.dropEffect = "copy"; } catch (err) {}
+          el.drop.classList.add("is-over");
+        });
+      });
+      el.drop.addEventListener("dragleave", function (e) {
+        if (!el.drop.contains(e.relatedTarget)) el.drop.classList.remove("is-over");
+      });
+      el.drop.addEventListener("drop", function (e) {
+        e.preventDefault();
+        el.drop.classList.remove("is-over");
+        var files = e.dataTransfer && e.dataTransfer.files;
+        if (files && files.length) acceptInputFile(kind, files[0]);
+      });
+      el.pathEl.addEventListener("input", function () {
+        if (st.file) { dropFileState(st); el.fileInput.value = ""; }
+        if (st.error) st.error = "";
+        setInputUi(st);
+      });
+    });
+  }
+  function currentModel() {
+    var id = $("f-model").value;
+    for (var i = 0; i < models.length; i++) if (models[i].id === id) return models[i];
+    return null;
+  }
+  function isAvatar(m) {
+    if (!m) return false;
+    var vals = [m.id, m.name, m.family, m.adapter, m.kind, m.task, m.options && m.options.adapter];
+    return vals.some(function (v) { return /longcat|avatar/i.test(String(v || "")); });
+  }
+  function supportsAvatarFraming(model) {
+    return isAvatar(model) && ![model.id, model.family, model.adapter].includes("longcat-avatar-cuda");
+  }
+  function preferredModelId() {
+    var ok = models.filter(function (m) { return !m.error; });
+    function pick(test) {
+      for (var i = 0; i < ok.length; i++) if (test(ok[i])) return ok[i].id;
+      return "";
+    }
+    return pick(function (m) { return isAvatar(m) && m.installed && m.family !== "dummy"; }) ||
+      pick(function (m) { return m.installed && m.family !== "dummy"; }) ||
+      pick(function (m) { return isAvatar(m); }) ||
+      pick(function (m) { return m.family !== "dummy"; }) ||
+      (ok[0] ? ok[0].id : "");
+  }
+  function modelOptionHtml(m) {
+    var note = m.error ? " (unavailable)" : (m.installed ? "" : " (not installed)");
+    return '<option value="' + esc(m.id) + '"' + (m.error ? " disabled" : "") + (isAvatar(m) ? ' data-avatar="1"' : "") + ">" + esc(m.id + note + (isAvatar(m) ? " · Avatar" : "")) + "</option>";
+  }
+  function setModelValue(id) {
+    if (!id) return false;
+    var sel = $("f-model");
+    for (var i = 0; i < sel.options.length; i++) {
+      var opt = sel.options[i];
+      if (opt.value === id) {
+        if (opt.disabled) return false;
+        sel.value = id;
+        return true;
+      }
+    }
+    return false;
+  }
+  function updateAvatarUi() {
+    var av = isAvatar(currentModel());
+    var framing = supportsAvatarFraming(currentModel());
+    $("f-framing-wrap").hidden = !framing;
+    if (!framing) $("f-framing").value = "auto";
+    $("req-image").hidden = !av;
+    $("req-audio").hidden = !av;
+    return av;
+  }
+  function optFieldEl(key) {
+    return document.querySelector('#f-adv-grid [data-opt="' + key + '"]');
+  }
+  function syncSizeSelect() {
+    var sel = $("f-opt-size");
+    if (!sel) return;
+    var wEl = optFieldEl("width"), hEl = optFieldEl("height");
+    if (!wEl || !hEl) return;
+    var val = String(wEl.value || "").trim() + "x" + String(hEl.value || "").trim(), found = false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === val) { sel.value = val; found = true; break; }
+    }
+    if (!found) sel.value = "";
+  }
+  function renderEstimateOff() {
+    optState.estimate = null;
+    var estEl = $("f-est");
+    estEl.classList.add("is-off");
+    estEl.setAttribute("aria-disabled", "true");
+    $("f-est-big").textContent = "–";
+    $("f-est-meta").textContent = "";
+    $("f-est-warn").textContent = "";
+    $("f-est-issues").innerHTML = "";
+  }
+  function resetOptionsPanel() {
+    if (optState.estTimer) { clearTimeout(optState.estTimer); optState.estTimer = null; }
+    optState.estSeq++;
+    optState.model = ""; optState.loaded = false; optState.loading = false; optState.editable = false; optState.fields = []; optState.sizes = []; optState.estimate = null;
+    $("f-adv").hidden = true; $("f-adv").open = false; $("f-adv-grid").innerHTML = "";
+    $("f-opt-note").hidden = true;
+    renderEstimateOff();
+  }
+  function renderOptionsFallback(msg) {
+    if (optState.estTimer) { clearTimeout(optState.estTimer); optState.estTimer = null; }
+    optState.estSeq++;
+    optState.editable = false; optState.fields = []; optState.sizes = []; optState.estimate = null;
+    $("f-adv").hidden = true; $("f-adv").open = false; $("f-adv-grid").innerHTML = "";
+    $("f-opt-note").textContent = msg || "Options are unavailable for this model/adapter. Default settings will be used.";
+    $("f-opt-note").hidden = false;
+    renderEstimateOff();
+  }
+  function applyModelOptions(id, d) {
+    resetOptionsPanel();
+    optState.model = id;
+    if (!d || d.editable === false || !d.defaults || typeof d.defaults !== "object") { renderOptionsFallback(); return; }
+    var defaults = d.defaults, limits = d.limits || {}, hidden = {};
+    if (d.fixed_frames != null || limits.frames_rule === "fixed" || limits.fixed_frames != null) hidden.frames = 1;
+    var fields = [];
+    OPT_FIELDS.forEach(function (f) {
+      if (hidden[f.key]) return;
+      if (!Object.prototype.hasOwnProperty.call(defaults, f.key)) return;
+      if (defaults[f.key] == null) return;
+      fields.push(f.key);
+    });
+    if (!fields.length) { renderOptionsFallback(); return; }
+    var html = "";
+    var showSize = !!(d.sizes && d.sizes.length && fields.indexOf("width") >= 0 && fields.indexOf("height") >= 0);
+    if (showSize) {
+      html += '<label class="sh-field sh-field--full"><span class="sh-label">Size</span><select class="sh-input" id="f-opt-size"><option value="">Custom</option>';
+      d.sizes.forEach(function (s) {
+        if (!s || s.width == null || s.height == null) return;
+        html += '<option value="' + esc(s.width + "x" + s.height) + '">' + esc(s.label || (s.width + "×" + s.height)) + "</option>";
+      });
+      html += "</select></label>";
+    }
+    fields.forEach(function (key) {
+      var meta = null;
+      for (var i = 0; i < OPT_FIELDS.length; i++) if (OPT_FIELDS[i].key === key) { meta = OPT_FIELDS[i]; break; }
+      if (!meta) return;
+      var v = defaults[key];
+      if (meta.kind === "bool") {
+        html += '<label class="sh-field sh-check"><input type="checkbox" id="f-opt-' + key + '" data-opt="' + key + '"' + (v ? " checked" : "") + "><span>" + esc(meta.label) + "</span></label>";
+      } else {
+        var min = meta.min && limits[meta.min] != null ? limits[meta.min] : null;
+        var max = meta.max && limits[meta.max] != null ? limits[meta.max] : null;
+        html += '<label class="sh-field"><span class="sh-label">' + esc(meta.label) + '</span><input class="sh-input" type="number" id="f-opt-' + key + '" data-opt="' + key + '" value="' + esc(v) + '"' +
+          (meta.kind === "int" ? ' step="1"' : ' step="any"') +
+          (min != null ? ' min="' + esc(min) + '"' : "") + (max != null ? ' max="' + esc(max) + '"' : "") + "></label>";
+      }
+    });
+    optState.editable = true;
+    optState.fields = fields;
+    optState.sizes = showSize ? d.sizes : [];
+    $("f-adv-grid").innerHTML = html;
+    $("f-opt-note").hidden = true;
+    $("f-adv").hidden = false;
+    $("f-est").classList.remove("is-off");
+    $("f-est").removeAttribute("aria-disabled");
+    $("f-est-big").textContent = "–";
+    $("f-est-meta").textContent = "";
+    $("f-est-warn").textContent = "";
+    $("f-est-issues").innerHTML = "";
+    syncSizeSelect();
+  }
+  function parseOptInputs() {
+    var vals = {};
+    for (var i = 0; i < optState.fields.length; i++) {
+      var key = optState.fields[i], meta = null;
+      for (var j = 0; j < OPT_FIELDS.length; j++) if (OPT_FIELDS[j].key === key) { meta = OPT_FIELDS[j]; break; }
+      var el = optFieldEl(key);
+      if (!meta || !el) continue;
+      if (meta.kind === "bool") { vals[key] = !!el.checked; continue; }
+      var raw = String(el.value || "").trim();
+      if (!raw) return { ok: false, field: key, values: vals };
+      if (meta.kind === "int") {
+        if (!/^-?\d+$/.test(raw)) return { ok: false, field: key, values: vals };
+        vals[key] = parseInt(raw, 10);
+      } else {
+        var n = Number(raw);
+        if (!isFinite(n)) return { ok: false, field: key, values: vals };
+        vals[key] = n;
+      }
+    }
+    return { ok: true, values: vals };
+  }
+  function renderEstimateParseFail() {
+    $("f-est").classList.remove("is-off");
+    $("f-est").removeAttribute("aria-disabled");
+    $("f-est-big").textContent = "–";
+    $("f-est-meta").textContent = "Check the numbers above.";
+    $("f-est-warn").textContent = "";
+    $("f-est-issues").innerHTML = "";
+  }
+  function renderEstimate(d, values) {
+    d = d || {};
+    var fit = d.fit || {}, big = d.label || (d.seconds != null && isFinite(d.seconds) ? dur(d.seconds) : "–");
+    $("f-est-big").textContent = big;
+    var meta = [];
+    if (d.measured) meta.push("Measured on this Mac");
+    if (d.basis) meta.push(String(d.basis));
+    if (d.peak_bytes > 0) meta.push("Peak memory about " + fmtBytes(d.peak_bytes));
+    $("f-est-meta").textContent = meta.join(" · ");
+    var warn = [];
+    if (fit.reason) warn.push(String(fit.reason));
+    (d.warnings || []).forEach(function (w) { if (w && warn.indexOf(String(w)) < 0) warn.push(String(w)); });
+    $("f-est-warn").textContent = warn.join(" ");
+    var issues = Array.isArray(d.issues) ? d.issues : [];
+    $("f-est-issues").innerHTML = issues.map(function (it) {
+      var fix = it && it.fix != null && it.field ? ' <button type="button" class="mac-btn mac-btn--line mac-btn--sm" data-fix-field="' + esc(it.field) + '" data-fix-val="' + esc(String(it.fix)) + '">Use ' + esc(String(it.fix)) + "</button>" : "";
+      return '<div class="sh-issue">' + esc((it && it.message) || "") + fix + "</div>";
+    }).join("");
+  }
+  function renderEstimateError() {
+    $("f-est-big").textContent = "–";
+    $("f-est-meta").textContent = "Estimate unavailable for this model.";
+    $("f-est-warn").textContent = "";
+    $("f-est-issues").innerHTML = "";
+    optState.estimate = null;
+  }
+  function requestEstimateNow() {
+    if (optState.estTimer) { clearTimeout(optState.estTimer); optState.estTimer = null; }
+    var id = optState.model || $("f-model").value;
+    if (!id || !optState.editable) { renderEstimateOff(); return; }
+    var parsed = parseOptInputs();
+    if (!parsed.ok) {
+      optState.estSeq++;
+      optState.estimate = null;
+      renderEstimateParseFail();
+      return;
+    }
+    var valSeq = ++optState.estSeq;
+    api("POST", modelEstimatePath(id), parsed.values).then(function (d) {
+      if (valSeq !== optState.estSeq) return;
+      optState.estimate = d;
+      renderEstimate(d, parsed.values);
+    }).catch(function () {
+      if (valSeq !== optState.estSeq) return;
+      renderEstimateError();
+    });
+  }
+  function scheduleEstimate(delay) {
+    if (optState.estTimer) { clearTimeout(optState.estTimer); optState.estTimer = null; }
+    optState.estTimer = setTimeout(function () { optState.estTimer = null; requestEstimateNow(); }, delay == null ? 300 : delay);
+  }
+  function loadModelOptions(force) {
+    var m = currentModel();
+    var id = m ? m.id : $("f-model").value;
+    if (!id) { renderOptionsFallback(); return Promise.resolve(); }
+    if (!force && optState.model === id && (optState.loading || optState.loaded)) return Promise.resolve();
+    resetOptionsPanel();
+    optState.model = id;
+    optState.loading = true;
+    var seq = ++optState.seq;
+    return api("GET", modelOptionsPath(id)).then(function (d) {
+      if (seq !== optState.seq) return;
+      optState.loading = false;
+      applyModelOptions(id, d);
+      optState.loaded = true;
+      if (optState.editable) requestEstimateNow();
+    }).catch(function () {
+      if (seq !== optState.seq) return;
+      optState.loading = false;
+      optState.model = id;
+      renderOptionsFallback();
+      optState.loaded = true;
+    });
+  }
+
   // ---------- models ----------
   function renderModels() {
     if (!sys) return;
@@ -826,7 +1521,10 @@
   function refresh() {
     return Promise.all([
       api("GET", "/v1/system").then(function (s) { sys = s; }),
-      api("GET", "/v1/jobs?limit=100").then(function (d) { jobs = {}; d.jobs.forEach(function (j) { jobs[j.id] = j; }); })
+      api("GET", "/v1/jobs?limit=100").then(function (d) {
+        jobs = {}; d.jobs.forEach(function (j) { jobs[j.id] = j; });
+        if (selected && !jobs[selected]) { selected = null; detailLastKey = null; resetLog(); }
+      })
     ]).then(function () { offline = ""; renderAll(); if (settings) renderStrip();
         if (conn === "live") { if (peerLive()) startPolling(); else stopPolling(); }
         if (models.some(function (m) { return m.state === "loading" || m.state === "waiting_for_memory"; })) loadModels();
@@ -835,12 +1533,17 @@
   }
   function loadModels() {
     return api("GET", "/v1/models").then(function (d) {
-      models = d.models;
-      $("f-model").innerHTML = models.map(function (m) {
-        var note = m.error ? " (unavailable)" : (m.installed ? "" : " (not installed)");
-        return '<option value="' + esc(m.id) + '"' + (m.error ? " disabled" : "") + ">" + esc(m.id + note) + "</option>";
-      }).join("");
+      models = d.models || [];
+      var sel = $("f-model"), prev = sel.value, av = [], other = [];
+      models.forEach(function (m) { (isAvatar(m) ? av : other).push(m); });
+      function group(label, list) {
+        if (!list.length) return "";
+        return '<optgroup label="' + esc(label) + '">' + list.map(modelOptionHtml).join("") + "</optgroup>";
+      }
+      sel.innerHTML = group("Avatar", av) + group("Other models", other);
+      if (!setModelValue(prev)) { var pref = preferredModelId(); if (pref) setModelValue(pref); }
       renderModels(); renderCatalog();
+      if (!$("sheet").hidden) { updateAvatarUi(); loadModelOptions(false); }
     }).catch(function () {});
   }
 
@@ -885,13 +1588,27 @@
   function openSheet(model) {
     lastFocus = document.activeElement;
     $("err").textContent = "";
-    if (model) $("f-model").value = model;
+    if (model) setModelValue(model);
+    else { var pref = preferredModelId(); if (pref) setModelValue(pref); }
     if (settings) $("f-rung").value = String(rungAt(settings.efficiency).at);
     setJobMode("");
+    $("f-framing").value = "auto";
+    updateAvatarUi();
     $("sheet").hidden = false;
+    resetOptionsPanel();
+    loadModelOptions(true);
     setTimeout(function () { $("f-model").focus(); }, 0);
   }
-  function closeSheet() { $("sheet").hidden = true; if (lastFocus && lastFocus.focus) lastFocus.focus(); }
+  function closeSheet() {
+    $("sheet").hidden = true;
+    if (optState.estTimer) { clearTimeout(optState.estTimer); optState.estTimer = null; }
+    optState.estSeq++;
+    if (lastFocus && lastFocus.focus) lastFocus.focus();
+  }
+  function resetSheetInputs() {
+    $("f-prompt").value = "";
+    $("f-framing").value = "auto";
+  }
   function setJobMode(m) {
     jmode = m;
     document.querySelectorAll("#f-mode [data-jmode]").forEach(function (b) {
@@ -909,23 +1626,88 @@
     sel.value = keep && sel.querySelector('option[value="' + keep + '"]') ? keep : String(rungAt(settings ? settings.efficiency : 0.5).at);
     if (!$("sheet").hidden) setJobMode(jmode);
   }
-  function submitJob() {
-    var f = new FormData($("newjob"));
-    var seed = parseInt(f.get("seed") || "42", 10), pri = parseInt(f.get("priority") || "0", 10);
-    if (!f.get("model")) { $("err").textContent = "Pick a model first."; return; }
-    if (isNaN(seed) || isNaN(pri)) { $("err").textContent = "Seed and priority must be whole numbers."; return; }
-    var body = { model: f.get("model"), seed: seed, priority: pri, client: "dashboard" };
-    var p = (f.get("prompt") || "").trim(); if (p) body.prompt = p;
-    ["image", "audio"].forEach(function (k) { var v = (f.get(k) || "").trim(); if (v) { body.inputs = body.inputs || {}; body.inputs[k] = v; } });
-    if (jmode) {  // per-job override; "Use default" sends nothing and the engine fills it in
-      body.params = { mode: jmode };
-      if (jmode === "low_memory") body.params.efficiency = parseFloat($("f-rung").value);
+  async function submitJob() {
+    if (submitting) return;
+    var errEl = $("err");
+    errEl.textContent = "";
+    var modelId = $("f-model").value, m = currentModel();
+    if (!modelId || !m) { errEl.textContent = "Pick a model first."; return; }
+    var seedRaw = String($("f-seed").value || "").trim(), priRaw = String($("f-priority").value || "").trim();
+    if (!/^-?\d+$/.test(seedRaw) || !/^-?\d+$/.test(priRaw)) { errEl.textContent = "Seed and priority must be whole numbers."; return; }
+    var seed = parseInt(seedRaw, 10), pri = parseInt(priRaw, 10);
+    var av = isAvatar(m);
+    if (av) {
+      if (!hasInput("image")) { errEl.textContent = "Avatar needs a portrait image."; return; }
+      if (!hasInput("audio")) { errEl.textContent = "Avatar needs a WAV audio clip."; return; }
     }
-    $("err").textContent = ""; $("submitbtn").disabled = true;
-    api("POST", "/v1/jobs", body).then(function (j) {
-      closeSheet(); setView("queue", true); selected = null; return refresh();
-    }).catch(function (err) { $("err").textContent = err.message; })
-      .then(function () { $("submitbtn").disabled = false; });
+    var parsedOpts = null;
+    if (optState.editable) {
+      parsedOpts = parseOptInputs();
+      if (!parsedOpts.ok) {
+        $("f-adv").hidden = false;
+        $("f-adv").open = true;
+        errEl.textContent = "Check the advanced settings: enter a number for every field.";
+        var fe = optFieldEl(parsedOpts.field);
+        if (fe && fe.focus) fe.focus();
+        return;
+      }
+    }
+    var ue = uploadError();
+    if (ue) { errEl.textContent = ue; return; }
+    var pending = pendingUploads();
+    submitting = true;
+    var btn = $("submitbtn");
+    btn.disabled = true;
+    if (pending.length) btn.textContent = "Uploading…";
+    try {
+      if (pending.length) await Promise.all(pending);
+      ue = uploadError();
+      if (ue) { errEl.textContent = ue; return; }
+      var body = { model: modelId, seed: seed, priority: pri, client: "dashboard" };
+      var prompt = ($("f-prompt").value || "").trim();
+      if (prompt) body.prompt = prompt;
+      var inputs = {};
+      ["image", "audio"].forEach(function (k) {
+        if (!hasInput(k)) return;
+        var v = inputValue(k);
+        if (v) inputs[k] = v;
+      });
+      if (Object.keys(inputs).length) body.inputs = inputs;
+      var params = {};
+      if (optState.editable && parsedOpts) {
+        var vals = parsedOpts.values;
+        ["width", "height", "frames", "steps", "guidance"].forEach(function (k) {
+          if (Object.prototype.hasOwnProperty.call(vals, k)) body[k] = vals[k];
+        });
+        ["shift", "vae_tile", "audio_guidance"].forEach(function (k) {
+          if (Object.prototype.hasOwnProperty.call(vals, k)) params[k] = vals[k];
+        });
+      }
+      if (jmode) {
+        params.mode = jmode;
+        if (jmode === "low_memory") params.efficiency = parseFloat($("f-rung").value);
+      }
+      if (supportsAvatarFraming(currentModel())) {
+        var fr = $("f-framing").value;
+        if (fr === "auto" || fr === "full" || fr === "small") params.framing = fr;
+      }
+      if (Object.keys(params).length) body.params = params;
+      await api("POST", "/v1/jobs", body);
+      resetSheetInputs();
+      resetInput("image"); resetInput("audio");
+      closeSheet();
+      setView("queue", true);
+      selected = null;
+      resetLog();
+      detailLastKey = null;
+      await refresh();
+    } catch (err) {
+      errEl.textContent = (err && err.message) || "Could not add the request.";
+    } finally {
+      submitting = false;
+      btn.disabled = false;
+      btn.textContent = "Add to queue";
+    }
   }
 
   // ---------- events ----------
@@ -933,7 +1715,34 @@
     var t = e.target.closest("button, tr[data-job], .mac-nav");
     if (!t) return;
     var d = t.dataset;
-    if (d.cancel) { e.stopPropagation(); api("DELETE", "/v1/jobs/" + encodeURIComponent(d.cancel)).then(refresh); }
+    if (d.pick) { var pel = inputEls(d.pick); if (pel.fileInput) pel.fileInput.click(); }
+    else if (d.clear) resetInput(d.clear);
+    else if (d.fixField) {
+      var fel = optFieldEl(d.fixField);
+      if (fel) {
+        if (fel.type === "checkbox") fel.checked = d.fixVal !== "false" && d.fixVal !== "";
+        else fel.value = d.fixVal;
+        syncSizeSelect();
+        scheduleEstimate(0);
+      }
+    }
+    else if (d.copypath) {
+      copyText(d.copypath); t.textContent = "Copied";
+      setTimeout(function () { if (t.parentNode) t.textContent = "Copy path"; }, 1200);
+    }
+    else if (d.retry) {
+      t.disabled = true; t.textContent = "Retrying…";
+      api("POST", jobRetryPath(d.retry), {}).then(function (j) {
+        resetLog();
+        if (j && j.id) { selected = j.id; detailLastKey = null; }
+        return refresh();
+      }).catch(function (err) {
+        t.disabled = false; t.textContent = "Retry";
+        $("status").textContent = (err && err.message) || "Could not retry the request.";
+      });
+    }
+    else if (d.logtoggle) toggleLog(d.logtoggle);
+    else if (d.cancel) { e.stopPropagation(); api("DELETE", "/v1/jobs/" + encodeURIComponent(d.cancel)).then(refresh); }
     else if (d.unload) api("POST", "/v1/pool/release", { key: d.unload }).then(refresh);
     else if (d.mload || d.munload || d.mwait) {
       t.disabled = true;
@@ -958,7 +1767,30 @@
     else if (d.filterJump) { setView("queue", true); setFilter(d.filterJump); }
     else if (d.filter) setFilter(d.filter);
     else if (d.jmode !== undefined) setJobMode(d.jmode);
-    else if (d.job) { selected = selected === d.job ? null : d.job; renderQueue(); }
+    else if (d.job) { resetLog(); selected = selected === d.job ? null : d.job; renderQueue(); }
+  });
+  $("f-model").addEventListener("change", function () { updateAvatarUi(); loadModelOptions(true); });
+  $("f-adv-grid").addEventListener("input", function (e) {
+    var t = e.target;
+    if (!t || !t.dataset || t.id === "f-opt-size") return;
+    if (t.dataset.opt) {
+      if (t.dataset.opt === "width" || t.dataset.opt === "height") syncSizeSelect();
+      scheduleEstimate(300);
+    }
+  });
+  $("f-adv-grid").addEventListener("change", function (e) {
+    var t = e.target;
+    if (!t || !t.dataset) return;
+    if (t.id === "f-opt-size") {
+      var v = t.value, s = null;
+      optState.sizes.forEach(function (x) { if (x && String(x.width + "x" + x.height) === v) s = x; });
+      if (s) {
+        var wEl = optFieldEl("width"), hEl = optFieldEl("height");
+        if (wEl) wEl.value = s.width;
+        if (hEl) hEl.value = s.height;
+      }
+      scheduleEstimate(150);
+    } else if (t.dataset.opt && t.type === "checkbox") scheduleEstimate(150);
   });
   $("sheet").addEventListener("mousedown", function (e) { if (e.target === this) closeSheet(); });
   $("f-rung").addEventListener("change", function () { setJobMode(jmode); });
@@ -971,7 +1803,7 @@
     if (e.key === "Escape") {
       if (sheetOpen) { closeSheet(); e.preventDefault(); return; }
       if (e.target.id === "search" || query) { $("search").value = ""; query = ""; $("search").blur(); renderQueue(); return; }
-      if (selected) { selected = null; renderQueue(); }
+      if (selected) { resetLog(); selected = null; renderQueue(); }
       return;
     }
     if (sheetOpen) {
@@ -985,6 +1817,8 @@
   });
   window.addEventListener("hashchange", function () { setView(location.hash.slice(1), false); });
 
+  applyPlatform();
+  wireInputs();
   setView(location.hash.slice(1) || "queue", false);
   refresh(); loadModels(); loadSettings(); loadCatalog(); connect();
   setInterval(function () { if (!pollTimer) refresh(); }, 15000);

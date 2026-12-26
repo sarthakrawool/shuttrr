@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Union
+
+from shutter.core import host
 
 __all__ = ["LADDER", "RUNG_IDS", "MODES", "ModeChoice", "rung_for", "rung", "resolve_mode", "fit_to_budget",
            "ladder_with_measurements", "measured_path", "load_measured", "save_measured",
@@ -191,18 +192,7 @@ def load_measured(path: Optional[Union[str, os.PathLike]] = None) -> dict[str, A
 def save_measured(data: Mapping[str, Any], path: Optional[Union[str, os.PathLike]] = None) -> Path:
     """Write atomically (temp file + rename) so a reader never sees half a file."""
     p = Path(path) if path is not None else measured_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".measured.", dir=str(p.parent))
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=1, sort_keys=True)
-        os.replace(tmp, p)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    host.atomic_write_text(p, json.dumps(data, indent=1, sort_keys=True))
     return p
 
 

@@ -27,10 +27,13 @@ import json
 import os
 import platform
 import re
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from shutter.core import host
 
 ENDPOINT = os.environ.get("SHUTTER_TELEMETRY_URL", "https://telemetry.shuttrr.sarthakrawool.com/v1/report")
 SCHEMA = 1
@@ -104,8 +107,15 @@ def mac_class() -> dict[str, Any]:
     except Exception:
         out["chip"] = None
     try:
-        import subprocess
-        b = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2).stdout)
+        if sys.platform == "darwin":
+            import subprocess
+            b = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+                                   timeout=2).stdout)
+        else:
+            from shutter.core.memory import default_probe
+            b = int(default_probe().sample().total)
+        if b <= 0:
+            raise ValueError("total memory unavailable")
         gb = b / 1024**3
         out["memory_gb"] = min(MAC_SIZES_GB, key=lambda x: abs(x - gb))
     except Exception:
@@ -299,9 +309,7 @@ class Telemetry:
     def _save(self) -> None:
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.state, indent=1))
-            os.replace(tmp, self.path)
+            host.atomic_write_text(self.path, json.dumps(self.state, indent=1))
         except OSError:
             pass
 

@@ -21,6 +21,7 @@ __all__ = ["Registry", "UnknownModel", "AdapterUnavailable", "BUILTIN_FAMILIES"]
 
 BUILTIN_FAMILIES: dict[str, str] = {
     "longcat-avatar": "shutter.adapters.longcat:LongCatAvatarAdapter",
+    "longcat-avatar-cuda": "shutter.adapters.longcat_cuda:LongCatAvatarCudaAdapter",
     "fish-drama3": "shutter.adapters.drama3:Drama3Adapter",
     "wan": "shutter.adapters.wan:WanAdapter",
     "z-image": "shutter.adapters.zimage:ZImageAdapter",

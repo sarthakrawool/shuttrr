@@ -673,7 +673,8 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         print(f"Removed {home}" + (f", kept {res['kept'][0]}" if res["kept"] else "") + ".")
         if models_dir:
             print(f"Models in {models_dir} were not touched.")
-        print("To remove the app too, drag Shuttrr.app to the Trash.")
+        print("To remove the app too, drag Shuttrr.app to the Trash." if sys.platform == "darwin" else
+              "To remove the app too, uninstall the Shuttrr app or launcher for this system.")
     return 0
 
 

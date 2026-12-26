@@ -50,6 +50,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
+from shutter.core import host
 from shutter.types import GB
 
 __all__ = ["Reading", "FastMacProbe", "SampleProbe", "default_fast_probe", "wired_limit_bytes", "AdaptiveConfig",
@@ -200,8 +201,10 @@ def default_fast_probe():
 
 def wired_limit_bytes(probe: Optional[FastMacProbe] = None) -> int:
     """The GPU (wired) memory cap: ``iogpu.wired_limit_mb`` when set, else Metal's recommended working set, else 0."""
+    if sys.platform != "darwin":
+        return 0
     try:
-        mb = (probe or FastMacProbe()).sysctl_int("iogpu.wired_limit_mb") if sys.platform == "darwin" else 0
+        mb = (probe or FastMacProbe()).sysctl_int("iogpu.wired_limit_mb")
     except Exception:
         mb = 0
     if mb:
@@ -397,7 +400,7 @@ class AdaptiveController:
             self._comp_ref = r.compressed           # compressor shrank: new floor
         comp_grew = r.compressed - self._comp_ref
         if r.swap_used < self._swap_ref:
-            self._swap_ref = r.swap_used          # macOS gave some back: that is the new floor
+            self._swap_ref = r.swap_used          # the OS gave some back: that is the new floor
         h = self.headroom(r, now)
         w = self.wired_room(r)
         room = h if w is None else min(h, w)
@@ -412,7 +415,7 @@ class AdaptiveController:
         swap_grew = r.swap_used - self._swap_ref
         if r.pressure == PRESSURE_CRITICAL and (self.units > self.cfg.min_units or self.window > self.cfg.min_window):
             plan = self._shrink(now, self.units - self.cfg.min_units, self.window - self.cfg.min_window,
-                                "macOS reports critical memory pressure")
+                                f"{host.platform_name()} reports critical memory pressure")
         elif swap_grew > self.cfg.swap_step_bytes and (self.units > self.cfg.min_units or
                                                          self.window > self.cfg.min_window):
             need = max(1, math.ceil((swap_grew + max(0, -room)) / self.unit))
@@ -421,10 +424,11 @@ class AdaptiveController:
             self._swap_ref = r.swap_used
         elif comp_grew > self.cfg.compress_shed_bytes and self.units > self.cfg.min_units:
             need = max(1, math.ceil((comp_grew - self.cfg.compress_hold_bytes) / self.unit))
-            plan = self._shrink(now, need, 0, f"macOS compressed {comp_grew / GB:.1f} GB of other memory")
+            plan = self._shrink(now, need, 0, f"{host.platform_name()} compressed {comp_grew / GB:.1f} GB of "
+                                              f"other memory")
             self._comp_ref = r.compressed - self.cfg.compress_hold_bytes    # count only further growth next
         elif r.pressure == PRESSURE_WARN and self.units > self.cfg.min_units:
-            plan = self._shrink(now, 1, 0, "macOS reports memory pressure (warn)")
+            plan = self._shrink(now, 1, 0, f"{host.platform_name()} reports memory pressure (warn)")
         elif room < 0 and (self.units > self.cfg.min_units or self.window > self.cfg.min_window):
             need = math.ceil(-room / self.unit)
             extra_w = 0

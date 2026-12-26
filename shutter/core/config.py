@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from shutter.core import host
+
 __all__ = ["Config", "default_home", "auto_headroom", "add_private_bin"]
 
 DEFAULT_GPU_LOCK_DIRS_MAC = ["~/studio-gpu.lock.d", "~/ImaginationStudio/queue/.render.lock"]
@@ -229,12 +231,8 @@ class Config:
 
     def save(self, path: Optional[str] = None) -> str:
         path = os.path.expanduser(path or self.path)
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.replace(tmp, path)
+        text = json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
+        host.atomic_write_text(path, text)
         self.path = path
         return path
 
