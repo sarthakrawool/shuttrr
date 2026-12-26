@@ -1,0 +1,4 @@
+# Test-only dependencies for tests/test_avatar_windows_dashboard_browser.py
+# Install:  uv pip install -r tests/fixtures/avatar_windows/requirements-browser.txt
+# Browser:  python -m playwright install chromium
+playwright>=1.66
