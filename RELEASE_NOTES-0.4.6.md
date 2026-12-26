@@ -41,9 +41,8 @@ FIXES
 
 UPDATES
 
-- macOS auto-update (Sparkle) for 0.4.6 follows as a small patch release while the signing key is
-  restored. This release does not include an appcast feed or a signed Sparkle update; install
-  this version from the download attached to this release.
+- macOS auto-update (Sparkle) is live for 0.4.6: the signed `appcast.xml` feed ships with this
+  release alongside the DMG and ZIP, so installed copies update from it.
 
 NOTES
 
