@@ -1,8 +1,9 @@
 """In-process fake Shuttrr engine for browser acceptance tests.
 
 Serves the production dashboard HTML and static assets straight from the repository, and
-answers every /v1 route from in-memory fixtures. It never imports shutter.*, never loads a
-model, never touches a real Shuttrr home and never submits a real job.
+answers every /v1 route from in-memory fixtures (including job retry and per-job logs).
+It never imports shutter.*, never loads a model, never touches a real Shuttrr home and
+never submits a real job.
 """
 
 from __future__ import annotations
@@ -94,6 +95,10 @@ def make_job(
     priority: int = 0,
     client: str = "dashboard",
     params: dict | None = None,
+    progress: float = 0.0,
+    stage: str = "",
+    message: str = "",
+    result: dict | None = None,
 ) -> dict:
     created = _now()
     job = {
@@ -102,14 +107,14 @@ def make_job(
         "created_at": created,
         "started_at": None,
         "finished_at": None,
-        "progress": 0.0,
-        "stage": "",
-        "message": "",
+        "progress": progress,
+        "stage": stage,
+        "message": message,
         "eta_s": None,
         "eta_decode_known": True,
         "expected_s": None,
         "cancel_requested": False,
-        "result": None,
+        "result": dict(result) if isinstance(result, dict) else result,
         "node": "local",
         "client": client,
         "request": {
@@ -151,6 +156,7 @@ class FakeEngine:
         self.settings: dict = fixture_settings()
         self.jobs: dict[str, dict] = {}
         self.job_order: list[str] = []
+        self.job_logs: dict[str, list[dict]] = {}
         self.uploads: dict[str, dict] = {}
         self.upload_order: list[str] = []
         self.requests: list[dict] = []
@@ -227,6 +233,7 @@ class FakeEngine:
             job = make_job(job_id, **kwargs)
             self.jobs[job_id] = job
             self.job_order.append(job_id)
+            self.job_logs.setdefault(job_id, [])
             return job
 
     def transition(self, job_id: str, state: str, *, progress: float | None = None, stage: str | None = None,
@@ -298,6 +305,14 @@ class FakeEngine:
         return f"upload{self.upload_seq:04d}"
 
     def _emit_locked(self, event: dict) -> None:
+        job_id = event.get("job_id")
+        if job_id:
+            data = event.get("data") or {}
+            line = {"ts": _now(), "kind": event.get("kind", "")}
+            for key in ("state", "progress", "stage", "eta_s", "message", "output"):
+                if key in data and data[key] not in (None, ""):
+                    line[key] = data[key]
+            self.job_logs.setdefault(job_id, []).append(line)
         for q in list(self._subscribers):
             q.put(event)
 
@@ -372,7 +387,7 @@ class FakeEngine:
             self._submit(h, raw)
             return
         if path.startswith("/v1/jobs/"):
-            self._job_route(h, method, path, raw)
+            self._job_route(h, method, path, query, raw)
             return
         if path == "/v1/files" and method == "POST":
             self._upload(h, raw, query)
@@ -507,11 +522,12 @@ class FakeEngine:
                 job["request"]["negative_prompt"] = body["negative_prompt"]
             self.jobs[job_id] = job
             self.job_order.append(job_id)
+            self.job_logs.setdefault(job_id, [])
             payload = json.loads(json.dumps(job))
             self._emit_locked({"kind": "job.queued", "job_id": job_id, "data": {"state": "queued"}})
         self._send_json(h, 201, payload)
 
-    def _job_route(self, h: BaseHTTPRequestHandler, method: str, path: str, raw: bytes) -> None:
+    def _job_route(self, h: BaseHTTPRequestHandler, method: str, path: str, query: dict, raw: bytes) -> None:
         rest = path[len("/v1/jobs/"):]
         parts = rest.split("/")
         job_id = parts[0]
@@ -542,6 +558,43 @@ class FakeEngine:
             return
         if tail == "heartbeat" and method == "POST":
             self._send_json(h, 200, json.loads(json.dumps(job)))
+            return
+        if tail == "retry" and method == "POST":
+            with self.lock:
+                new_id = self._next_job_id()
+                request = json.loads(json.dumps(job["request"]))
+                request["output"] = None
+                clone = make_job(
+                    new_id,
+                    state="queued",
+                    model=request["model"],
+                    prompt=request.get("prompt", ""),
+                    inputs=request.get("inputs") if isinstance(request.get("inputs"), dict) else {},
+                    seed=request.get("seed", 42),
+                    priority=request.get("priority", 0),
+                    client=job.get("client", "dashboard"),
+                    params=request.get("params") if isinstance(request.get("params"), dict) else {},
+                )
+                clone["request"] = request
+                self.jobs[new_id] = clone
+                self.job_order.append(new_id)
+                self.job_logs.setdefault(new_id, [])
+                payload = json.loads(json.dumps(clone))
+                self._emit_locked({"kind": "job.queued", "job_id": new_id, "data": {"state": "queued"}})
+            self._send_json(h, 201, payload)
+            return
+        if tail == "log" and method == "GET":
+            since_raw = (query.get("since") or ["0"])[0]
+            try:
+                since = float(since_raw)
+            except (TypeError, ValueError):
+                since = 0.0
+            with self.lock:
+                lines = [dict(line) for line in self.job_logs.get(job_id, []) if line["ts"] > since]
+                state = job["state"]
+                result = job.get("result") if isinstance(job.get("result"), dict) else {}
+                error_detail = result.get("error_detail") or job.get("message") or None
+            self._send_json(h, 200, {"state": state, "lines": lines, "error_detail": error_detail})
             return
         self._send_json(h, 404, {"error": "not found"})
 

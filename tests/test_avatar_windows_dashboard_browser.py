@@ -8,12 +8,15 @@ static assets) from an in-process fake engine on loopback. The fake engine imple
 * no network beyond the local dashboard under test (asserted on every page);
 * base tests drive the existing DOM at ``3276e79``;
 * Windows/Avatar parity checks are driven only by the published DOM contract in
-  ``tests/fixtures/avatar_windows/ui_contract.py`` and skip cleanly until it is populated.
+  ``tests/fixtures/avatar_windows/ui_contract.py``, derived from the landed UI worker
+  dashboard; set ``AVATAR_WINDOWS_DASHBOARD_HTML`` to point the suite at that dashboard
+  without modifying the repo copy (static assets default to its sibling ``static/``).
 """
 
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import time
 from pathlib import Path
@@ -27,8 +30,14 @@ playwright_api = pytest.importorskip(
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DASHBOARD = REPO_ROOT / "shutter" / "server" / "dashboard.html"
-STATIC_DIR = REPO_ROOT / "shutter" / "server" / "static"
+# Test-only override so the same suite can drive the landed UI worker dashboard without
+# editing the repo's dashboard. Static assets default to the dashboard's sibling static/.
+DASHBOARD = Path(
+    os.environ.get("AVATAR_WINDOWS_DASHBOARD_HTML", str(REPO_ROOT / "shutter" / "server" / "dashboard.html"))
+).expanduser().resolve()
+STATIC_DIR = Path(
+    os.environ.get("AVATAR_WINDOWS_STATIC_DIR", str(DASHBOARD.parent / "static"))
+).expanduser().resolve()
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "avatar_windows"
 
 AVATAR_MODEL = "longcat-avatar-1.6-8bit"
@@ -120,16 +129,18 @@ def open_new_request(page) -> None:
 
 
 def uses_file_inputs(page) -> bool:
-    field = page.locator('input[name="image"]').first
-    return field.count() > 0 and (field.get_attribute("type") or "").lower() == "file"
+    field = page.locator('input[type="file"][name="image"], #f-image-file').first
+    return field.count() > 0
 
 
 def fill_media_fields(page, engine: FakeEngine, *, image_path: str = IMAGE_PATH,
                       audio_path: str = AUDIO_PATH) -> dict:
     """Fill image/audio with paths on the base form, or upload fixtures on the landed UI."""
     if uses_file_inputs(page):
-        image_upload = upload_via_input(page, engine, 'input[name="image"]', START_PNG)
-        audio_upload = upload_via_input(page, engine, 'input[name="audio"]', VOICE_WAV)
+        # The landed UI has both a hidden file input and a path input sharing name="image";
+        # target the file inputs by id to avoid Playwright strict-mode ambiguity.
+        image_upload = upload_via_input(page, engine, "#f-image-file", START_PNG)
+        audio_upload = upload_via_input(page, engine, "#f-audio-file", VOICE_WAV)
         return {"image": image_upload["id"], "audio": audio_upload["id"]}
     page.fill('input[name="image"]', image_path)
     page.fill('input[name="audio"]', audio_path)
@@ -391,6 +402,9 @@ def test_rejected_submission_shows_role_alert_and_recovers(page, engine):
     open_new_request(page)
     page.select_option("#f-model", AVATAR_MODEL)
     page.fill('textarea[name="prompt"]', AVATAR_PROMPT)
+    # The landed UI requires image + WAV for Avatar before it posts; fill them so the
+    # server 400 from POST /v1/jobs is what surfaces in the role=alert hook.
+    fill_media_fields(page, engine)
     page.click("#submitbtn")
 
     err = page.locator("#err")
@@ -501,16 +515,35 @@ def test_published_image_and_wav_pick_upload_previews_and_submit(page, engine):
 
 
 def test_published_upload_failure_is_shown_in_the_error_hook(page, engine):
-    require_contract("new-request", "image-input", "error")
-    engine.upload_error = (413, {"error": "file is larger than max_upload_mb", "detail": "file is larger than max_upload_mb"})
+    require_contract(
+        "new-request", "image-input", "audio-input", "image-status", "audio-status",
+        "submit", "error",
+    )
+    message = "file is larger than max_upload_mb"
+    engine.upload_error = (413, {"error": message, "detail": message})
     open_contract_new_request(page)
     page.set_input_files(selector("image-input"), str(START_PNG))
 
+    # Landed UI shows upload failures inline inside the drop zone, with .is-bad on the drop.
+    image_status = page.locator(selector("image-status")).first
+    playwright_api.expect(image_status).to_be_visible()
+    playwright_api.expect(image_status).to_contain_text("larger than max_upload_mb")
+    assert page.locator("#image-drop").evaluate("el => el.classList.contains('is-bad')")
+
+    page.set_input_files(selector("audio-input"), str(VOICE_WAV))
+    audio_status = page.locator(selector("audio-status")).first
+    playwright_api.expect(audio_status).to_be_visible()
+    playwright_api.expect(audio_status).to_contain_text("larger than max_upload_mb")
+
+    # Submitting surfaces the same upload error in the sheet-level role=alert hook and
+    # posts neither an upload nor a job.
+    page.locator(selector("submit")).first.click()
     err = page.locator(selector("error")).first
     playwright_api.expect(err).to_be_visible()
     playwright_api.expect(err).to_contain_text("larger than max_upload_mb")
     assert err.get_attribute("role") == "alert"
     assert engine.uploads == {}
+    assert engine.posted("/v1/jobs") == []
 
 
 def test_published_done_job_fetches_and_shows_output_preview(page, engine):
@@ -542,6 +575,8 @@ def test_published_done_job_fetches_and_shows_output_preview(page, engine):
         media.wait_for(state="attached")
     src = media_src(media)
     assert "/v1/jobs/job0001/output" in src
+    # Landed previews use loading="lazy", so bring the media into view before waiting for the GET.
+    media.scroll_into_view_if_needed()
     wait_until(
         lambda: any(r["method"] == "GET" and r["path"] == "/v1/jobs/job0001/output" for r in engine.requests),
         message="GET /v1/jobs/job0001/output",
@@ -567,6 +602,10 @@ def test_published_failed_job_shows_failure_panel(page, engine):
     except playwright_api.Error:
         row.click()
         panel.wait_for(state="visible")
+    wait_until(
+        lambda: "out of memory" in panel.inner_text().lower() or "failed" in panel.inner_text().lower(),
+        message="failure text in the failed job panel",
+    )
     text = panel.inner_text().lower()
     assert "out of memory" in text or "failed" in text
 
@@ -574,7 +613,7 @@ def test_published_failed_job_shows_failure_panel(page, engine):
 def test_published_ui_tolerates_missing_model_options_and_estimate(page, engine):
     require_contract(
         "new-request", "model-list", "model-option", "image-input", "audio-input",
-        "prompt-input", "submit",
+        "prompt-input", "submit", "model-options", "options-note", "estimate",
     )
     engine.options_response = (404, {"error": "request options are not available"})
     engine.estimate_response = (503, {"error": "estimate is not available"})
@@ -586,23 +625,29 @@ def test_published_ui_tolerates_missing_model_options_and_estimate(page, engine)
     image_upload = upload_via_input(page, engine, selector("image-input"), START_PNG)
     audio_upload = upload_via_input(page, engine, selector("audio-input"), VOICE_WAV)
 
-    options_sel = selector("model-options")
-    if options_sel:
-        controls = page.locator(options_sel).first
-        controls.wait_for(state="attached")
-        disabled = controls.evaluate(
-            """el => !!el.disabled || el.getAttribute('aria-disabled') === 'true'
-                || !!el.querySelector(':disabled')
-                || !!el.querySelector('[aria-disabled="true"]')"""
-        )
-        assert disabled, "request-options controls must be disabled when options are unavailable"
+    # Landed UI hides #f-adv when request-options are unavailable; a generic UI may instead
+    # disable its controls. Accept either unavailable state.
+    controls = page.locator(selector("model-options")).first
+    controls.wait_for(state="attached")
+    unavailable = controls.evaluate(
+        """el => {
+            if (el.hidden || el.closest('[hidden]')) return true;
+            const style = getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') return true;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') return true;
+            return !!el.querySelector(':disabled') || !!el.querySelector('[aria-disabled="true"]');
+        }"""
+    )
+    assert unavailable, "request-options controls must be hidden or disabled when options are unavailable"
 
-    estimate_sel = selector("estimate")
-    if estimate_sel:
-        estimate = page.locator(estimate_sel).first
-        estimate.wait_for(state="attached")
-        text = estimate.inner_text().strip()
-        assert not any(ch.isdigit() for ch in text), f"estimate should be unavailable, got {text!r}"
+    note = page.locator(selector("options-note")).first
+    note.wait_for(state="visible")
+    assert "unavailable" in note.inner_text().lower()
+
+    estimate = page.locator(selector("estimate")).first
+    estimate.wait_for(state="attached")
+    text = estimate.inner_text().strip()
+    assert not any(ch.isdigit() for ch in text), f"estimate should be unavailable, got {text!r}"
 
     before = len(engine.submits)
     page.locator(selector("submit")).first.click()
