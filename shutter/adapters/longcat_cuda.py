@@ -800,7 +800,7 @@ class LongCatAvatarCudaAdapter(Adapter):
     Registry options:
       upstream_dir (or code_dir): pinned meituan-longcat/LongCat-Video checkout (required for run);
       base_dir: base LongCat-Video dir with tokenizer/text_encoder/vae (default <model_dir>/../LongCat-Video);
-      python: interpreter inside the runner environment (default sys.executable);
+      python: interpreter inside the runner environment (default SHUTTER_CUDA_RUNTIME_PYTHON or sys.executable);
       launcher: optional argv prefix list, e.g. ["wsl.exe", "-d", "Ubuntu", "--"];
       runner: runner script path (default sibling longcat_cuda_runner.py);
       cuda_visible_devices (or gpu): single CUDA device id (default "0"; comma lists rejected);
@@ -837,7 +837,7 @@ class LongCatAvatarCudaAdapter(Adapter):
 
         py_raw = opts.get("python")
         if py_raw is None:
-            py_raw = sys.executable
+            py_raw = os.environ.get("SHUTTER_CUDA_RUNTIME_PYTHON") or sys.executable
         if not isinstance(py_raw, str) or not py_raw.strip():
             raise ValueError(f"option 'python' must be a non-empty string, got {py_raw!r}")
         self.python = py_raw

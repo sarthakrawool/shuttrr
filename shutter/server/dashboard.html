@@ -1096,6 +1096,9 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
     var vals = [m.id, m.name, m.family, m.adapter, m.kind, m.task, m.options && m.options.adapter];
     return vals.some(function (v) { return /longcat|avatar/i.test(String(v || "")); });
   }
+  function supportsAvatarFraming(model) {
+    return isAvatar(model) && ![model.id, model.family, model.adapter].includes("longcat-avatar-cuda");
+  }
   function preferredModelId() {
     var ok = models.filter(function (m) { return !m.error; });
     function pick(test) {
@@ -1127,8 +1130,9 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
   }
   function updateAvatarUi() {
     var av = isAvatar(currentModel());
-    $("f-framing-wrap").hidden = !av;
-    if (!av) $("f-framing").value = "auto";
+    var framing = supportsAvatarFraming(currentModel());
+    $("f-framing-wrap").hidden = !framing;
+    if (!framing) $("f-framing").value = "auto";
     $("req-image").hidden = !av;
     $("req-audio").hidden = !av;
     return av;
@@ -1674,7 +1678,7 @@ a.mac-btn{display:inline-flex;align-items:center;text-decoration:none}
         params.mode = jmode;
         if (jmode === "low_memory") params.efficiency = parseFloat($("f-rung").value);
       }
-      if (av) {
+      if (supportsAvatarFraming(currentModel())) {
         var fr = $("f-framing").value;
         if (fr === "auto" || fr === "full" || fr === "small") params.framing = fr;
       }

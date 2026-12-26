@@ -376,6 +376,13 @@ def test_option_validation(tree):
         L.LongCatAvatarCudaAdapter("m", tree["ckpt"], duration_probe=123)
 
 
+def test_bootstrap_runtime_python_default_and_explicit_override(tree, monkeypatch):
+    runtime_python = str(tree["tmp"] / "cuda-runtime" / "venv" / "bin" / "python")
+    monkeypatch.setenv("SHUTTER_CUDA_RUNTIME_PYTHON", runtime_python)
+    assert L.LongCatAvatarCudaAdapter("m", tree["ckpt"]).python == runtime_python
+    assert L.LongCatAvatarCudaAdapter("m", tree["ckpt"], {"python": sys.executable}).python == sys.executable
+
+
 # ----------------------------------------------------------------------------- resolve_render
 
 

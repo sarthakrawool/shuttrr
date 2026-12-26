@@ -427,6 +427,27 @@ def test_rejected_submission_shows_role_alert_and_recovers(page, engine):
     assert engine.last_submit()["model"] == AVATAR_MODEL
 
 
+def test_cuda_avatar_submits_media_without_mlx_framing(page, engine):
+    model = "longcat-avatar-cuda"
+    with engine.lock:
+        engine.models = [
+            dict(row, id=model, adapter=model, family=model)
+            if row["id"] == AVATAR_MODEL else row for row in engine.models
+        ]
+    reload_dashboard(page, engine)
+    open_new_request(page)
+    page.select_option("#f-model", model)
+    assert page.locator("#f-framing-wrap").is_hidden()
+    page.fill('textarea[name="prompt"]', AVATAR_PROMPT)
+    inputs = fill_media_fields(page, engine, image_path=IMAGE_PATH, audio_path=AUDIO_PATH)
+    page.click("#submitbtn")
+    wait_until(lambda: len(engine.submits) == 1, message="CUDA Avatar job payload")
+    body = engine.last_submit()
+    assert body["model"] == model
+    assert body["inputs"] == inputs
+    assert "framing" not in body.get("params", {})
+
+
 def test_missing_model_request_options_and_estimate_do_not_break_the_dashboard(page, engine):
     # The fake engine answers 404 for GET /request-options and POST /estimate unless configured.
     engine.options_response = (404, {"error": "request options are not available"})

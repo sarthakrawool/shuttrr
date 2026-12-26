@@ -1,0 +1,39 @@
+# LongCat-Video @ 58eb336edc5c8c63389838727e40b8c18434e54e
+# FlashAttention is installed separately after torch, with build isolation disabled.
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124
+torchaudio==2.6.0+cu124
+numpy==1.26.4
+transformers==4.41.0
+loguru==0.7.2
+diffusers==0.35.1
+einops==0.8.0
+ftfy==6.2.0
+psutil==6.0.0
+av==12.0.0
+opencv-python==4.9.0.80
+streamlit==1.50.0
+pyarrow==20.0.0
+imageio==2.37.0
+imageio-ffmpeg==0.6.0
+scikit-learn==1.6.1
+scikit-image==0.25.2
+scipy==1.15.3
+soundfile==0.13.1
+soxr==0.5.0.post1
+librosa==0.11.0
+sympy==1.13.1
+audio-separator==0.30.2
+pyloudnorm==0.1.1
+nvidia-ml-py==13.580.65
+tzdata==2025.2
+onnx==1.18.0
+onnxruntime-gpu==1.20.2
+openai==1.75.0
+cffi==2.0.0
+chardet==5.2.0
+ninja==1.11.1.4
+packaging==24.2
+setuptools==75.8.2
+wheel==0.45.1

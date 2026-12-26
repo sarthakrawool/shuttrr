@@ -47,7 +47,7 @@ TOOL_NAMES = [
 
 def find_supported_python() -> Optional[str]:
     candidates: List[str] = []
-    for name in ("python3.12", "python3.13", "python3.11"):
+    for name in ("python3.12", "python3.11", "python3.13"):
         p = shutil.which(name)
         if p:
             candidates.append(p)
@@ -99,7 +99,8 @@ def make_fixture_repo(root: Path) -> Path:
     write_text(root / "shutter" / "__init__.py", '__version__ = "0.0-test"\n')
     write_text(root / "shutter" / "core" / "__init__.py", "")
     # Real Config implementation (stdlib-only) so merge behavior is exercised, not mocked.
-    shutil.copyfile(REPO / "shutter" / "core" / "config.py", root / "shutter" / "core" / "config.py")
+    for name in ("config.py", "host.py"):
+        shutil.copyfile(REPO / "shutter" / "core" / name, root / "shutter" / "core" / name)
     # Files --copy must exclude.
     write_text(root / ".git" / "HEAD", "ref: refs/heads/test\n")
     write_text(root / "shutter" / "__pycache__" / "cached.pyc", "not code")
@@ -174,7 +175,7 @@ if kind == "imageio-ffmpeg":
         fh.write("_EXE = %r\n\ndef get_ffmpeg_exe():\n    return _EXE\n" % exe)
     raise SystemExit(0)
 
-if kind == "requirements":
+if kind == "requirements" or args == ["install", "--no-build-isolation", "flash-attn==2.7.4.post1"]:
     raise SystemExit(0)
 
 sys.stderr.write("fake pip: unsupported arguments: %r\n" % (args,))
@@ -474,7 +475,7 @@ class WindowsBootstrapTest(unittest.TestCase):
         self.assertIn("PASS   distro:", res.stdout)
         self.assertIn("PASS   GPU: NVIDIA GeForce RTX 4090, 566.14", res.stdout)
         self.assertIn("PASS   python:", res.stdout)
-        self.assertIn("WARN   runtime requirements: not provided", res.stdout)
+        self.assertIn("PASS   runtime requirements: " + str(BOOTSTRAP.with_name("requirements-cuda.txt")), res.stdout)
         self.assertIn("Summary: ", res.stdout)
         self.assertFalse(self.default_home().exists())
         self.assertFalse(self.user_home.joinpath(".local").exists())
@@ -553,11 +554,10 @@ class WindowsBootstrapTest(unittest.TestCase):
 
     # ------------------------------------------------------------ install mode
 
-    def test_install_fresh_registers_model_and_pending_runtime(self) -> None:
+    def test_install_fresh_registers_model_and_installs_pinned_runtime(self) -> None:
         res = self.run_bootstrap(self.install_args("--install-prereqs", "--port", "9123"))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("Setup complete.", res.stdout)
-        self.assertIn("PENDING: official PyTorch/CUDA runtime pins were not supplied", res.stdout)
         self.assertIn("Model: longcat-avatar-cuda (adapter=longcat-avatar-cuda)", res.stdout)
         self.assertIn("Weights: missing - provision the official LongCat-Video-Avatar 1.6 CUDA weights", res.stdout)
         self.assertIn("never downloads model weights", res.stdout)
@@ -580,7 +580,12 @@ class WindowsBootstrapTest(unittest.TestCase):
         self.assertEqual(len(editable), 1)
         self.assertEqual(Path(editable[0]["prefix"]).resolve(), engine_venv.resolve())
         self.assertEqual(editable[0]["argv"], ["install", "-e", str(self.source)])
-        self.assertEqual([e for e in entries if e["kind"] == "requirements"], [])
+        runtime_installs = [e for e in entries if Path(e["prefix"]).resolve() == runtime_venv.resolve()
+                            and e["argv"][:1] == ["install"]]
+        self.assertEqual([e["argv"] for e in runtime_installs], [
+            ["install", "-r", str(BOOTSTRAP.with_name("requirements-cuda.txt"))],
+            ["install", "--no-build-isolation", "flash-attn==2.7.4.post1"],
+        ])
         imageio = [e for e in entries if e["kind"] == "imageio-ffmpeg"]
         self.assertEqual(len(imageio), 1)
         self.assertEqual(Path(imageio[0]["prefix"]).resolve(), engine_venv.resolve())
@@ -624,7 +629,7 @@ class WindowsBootstrapTest(unittest.TestCase):
 
         res = self.run_bootstrap(self.install_args("--runtime-requirements", str(req)))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertNotIn("PENDING:", res.stdout)
+        self.assertFalse(any("flash-attn==2.7.4.post1" in e["argv"] for e in self.pip_entries()))
         self.assertNotIn("Weights: present", res.stdout)
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["port"], 8585)
@@ -936,7 +941,7 @@ class WindowsBootstrapTest(unittest.TestCase):
         self.assertEqual(values["SHUTTER_CUDA_RUNTIME_DIR"], str(runtime_dir))
         self.assertEqual(values["SHUTTER_CUDA_RUNTIME_VENV"], str(runtime_venv))
         self.assertEqual(values["SHUTTER_CUDA_RUNTIME_PYTHON"], str(runtime_venv / "bin" / "python"))
-        self.assertTrue(raw_path.startswith("/usr/lib/wsl/lib:" + env["PATH"]), raw_path)
+        self.assertEqual(raw_path, os.pathsep.join((str(home / "bin"), "/usr/lib/wsl/lib", env["PATH"])))
 
     def test_serve_requires_installed_engine(self) -> None:
         res = self.run_bootstrap(["--serve"])
@@ -1143,7 +1148,7 @@ class WindowsBootstrapTest(unittest.TestCase):
             "~/.shutter", "/mnt", "Linux filesystem",
             "-InstallPrereqs", "python3-venv", "ffmpeg", "Python 3.11",
             "uv", "cuda-runtime", "SHUTTER_CUDA_RUNTIME_DIR",
-            "--runtime-requirements", "PENDING", "longcat-avatar-cuda",
+            "--runtime-requirements", "torch==2.6.0+cu124", "longcat-avatar-cuda",
             "Weights: missing", "--weights", "manually",
             "never downloads model weights", "never installs",
             "exit code", "64", "127.0.0.1", "8484",

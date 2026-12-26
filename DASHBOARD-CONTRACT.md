@@ -62,7 +62,7 @@ A fixture without `key` sees plain paths.
 - `inputs`/`params` keys are present only when non-empty; top-level option keys
   (`width,height,frames,steps,guidance`) and `params` option keys (`shift,vae_tile,audio_guidance`) are
   sent only when request-options was editable and had those fields.
-- Avatar models always send `params.framing` (`auto`, `full`, or `small`; default `auto`).
+- MLX Avatar models send `params.framing` (`auto`, `full`, or `small`; default `auto`). The CUDA Avatar adapter selects an upstream resolution bucket and the dashboard omits the MLX framing field.
 - `params.mode` is sent only when the user picks Fast or Low memory (`""` = "Use default" sends nothing);
   Low memory also sends `params.efficiency` from `#f-rung`.
 - Response can be any 2xx JSON job object; the sheet closes, view switches to queue and the page
@@ -77,7 +77,7 @@ A fixture without `key` sees plain paths.
     `Options are unavailable for this model/adapter. Default settings will be used.`;
   - `#f-est` gets class `is-off` and `aria-disabled="true"`, `#f-est-big` text `–` (en dash),
     `#f-est-meta` empty;
-  - submit still works with plain model/seed/priority/prompt/inputs/params.framing.
+  - submit still works with plain model/seed/priority/prompt/inputs and any supported framing setting.
 - `POST /v1/models/{id}/estimate` error or `seconds:null` leaves `#f-est-big` as `–`; error path sets
   `#f-est-meta` to `Estimate unavailable for this model.`; it never blocks submit.
 - Editable options: if any numeric field is blank/non-numeric the estimate panel shows
@@ -96,7 +96,7 @@ existing ids used by the base page are unchanged.
 | Open sheet | sidebar `button[data-act="new"]` ("New request"), or keyboard `n` / `N` |
 | Sheet / form | `#sheet` (hidden attribute toggled), `form#newjob[role=dialog]`, `#sheet-title`, `#sheet-sub` |
 | Model select | `select#f-model[name=model]`; Avatar optgroup is first: `#f-model optgroup[label="Avatar"]`, avatar options have `option[data-avatar="1"]` and text `<id> · Avatar`; other group `optgroup[label="Other models"]` |
-| Framing (Avatar only) | `#f-framing-wrap` (shown only for avatar), `select#f-framing` values `auto`, `full`, `small` |
+| Framing (MLX Avatar) | `#f-framing-wrap`, `select#f-framing` values `auto`, `full`, `small` |
 | Prompt | `textarea#f-prompt` |
 | Image picker input | `input[type=file]#f-image-file[name=image]` (class `sh-file`, visually clipped; `setInputFiles` or `#pick-image` works); `accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"` |
 | Image drop card | `#image-drop` (classes `is-over` on drag, `is-bad` on error), `#pick-image[data-pick=image]`, `#clear-image[data-clear=image]`, `#image-name`, `#image-prev` (contains preview `<img alt="Selected image preview">`), `#image-or`, `#image-busy` |
@@ -160,8 +160,8 @@ re-renders when state/message/output/result changes.
   `longcat-avatar-1.6-8bit` (installed) will therefore show it first in the Avatar group and selected.
   The same logic works for a fixture whose adapter/id is `longcat-avatar-cuda` (put `family` or `id`
   matching `/longcat|avatar/i`).
-- **Avatar detection drives inputs**: selecting an Avatar model unhides `#f-framing-wrap` and required
-  markers `#req-image`/`#req-audio` and enables the Avatar required checks. Other models hide framing.
+- **Avatar detection drives inputs**: selecting an Avatar model shows required markers
+  `#req-image`/`#req-audio` and enables media checks. MLX Avatar also shows `#f-framing-wrap`.
 - **Client validation** (`#err[role=alert]` text, synchronous before any network call):
   - missing model -> `Pick a model first.`
   - non-integer seed/priority -> `Seed and priority must be whole numbers.`

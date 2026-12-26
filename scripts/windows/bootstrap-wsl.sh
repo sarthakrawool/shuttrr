@@ -291,7 +291,8 @@ if [ "$WEIGHTS_SET" = 1 ]; then
     WEIGHTS_EXPLICIT=1
 fi
 
-RUNTIME_REQ_FILE=""
+DEFAULT_RUNTIME_REQ_FILE="$SCRIPT_DIR/requirements-cuda.txt"
+RUNTIME_REQ_FILE="$DEFAULT_RUNTIME_REQ_FILE"
 if [ -n "${SHUTTER_RUNTIME_REQUIREMENTS:-}" ]; then
     RUNTIME_REQ_FILE="$(validate_readonly_input_path "SHUTTER_RUNTIME_REQUIREMENTS" "$SHUTTER_RUNTIME_REQUIREMENTS")"
 fi
@@ -413,9 +414,9 @@ probe_gpu() {
 }
 
 py_ok() {
-    local py="${1:-}"
+    local py="${1:-}" max_minor="${2:-13}"
     [ -n "$py" ] && [ -x "$py" ] || return 1
-    "$py" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] <= (3, 13) else 1)' >/dev/null 2>&1
+    "$py" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] <= (3, int(sys.argv[1])) else 1)' "$max_minor" >/dev/null 2>&1
 }
 
 py_version() {
@@ -573,11 +574,7 @@ run_check() {
         warn "ffmpeg: not found; setup will install private imageio-ffmpeg into the engine venv and link $BIN_DIR/ffmpeg"
     fi
 
-    if [ -n "$RUNTIME_REQ_FILE" ]; then
-        pass "runtime requirements: $RUNTIME_REQ_FILE (installed only into the separate runtime venv)"
-    else
-        warn "runtime requirements: not provided; the separate CUDA runtime venv will stay empty until official PyTorch/CUDA pins are supplied"
-    fi
+    pass "runtime requirements: $RUNTIME_REQ_FILE (installed only into the separate runtime venv)"
 
     if [ "$WEIGHTS_EXPLICIT" = 1 ]; then
         info "weights: $WEIGHTS_PATH"
@@ -765,10 +762,7 @@ run_serve() {
     export SHUTTER_CUDA_RUNTIME_DIR="$RUNTIME_DIR"
     export SHUTTER_CUDA_RUNTIME_VENV="$RUNTIME_VENV"
     export SHUTTER_CUDA_RUNTIME_PYTHON="$RUNTIME_VENV/bin/python"
-    case ":$PATH:" in
-        *":/usr/lib/wsl/lib:"*) ;;
-        *) PATH="/usr/lib/wsl/lib:$PATH" ;;
-    esac
+    PATH="$BIN_DIR:/usr/lib/wsl/lib:$PATH"
     export PATH
     exec "$VENV/bin/shutter" serve --host 127.0.0.1 --port "$PORT"
 }
@@ -1020,7 +1014,11 @@ ensure_ffmpeg
 
 # ---- separate CUDA/PyTorch runtime venv
 RUNTIME_VENV_PY="$RUNTIME_VENV/bin/python"
-if py_ok "$RUNTIME_VENV_PY"; then
+RUNTIME_MAX_MINOR=13
+if [ "$RUNTIME_REQ_FILE" = "$DEFAULT_RUNTIME_REQ_FILE" ]; then
+    RUNTIME_MAX_MINOR=12
+fi
+if py_ok "$RUNTIME_VENV_PY" "$RUNTIME_MAX_MINOR"; then
     echo "Using existing CUDA runtime venv at $RUNTIME_VENV"
 else
     if [ -e "$RUNTIME_VENV" ] || [ -L "$RUNTIME_VENV" ]; then
@@ -1028,7 +1026,7 @@ else
     fi
     mkdir -p "$RUNTIME_DIR" "$(dirname "$RUNTIME_VENV")"
     local_created=0
-    if [ -n "$BASE_PY" ] && py_ok "$BASE_PY"; then
+    if [ -n "$BASE_PY" ] && py_ok "$BASE_PY" "$RUNTIME_MAX_MINOR"; then
         echo "Creating separate CUDA runtime venv $RUNTIME_VENV with $BASE_PY"
         if "$BASE_PY" -m venv "$RUNTIME_VENV"; then local_created=1; fi
     fi
@@ -1036,24 +1034,27 @@ else
         if [ -e "$RUNTIME_VENV" ] || [ -L "$RUNTIME_VENV" ]; then
             move_aside "$RUNTIME_VENV" broken
         fi
-        echo "Creating separate CUDA runtime venv $RUNTIME_VENV with the engine Python"
-        "$PYBIN" -m venv "$RUNTIME_VENV" \
-            || die "could not create the separate CUDA runtime venv at $RUNTIME_VENV"
+        if py_ok "$PYBIN" "$RUNTIME_MAX_MINOR"; then
+            echo "Creating separate CUDA runtime venv $RUNTIME_VENV with the engine Python"
+            "$PYBIN" -m venv "$RUNTIME_VENV" \
+                || die "could not create the separate CUDA runtime venv at $RUNTIME_VENV"
+        else
+            make_uv_venv "$RUNTIME_VENV"
+        fi
     fi
-    if ! py_ok "$RUNTIME_VENV_PY"; then
-        die "the CUDA runtime venv at $RUNTIME_VENV does not contain Python 3.11-3.13"
+    if ! py_ok "$RUNTIME_VENV_PY" "$RUNTIME_MAX_MINOR"; then
+        die "the CUDA runtime venv at $RUNTIME_VENV does not contain Python 3.11-3.$RUNTIME_MAX_MINOR"
     fi
 fi
 "$RUNTIME_VENV_PY" -m pip --version >/dev/null 2>&1 || "$RUNTIME_VENV_PY" -m ensurepip --upgrade >/dev/null 2>&1 \
     || die "pip is not available in the CUDA runtime venv $RUNTIME_VENV"
 
-if [ -n "$RUNTIME_REQ_FILE" ]; then
-    echo "Installing runtime requirements from $RUNTIME_REQ_FILE into separate venv $RUNTIME_VENV"
-    "$RUNTIME_VENV_PY" -m pip install -r "$RUNTIME_REQ_FILE" \
-        || die "runtime requirements install failed in $RUNTIME_VENV; engine venv was not changed"
-else
-    echo "CUDA runtime venv: $RUNTIME_VENV (left without extra packages)"
-    echo "PENDING: official PyTorch/CUDA runtime pins were not supplied. Create a reviewed requirements file for the upstream LongCat-Video-Avatar CUDA runtime and rerun with --runtime-requirements FILE; bootstrap will not guess or auto-install PyTorch."
+echo "Installing runtime requirements from $RUNTIME_REQ_FILE into separate venv $RUNTIME_VENV"
+"$RUNTIME_VENV_PY" -m pip install -r "$RUNTIME_REQ_FILE" \
+    || die "runtime requirements install failed in $RUNTIME_VENV; engine venv was not changed"
+if [ "$RUNTIME_REQ_FILE" = "$DEFAULT_RUNTIME_REQ_FILE" ]; then
+    "$RUNTIME_VENV_PY" -m pip install --no-build-isolation flash-attn==2.7.4.post1 \
+        || die "FlashAttention install failed in $RUNTIME_VENV; check for a compatible wheel or CUDA 12.4 toolkit, nvcc and a C++ compiler"
 fi
 
 # ---- config: create if absent, then merge longcat-avatar-cuda entry

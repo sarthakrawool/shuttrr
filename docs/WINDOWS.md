@@ -4,15 +4,11 @@ This page covers the Windows launcher for **LongCat-Video-Avatar 1.6** (single-p
 audio) using WSL2 Ubuntu and NVIDIA CUDA. It is self-contained under `scripts/windows/` and does
 not change the existing macOS install or the engine's Python modules.
 
-The Windows scripts only prepare software and register a configuration entry. They **never**
-install the NVIDIA Windows host driver, a Linux GPU driver, the CUDA toolkit, or PyTorch/CUDA
-packages, **never** stop or restart another process, and **never** submit a job. The bootstrap
-never downloads model weights for Windows; weights and official PyTorch/CUDA pins are supplied
-by you.
-
-The engine revision installed into WSL must provide the `longcat-avatar-cuda` model
-family/adapter (the coordinator integrates that registry contract). This launcher registers
-that ID explicitly and never falls back to the Mac MLX model downloads.
+The Windows scripts install the engine and pinned Python/CUDA runtime packages, then
+register `longcat-avatar-cuda`. You provision the NVIDIA Windows driver, any required
+CUDA toolkit and the model weights separately. The bootstrap never downloads model weights.
+The launcher preserves any running
+engine and starts a server on loopback when the requested port is free.
 
 ## Prerequisites
 
@@ -68,7 +64,7 @@ powershell.exe -ExecutionPolicy Bypass -File .\scripts\windows\shuttrr.ps1 -Inst
 powershell.exe -ExecutionPolicy Bypass -File .\scripts\windows\shuttrr.ps1 `
   -WeightsDir '/home/you/.shutter/models/longcat-avatar-cuda'
 
-# After you have reviewed official runtime pins and saved them in a requirements file:
+# Optional: use your own CUDA runtime requirements instead of the bundled pins.
 powershell.exe -ExecutionPolicy Bypass -File .\scripts\windows\shuttrr.ps1 `
   -RuntimeRequirements 'C:\Users\you\src\shuttrr\requirements-cuda.txt'
 
@@ -125,15 +121,14 @@ is rejected for all of them. `--copy` copies the engine source to `<home>/engine
 Existing broken or old venvs/copies/private ffmpeg files are moved aside with `.broken-<time>`
 or `.old-<time>` suffixes rather than deleted.
 
-## What the bootstrap installs now vs. what is pending
+## Bootstrap components
 
 | Piece | When | Details |
 | --- | --- | --- |
 | Engine venv | Now | `<home>/venv` with Python 3.11-3.13 (system Python preferred, 3.12/3.13/3.11 order, else `uv` private Python 3.12). Installs the engine editable (`pip install -e <source>`) **without** the `[mlx]` extra. Reuses a working install unless `--reinstall`. |
 | `ffmpeg` | Now | Uses system `ffmpeg` when available; otherwise installs `imageio-ffmpeg` into the engine venv and links `<home>/bin/ffmpeg`. |
-| Separate CUDA runtime venv | Now (empty) | `<home>/cuda-runtime/venv`, deliberately separate from the engine venv. Installs packages only when given `--runtime-requirements FILE` (or `SHUTTER_RUNTIME_REQUIREMENTS`). Without a file it stays empty and prints `PENDING`: the bootstrap never guesses or auto-installs PyTorch/CUDA pins. |
+| Separate CUDA runtime venv | Now | `<home>/cuda-runtime/venv` with Python 3.11 or 3.12 for the default pins. Installs [requirements-cuda.txt](../scripts/windows/requirements-cuda.txt), including `torch==2.6.0+cu124`, then installs FlashAttention 2.7.4.post1 with the pinned PyTorch already present. `--runtime-requirements FILE` or `SHUTTER_RUNTIME_REQUIREMENTS` replaces the default install steps with a single pip requirements install. |
 | Config registration | Now | Creates `config.json` with `shutter init` if missing, then merges `longcat-avatar-cuda` with `adapter: "longcat-avatar-cuda"` and a weights `dir` (default `models/longcat-avatar-cuda`). Existing top-level keys, other models, model `options`, unknown keys, and an existing `dir` are preserved unless `--weights` is given explicitly. An existing configured `dir` on `/mnt` or a Windows path is rejected. |
-| Official PyTorch/CUDA runtime pin | **Pending / supplied by you** | Put the reviewed official LongCat-Video-Avatar 1.6 CUDA runtime requirements in a file you pass to `--runtime-requirements`. They are installed with the runtime venv Python only; the engine venv is not changed. Rerunning the bootstrap is idempotent and reinstalls that requirements file into the runtime venv. |
 | LongCat-Video-Avatar 1.6 CUDA weights | **Pending / provision manually** | Bootstrap never downloads weights and never defaults to the Mac MLX catalog. It prints `Weights: present` or `Weights: missing - provision ... manually`. Place the official weights in the configured Linux directory yourself. |
 | Optional `~/.local/bin/shutter` link | Now (default home only) | When the home is exactly the default `~/.shutter`, links `<home>/venv/bin/shutter` there. It refreshes an existing symlink but never overwrites a real file, and leaves other homes untouched. |
 
@@ -144,6 +139,14 @@ sudo apt-get update
 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   python3-venv ffmpeg ca-certificates curl tar
 ```
+
+The runtime pins follow the LongCat-Video source revision
+`58eb336edc5c8c63389838727e40b8c18434e54e`. The pip manifest omits the upstream
+Conda package names `libsndfile1` and `tritonserverclient`. The `soundfile`
+Linux wheel supplies libsndfile, and the standalone adapter runs without Triton
+Inference Server. A FlashAttention source build needs a CUDA 12.4 toolkit with
+`nvcc` and a C++ compiler. Some audio dependencies may also require build tools
+such as CMake. Provision any build tools separately in WSL before setup.
 
 ## Provision the CUDA model weights manually
 
@@ -177,6 +180,15 @@ The generated `config.json` entry looks like this (other keys are preserved):
 If the directory is absent the bootstrap reports `Weights: missing` and leaves the entry ready.
 Do not place weights under `/mnt/c/...` or another Windows drive path; the bootstrap rejects
 that for state and weights so the model stays on the fast Linux filesystem.
+
+Before inference, set `models.longcat-avatar-cuda.options.upstream_dir` in
+`config.json` to the local checkout of the pinned LongCat-Video source. Provision
+the Avatar checkpoint at revision `acfc628244201fc53fb6fe8a8903c5bac9bdf68f`
+and the base checkpoint at `03b55529b1d1d4045f5fbe14d65c8c6e8116b278`.
+The base checkpoint defaults to a sibling directory named `LongCat-Video`.
+Set `options.base_dir` if it lives elsewhere. The launcher supplies the CUDA venv
+interpreter to the adapter. Set `options.python` if you start the engine directly
+and need to specify that interpreter.
 
 ## Status, serving, and exit codes
 
@@ -227,18 +239,17 @@ Windows machine, verify in this order and report results before relying on it:
 3. **Prerequisite check** — in Windows PowerShell from the repo root run
    `powershell.exe -ExecutionPolicy Bypass -File .\scripts\windows\shuttrr.ps1 -Check`.
    It should print `PASS` lines for platform/WSL2/Ubuntu/GPU/Python and end with exit code 0
-   (runtime requirements and weights are expected warnings until supplied).
+   (missing weights are expected until manually provisioned).
 4. **Bootstrap and config** — run the launcher normally. Confirm the engine venv
-   `~/.shutter/venv` and the separate empty `~/.shutter/cuda-runtime/venv` both exist, and
+   `~/.shutter/venv` and the separate `~/.shutter/cuda-runtime/venv` both exist, and
    inspect `~/.shutter/config.json` for `longcat-avatar-cuda` with
    `adapter: "longcat-avatar-cuda"` and your chosen weights `dir`.
-5. **Runtime pins and weights** — after reviewing official LongCat-Video-Avatar 1.6 CUDA
-   requirements, rerun with `-RuntimeRequirements` pointing to your file; verify PyTorch CUDA
-   imports only from `~/.shutter/cuda-runtime/venv/bin/python` (and not from the engine venv),
-   then provision the official weights manually and confirm the bootstrap prints
-   `Weights: present`.
+5. **Runtime pins and weights** — verify the installed CUDA and PyTorch versions with
+   `~/.shutter/cuda-runtime/venv/bin/python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"`.
+   Provision the pinned source and weights manually, then confirm the bootstrap prints `Weights: present`.
 6. **Loopback engine and no-restart behavior** — start the launcher, confirm
-   `http://127.0.0.1:8484/` opens and the model appears in the dashboard. Run the launcher a
+   `http://127.0.0.1:8484/` opens and the model appears in the dashboard once its
+   configured directory exists. Run the launcher a
    second time while it is healthy: it should open the browser and exit 0 without stopping or
    restarting the server. Check port 8484 is reachable only on `127.0.0.1`.
 7. **Stop cleanly** — Ctrl+C in the launcher window stops the foreground engine; no other
@@ -254,7 +265,7 @@ Windows machine, verify in this order and report results before relying on it:
 | `not Ubuntu` or `too old` | Install Ubuntu 22.04 or newer (for example `wsl.exe --install -d Ubuntu-24.04`), or select the right distro with `-Distro`. |
 | `must be on the Linux filesystem, not /mnt` | Keep `-ShutterHome`/`-WeightsDir` and runtime paths under `/home/you/...`; only source/requirements may be read from `/mnt/...`. |
 | Python missing / Python older than 3.11 | Use `-InstallPrereqs` or install Python 3.12; with `curl`+`tar` available the bootstrap downloads `uv` and creates a private Python 3.12 under `<home>/python`. |
-| `PENDING: official PyTorch/CUDA runtime pins were not supplied` | Expected until you pass `--runtime-requirements`/`-RuntimeRequirements` with reviewed pins. The separate runtime venv stays empty; nothing is guessed. |
+| `FlashAttention install failed` | Check for a wheel compatible with the runtime Python, torch and CUDA or provision the CUDA 12.4 toolkit with `nvcc` and a C++ compiler for a source build. |
 | `Weights: missing` | Provision the official weights manually in the configured Linux directory, or register an existing directory with `--weights`/`-WeightsDir`. |
 | Port occupied / exit 2 | Another service, or an unhealthy Shuttrr, owns the port. Nothing was stopped; choose `-Port` or inspect that service yourself. |
 | Broken venv/copy | Rerun the bootstrap; the invalid path is moved aside with a `.broken-<time>`/`.old-<time>` suffix and recreated. `--reinstall` forces engine/`--copy` refresh. |
