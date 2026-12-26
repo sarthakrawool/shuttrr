@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import re
 import subprocess
+import sys
 from typing import Any, Optional
 
 TIERS = ("base", "pro", "max", "ultra")
@@ -32,6 +33,8 @@ def _run(cmd: list[str]) -> str:
 
 
 def _gpu_cores() -> Optional[int]:
+    if sys.platform != "darwin":
+        return None
     m = re.search(r'"gpu-core-count"\s*=\s*(\d+)', _run(["ioreg", "-rd1", "-c", "IOAccelerator"]))
     if m:
         return int(m.group(1))
@@ -74,6 +77,8 @@ def _metal_signals() -> dict[str, Any]:
     """MLX's view of the GPU: Neural Accelerators ("nax", M5 and later) and the Metal working-set ceiling
     (max_recommended_working_set_size: what macOS lets the GPU keep before it starts paging). None when unknown."""
     out: dict[str, Any] = {"nax": None, "metal_ceiling_bytes": None}
+    if sys.platform != "darwin":
+        return out
     try:
         import mlx.core as mx
     except Exception:
@@ -95,7 +100,11 @@ def _metal_signals() -> dict[str, Any]:
 @functools.lru_cache(maxsize=1)
 def chip_info() -> dict[str, Any]:
     """{"name": "Apple M5", "tier": "base", "gpu_cores": 10, "generation": 5, "nax": True,
-    "metal_ceiling_bytes": 12713115648}; unknowns are "" / None."""
+    "metal_ceiling_bytes": 12713115648}; unknowns are "" / None. On Linux / WSL2 there is
+    no Apple chip: every field is unknown."""
+    if sys.platform != "darwin":
+        return {"name": "", "tier": "", "gpu_cores": None, "generation": None, "nax": None,
+                "metal_ceiling_bytes": None}
     name = _run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
     return {"name": name, "tier": tier_of(name), "gpu_cores": _gpu_cores(), "generation": generation_of(name),
             **_metal_signals()}

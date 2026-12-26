@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from shutter.core import host
+
 __all__ = ["UPLOAD_ID_RE", "uploads_dir", "safe_name", "save_upload", "resolve_input", "content_type_for",
            "UploadError"]
 
@@ -73,10 +75,7 @@ def save_upload(work_dir: str, name: Optional[str], data: bytes, content_type: O
     d = Path(uploads_dir(work_dir)) / fid
     d.mkdir(parents=True, exist_ok=True)
     path = d / fname
-    tmp = d / (fname + ".part")
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    host.atomic_write_bytes(path, data)
     ct = (content_type or "").split(";")[0].strip()
     if not ct or ct == "application/octet-stream":
         ct = content_type_for(fname)

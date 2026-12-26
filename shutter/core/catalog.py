@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from shutter.core import host
 from shutter.core.config import Config
 from shutter.core.pinned_files import FASTH3_BF16, FASTH3_Q4, DRAMA3_Q8, H3IMAGE_Q8, KANDINSKY_ISR, KANDINSKY_VSR, MAGI2_PREVIEW, WAN5B_Q8, WAN13_BF16_TE, WAN13_Q8_TE, ZIMAGE_Q8, QWEN_EDIT_Q6_SRC, QWEN_EDIT_LIGHTNING, QWEN_EDIT_SKIN, FASTH3_OMNI
 from shutter.families.h3image import smoothvae as SV
@@ -1267,18 +1268,22 @@ def expected_time(model_id: str, total_bytes: int, h: Optional[int] = None, w: O
 def _vsr_time(model_id: str, total_bytes: int, h: Optional[int], w: Optional[int], f: Optional[int]) -> dict[str, Any]:
     """Kandinsky VSR: seconds for a clip of output h x w (2x) and f frames on this Mac, from the adapter's time model
     (measured on a 64 GB M5 Max, scaled by tiles, frames, pixels, GPU cores and chip generation)."""
-    from shutter.adapters.kandinsky_vsr import KandinskyVSRAdapter
-    from shutter.types import JobRequest
-    if h is None:
-        h, w, f = default_request_any(model_id, total_bytes)
-    a = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {})
-    req = JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f,
-                                             "total_bytes": total_bytes})
+    none = {"seconds": None, "label": "", "measured": False, "basis": ""}
     try:
-        plan = a.choose_plan(req)["plan"]
-    except ValueError:
-        plan = "tight"
-    t = a.seconds_for(req, plan)
+        from shutter.adapters.kandinsky_vsr import KandinskyVSRAdapter
+        from shutter.types import JobRequest
+        if h is None:
+            h, w, f = default_request_any(model_id, total_bytes)
+        a = KandinskyVSRAdapter(model_id, Path("/nonexistent"), {})
+        req = JobRequest(model=model_id, params={"input_size": f"{h // 2}x{w // 2}", "input_frames": f,
+                                                 "total_bytes": total_bytes})
+        try:
+            plan = a.choose_plan(req)["plan"]
+        except ValueError:
+            plan = "tight"
+        t = a.seconds_for(req, plan)
+    except (ImportError, OSError):   # no MLX/optional runtime on this host (WSL2/Linux): no estimate, not a crash
+        return none
     me = chip_info()
     measured = me.get("name") == "Apple M5 Max" and (me.get("gpu_cores") or 0) == 40 and (h, w, f) == (1024, 1536, 121)
     return {"seconds": t["seconds"], "label": f"About {_minutes(t['seconds'])} on this Mac"
@@ -1395,11 +1400,8 @@ def read_state(cfg: Config, model_id: str) -> Optional[dict[str, Any]]:
 
 def _write_state(cfg: Config, model_id: str, **fields: Any) -> None:
     p = state_path(cfg, model_id)
-    p.parent.mkdir(parents=True, exist_ok=True)
     fields.update(id=model_id, updated=time.time())
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(fields))
-    os.replace(tmp, p)
+    host.atomic_write_text(p, json.dumps(fields))
 
 
 def already_downloaded(folder: Path, entry: dict[str, Any], files: Optional[list[dict[str, Any]]]) -> bool:
@@ -2410,30 +2412,81 @@ def doctor(cfg: Optional[Config] = None) -> list[dict[str, Any]]:
     def add(check: str, ok: Optional[bool], detail: str) -> None:
         rows.append({"check": check, "ok": ok, "detail": detail})
 
-    mac = sys.platform == "darwin" and platform.machine() == "arm64"
-    add("Apple silicon Mac", mac, f"{platform.system()} {platform.machine()}"
-        + ("" if mac else ". Shuttrr runs models with MLX, which needs an Apple silicon Mac"))
-    add("Python 3.11 or newer", sys.version_info >= (3, 11), platform.python_version())
-    try:
-        ci = chip_info()
-        bits = [ci.get("name") or "unknown chip"]
-        if ci.get("gpu_cores"):
-            bits.append(f"{ci['gpu_cores']} GPU cores")
-        if ci.get("nax") is not None:
-            bits.append("Neural Accelerators" + ("" if ci["nax"] else ": no"))
-        if ci.get("metal_ceiling_bytes"):
-            bits.append(f"Metal working-set ceiling {ci['metal_ceiling_bytes'] / GB:.1f} GB")
-        add("Chip", True, ", ".join(bits))
-    except Exception:
-        pass
-    total = total_memory()
-    if total:
-        add("Memory", True if total >= 16 * GB else None,
-            f"{total / GB:.0f} GB" + ("" if total >= 16 * GB else ". The smallest model needs 16 GB"))
+    is_darwin = sys.platform == "darwin"
+    if is_darwin:
+        mac = platform.machine() == "arm64"
+        add("Apple silicon Mac", mac, f"{platform.system()} {platform.machine()}"
+            + ("" if mac else ". Shuttrr runs models with MLX, which needs an Apple silicon Mac"))
     else:
-        add("Memory", None, "could not be read")
-    for mod, why in (("mlx", "runs the models"), ("huggingface_hub", "downloads models"),
-                     ("transformers", "reads prompts for LongCat")):
+        pname = host.platform_name()
+        add(f"{pname} host", sys.platform.startswith("linux"),
+            f"{platform.system()} {platform.machine()} ({platform.release()})")
+    add("Python 3.11 or newer", sys.version_info >= (3, 11), platform.python_version())
+    if is_darwin:
+        try:
+            ci = chip_info()
+            bits = [ci.get("name") or "unknown chip"]
+            if ci.get("gpu_cores"):
+                bits.append(f"{ci['gpu_cores']} GPU cores")
+            if ci.get("nax") is not None:
+                bits.append("Neural Accelerators" + ("" if ci["nax"] else ": no"))
+            if ci.get("metal_ceiling_bytes"):
+                bits.append(f"Metal working-set ceiling {ci['metal_ceiling_bytes'] / GB:.1f} GB")
+            add("Chip", True, ", ".join(bits))
+        except Exception:
+            pass
+        total = total_memory()
+        if total:
+            add("Memory", True if total >= 16 * GB else None,
+                f"{total / GB:.0f} GB" + ("" if total >= 16 * GB else ". The smallest model needs 16 GB"))
+        else:
+            add("Memory", None, "could not be read")
+        packages = (("mlx", "runs the models"), ("huggingface_hub", "downloads models"),
+                    ("transformers", "reads prompts for LongCat"))
+    else:
+        total = total_memory()
+        if total:
+            add("Host RAM", True if total >= 16 * GB else None,
+                f"{total / GB:.0f} GB system RAM"
+                + ("" if total >= 16 * GB else " (the smallest model needs 16 GB host RAM)")
+                + " - not GPU VRAM")
+        else:
+            add("Host RAM", None, "could not be read (system RAM, not GPU VRAM)")
+        cuda = host.cuda_info()
+        if cuda.get("available"):
+            devices = cuda.get("devices") or []
+            count = f", {len(devices)} GPU" + ("s" if len(devices) != 1 else "") if len(devices) > 1 else ""
+            add("CUDA GPU", True, f"{cuda.get('name') or 'NVIDIA GPU'}, driver {cuda.get('driver') or 'unknown'}"
+                                  f"{count}")
+            vt = int(cuda.get("vram_total_bytes") or 0)
+            vf = int(cuda.get("vram_free_bytes") or 0)
+            add("CUDA VRAM", vt > 0, f"{vt / GB:.1f} GB total, {vf / GB:.1f} GB free from nvidia-smi "
+                                     "(device memory, separate from host RAM)")
+        else:
+            reason = cuda.get("reason") or "nvidia-smi not found"
+            add("CUDA GPU", False, f"{reason}. LongCat Video Avatar needs an NVIDIA CUDA GPU "
+                                   "(on WSL2 with the Windows NVIDIA driver installed)")
+            add("CUDA VRAM", False, "no CUDA GPU detected; host RAM is not GPU VRAM")
+        packages = (("huggingface_hub", "downloads models"), ("transformers", "reads prompts for LongCat"))
+        for label, path in (("SHUTTER_HOME", cfg.home),
+                            ("Models folder", str(models_home(cfg))),
+                            ("GPU lock", cfg.gpu_lock_path),
+                            ("Output folder", cfg.output_dir)):
+            if path and host.is_windows_mount(path):
+                add(f"{label} on Windows mount", None,
+                    f"{path} is on a Windows-mounted drive (/mnt/...). On WSL2 keep Shuttrr's data on the "
+                    "Linux filesystem (for example ~/.shutter): flock and atomic rename are unreliable on drvfs")
+        try:
+            lock_ok, lock_detail = host.check_lock_support(cfg.gpu_lock_path)
+        except Exception as e:  # a probe must never break doctor
+            lock_ok, lock_detail = False, f"could not probe flock at {cfg.gpu_lock_path}: {e}"
+        add("File lock (flock)", lock_ok, lock_detail)
+        try:
+            atom_ok, atom_detail = host.check_atomic_replace(cfg.path)
+        except Exception as e:
+            atom_ok, atom_detail = False, f"could not probe atomic replace at {cfg.path}: {e}"
+        add("Atomic file replace", atom_ok, atom_detail)
+    for mod, why in packages:
         found = importlib.util.find_spec(mod) is not None
         add(f"Python package {mod}", found, why if found else f"missing ({why}). Run the installer again")
     ff = shutil.which("ffmpeg")

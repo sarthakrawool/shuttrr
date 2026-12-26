@@ -33,8 +33,9 @@ from shutter.core.config import Config
 from shutter.core.dirlock import DirLocks
 from shutter.core.memory import (
     ACTION_RELIEVE, ACTION_STOP, PRESSURE_CRITICAL, PROTECT_PREFIX, STOP_BODY, STOP_MESSAGE, GpuLock, MemoryGuard, OmlxService, ProcessRssService,
-    admission_budget, default_probe, metal_clamp, parse_ps,
+    admission_budget, default_probe, metal_clamp, parse_ps, protect_prefix, stop_message,
 )
+from shutter.core import host
 from shutter.core import memory as _memory
 from shutter.core.pool import ModelPool
 from shutter.core.joblog import JobLog
@@ -342,12 +343,7 @@ def persist_settings(path: str, mode: str, efficiency: float) -> None:
                 raise ValueError(f"{path} is not a JSON object; not changing it")
     data["default_mode"] = mode
     data["default_efficiency"] = efficiency
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        _json.dump(data, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    host.atomic_write_text(path, _json.dumps(data, indent=2) + "\n")
 
 
 LEASE_MIN_S, LEASE_MAX_S = 5.0, 3600.0
@@ -1679,7 +1675,7 @@ class Engine:
                     raise Cancelled(self._abort_reason)
 
         def emergency_exit() -> None:  # pragma: no cover - ends the process
-            msg = PROTECT_PREFIX + (self._abort_reason or STOP_BODY) + " The engine restarted to free the memory."
+            msg = protect_prefix() + (self._abort_reason or STOP_BODY) + " The engine restarted to free the memory."
             try:
                 with self._lock:
                     job.state = JobState.FAILED
@@ -1776,7 +1772,7 @@ class Engine:
             outcome = (JobState.QUEUED, "interrupted by shutdown; it will run again", {})
         except Cancelled:
             if self._abort_reason:
-                outcome = (JobState.FAILED, PROTECT_PREFIX + self._abort_reason, {})
+                outcome = (JobState.FAILED, protect_prefix() + self._abort_reason, {})
             else:
                 outcome = (JobState.CANCELLED, "cancelled while running", {})
         except MemoryRefused as e:
@@ -1788,9 +1784,9 @@ class Engine:
                 outcome = (JobState.WAITING_MEMORY, e.reason, {})
         except Exception as e:
             if self._abort_reason:  # e.g. an MLX allocation failed while the watchdog was stopping the job
-                outcome = (JobState.FAILED, PROTECT_PREFIX + self._abort_reason, {})
+                outcome = (JobState.FAILED, protect_prefix() + self._abort_reason, {})
             elif _is_oom(e):
-                outcome = (JobState.FAILED, STOP_MESSAGE, {"error_detail": f"{type(e).__name__}: {e}"[:2000]})
+                outcome = (JobState.FAILED, stop_message(), {"error_detail": f"{type(e).__name__}: {e}"[:2000]})
             else:
                 detail = f"{type(e).__name__}: {e}"
                 tb = traceback.format_exc()[-4000:]
@@ -1845,7 +1841,7 @@ class Engine:
         # final state is visible, so observers never see a finished job holding locks.
         self.dir_locks.release()
         self.gpu_lock.release()
-        if state_ == JobState.FAILED and message.startswith(PROTECT_PREFIX):
+        if state_ == JobState.FAILED and (message.startswith(protect_prefix()) or message.startswith(PROTECT_PREFIX)):
             self.pool.release_all()
         with self._lock:
             job.result = result

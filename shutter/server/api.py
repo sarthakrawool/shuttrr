@@ -628,9 +628,9 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
         if st and st.get("state") in cat.RUNNING:      # downloading, or converting a Wan download
             return False
         env = dict(os.environ, SHUTTER_HOME=str(engine.config.home))
-        log = open(os.path.join(engine.config.home, "download.log"), "ab")
-        subprocess.Popen([sys.executable, "-m", "shutter.cli", "download", mid, "--quiet"], env=env,
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        with open(os.path.join(engine.config.home, "download.log"), "ab") as log:
+            subprocess.Popen([sys.executable, "-m", "shutter.cli", "download", mid, "--quiet"], env=env,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         for _ in range(20):                          # let it write its first progress line
             await asyncio.sleep(0.1)
             st = cat.read_state(engine.config, mid)

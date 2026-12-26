@@ -25,6 +25,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Iterable, Optional, Protocol, Sequence, Union, runtime_checkable
 
+from shutter.core import host
 from shutter.types import GB, MemoryRefused
 
 try:  # fcntl is POSIX only; Shutter targets macOS (and Linux for CI).
@@ -34,6 +35,8 @@ except ImportError:  # pragma: no cover
 
 MiB = 1024**2
 GiB = GB
+
+LockUnsupportedError = host.LockUnsupportedError
 
 PRESSURE_NORMAL = "normal"
 PRESSURE_WARN = "warn"
@@ -195,6 +198,41 @@ def parse_meminfo(text: str) -> dict[str, int]:
     return out
 
 
+_PSI_AVG10_RE = re.compile(r"^\s*(some|full)\b.*?\bavg10=([0-9]+(?:\.[0-9]+)?)")
+
+
+def parse_pressure_psi(text: str) -> str:
+    """Map Linux PSI (/proc/pressure/memory) to normal / warn / critical.
+
+    Uses the 10-second averages of the "some" and "full" lines. Missing or unparseable
+    input is "normal" so a kernel without PSI never blocks the engine; the swap and
+    available-memory checks still apply. Thresholds are deliberately blunt: full
+    stalls of 25% or some stalls of 50% are critical; full stalls of 10% or some stalls
+    of 20% are warn.
+    """
+    vals: dict[str, float] = {}
+    for line in (text or "").splitlines():
+        m = _PSI_AVG10_RE.match(line)
+        if not m:
+            continue
+        try:
+            v = float(m.group(2))
+        except ValueError:
+            continue
+        if v != v or v < 0:     # NaN or negative
+            continue
+        vals[m.group(1)] = v
+    if not vals:
+        return PRESSURE_NORMAL
+    some = vals.get("some", 0.0)
+    full = vals.get("full", 0.0)
+    if full >= 25.0 or some >= 50.0:
+        return PRESSURE_CRITICAL
+    if full >= 10.0 or some >= 20.0:
+        return PRESSURE_WARN
+    return PRESSURE_NORMAL
+
+
 # ---- probes --------------------------------------------------------------------------
 
 Runner = Callable[[Sequence[str]], str]
@@ -251,13 +289,20 @@ class MacProbe:
 
 
 class LinuxProbe:
-    """Reads /proc/meminfo so the engine and its tests run on Linux CI.
+    """Reads /proc/meminfo so the engine and its tests run on Linux CI (and WSL2).
 
-    Pressure is always "normal" (Linux PSI is not mapped; CI only needs a working probe).
+    On the real /proc/meminfo the kernel's PSI file (/proc/pressure/memory) is read too;
+    fixture paths left at "normal" unless `pressure_path` is given explicitly.
     """
 
-    def __init__(self, path: str = "/proc/meminfo"):
+    def __init__(self, path: str = "/proc/meminfo", pressure_path: Optional[str] = None):
         self.path = path
+        if pressure_path is not None:
+            self.pressure_path = pressure_path
+        elif path == "/proc/meminfo":
+            self.pressure_path = "/proc/pressure/memory"
+        else:
+            self.pressure_path = None
 
     def sample(self) -> MemorySample:
         with open(self.path) as f:
@@ -265,11 +310,18 @@ class LinuxProbe:
         total = mi.get("MemTotal", 0)
         available = mi.get("MemAvailable", mi.get("MemFree", 0) + mi.get("Cached", 0))
         swap_total = mi.get("SwapTotal", 0)
+        pressure = PRESSURE_NORMAL
+        if self.pressure_path:
+            try:
+                with open(self.pressure_path) as f:
+                    pressure = parse_pressure_psi(f.read())
+            except OSError:
+                pressure = PRESSURE_NORMAL
         return MemorySample(
             total=total,
             available=available,
             swap_used=max(0, swap_total - mi.get("SwapFree", 0)),
-            pressure=PRESSURE_NORMAL,
+            pressure=pressure,
             ts=time.time(),
             free=mi.get("MemFree"),
             inactive=mi.get("Inactive"),
@@ -584,9 +636,19 @@ class Decision:
 ACTION_RELIEVE = "relieve"
 ACTION_STOP = "stop"
 
-PROTECT_PREFIX = "Stopped to protect your Mac: "
+PROTECT_PREFIX = host.protect_prefix()
 STOP_BODY = "it was running out of memory. Close other apps or pick a smaller size."
 STOP_MESSAGE = PROTECT_PREFIX + STOP_BODY
+
+
+def protect_prefix() -> str:
+    """Current platform's protect-stop prefix (dynamic, for runtime messages)."""
+    return host.protect_prefix()
+
+
+def stop_message() -> str:
+    """Current platform's full protect-stop message."""
+    return protect_prefix() + STOP_BODY
 
 
 class Watchdog:
@@ -656,7 +718,7 @@ class Watchdog:
             base = max(base, self.calm_swap)   # growth already handled by a relief does not count again
         grown = s.swap_used - base
         if s.pressure == PRESSURE_CRITICAL:
-            return "macOS reports critical memory pressure"
+            return f"{host.platform_name()} reports critical memory pressure"
         if grown > self.swap_soft_bytes:
             return f"swap grew by {fmt_gb(grown)}"
         return None
@@ -834,14 +896,15 @@ class MemoryGuard:
         if s.pressure == PRESSURE_CRITICAL:
             return done(
                 False,
-                f"macOS reports critical memory pressure; waiting until it eases before starting {label}.",
+                f"{host.platform_name()} reports critical memory pressure; waiting until it eases before starting "
+                f"{label}.",
             )
         if self.max_fraction is not None and need_bytes > self.max_fraction * s.total:
             cap = self.max_fraction * s.total
             return done(
                 False,
                 f"{label[:1].upper() + label[1:]} needs {fmt_gb(need_bytes)}, more than the "
-                f"{self.max_fraction:.0%} limit of this Mac's {fmt_gb(s.total)} "
+                f"{self.max_fraction:.0%} limit of {host.machine_possessive()} {fmt_gb(s.total)} "
                 f"({fmt_gb(cap)}).",
             )
         if running:
@@ -859,7 +922,8 @@ class MemoryGuard:
                 n, b = f"{need_bytes / GB:.2f} GB", f"{budget / GB:.2f} GB"
             return done(
                 False,
-                f"Not enough free memory for {label}: it needs {n}, but macOS can give only {b} right now{extra}.",
+                f"Not enough free memory for {label}: it needs {n}, but {host.platform_name()} can give only {b} "
+                f"right now{extra}.",
             )
         return done(
             True,
@@ -890,7 +954,7 @@ class MemoryGuard:
         s = self._sample()
         if self.swap_baseline is None:  # not inside begin_run/end_run: judge pressure only
             if s.pressure == PRESSURE_CRITICAL:
-                return ACTION_STOP, "macOS reports critical memory pressure"
+                return ACTION_STOP, f"{host.platform_name()} reports critical memory pressure"
             return None, ""
         return self.watchdog.step(s, now, own_bytes)
 
@@ -969,6 +1033,8 @@ class GpuLock:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
             os.close(fd)
+            if host.is_lock_unsupported(e):
+                raise LockUnsupportedError(host.lock_unsupported_message(self.path)) from e
             if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
                 return False
             raise
@@ -1028,7 +1094,9 @@ class GpuLock:
                     fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     fcntl.flock(fd, fcntl.LOCK_UN)
                     locked = False
-                except OSError:
+                except OSError as e:
+                    if host.is_lock_unsupported(e):
+                        raise LockUnsupportedError(host.lock_unsupported_message(self.path)) from e
                     locked = True
             finally:
                 os.close(fd)
@@ -1070,9 +1138,9 @@ class GpuLock:
 __all__ = [
     "careful_budget",
     "MemorySample", "SystemProbe", "MacProbe", "LinuxProbe", "FakeProbe", "default_probe",
-    "parse_vm_stat", "parse_swapusage", "parse_pressure_level", "parse_meminfo", "parse_ps",
+    "parse_vm_stat", "parse_swapusage", "parse_pressure_level", "parse_pressure_psi", "parse_meminfo", "parse_ps",
     "ProtectedService", "OmlxService", "ProcessRssService",
     "Decision", "MemoryGuard", "Watchdog", "admission_budget", "ACTION_RELIEVE", "ACTION_STOP", "STOP_MESSAGE", "STOP_BODY",
-    "PROTECT_PREFIX",
+    "PROTECT_PREFIX", "protect_prefix", "stop_message", "LockUnsupportedError",
     "GpuLock", "fmt_gb",
 ]
