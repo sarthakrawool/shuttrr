@@ -10,16 +10,19 @@ outside the output base (including symlinks resolving outside), model, work,
 cache and config files and request inputs are never touched.
 """
 
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
 
+from shutter.adapters.dummy import DummyImageAdapter
 from shutter.core.config import Config
 from shutter.core.engine import Engine
 from shutter.core.memory import FakeProbe
 from shutter.core.queue import JobStore
+from shutter.core.registry import Registry
 from shutter.server.api import create_app
 from shutter.types import Job, JobRequest, JobState
 
@@ -372,3 +375,262 @@ def test_cancel_by_id_route_still_works(client, engine):
     r = client.delete(f"/v1/jobs/{job['id']}")
     assert r.status_code == 200 and r.json()["state"] == "cancelled"
     assert client.delete("/v1/jobs/nope").status_code == 404
+
+
+# -- clear error messages and error paths --------------------------------------------
+
+
+def test_delete_history_bad_body_errors_are_clear(client):
+    cases = [
+        (None, "body must be"),
+        (b"{", "body must be JSON"),
+        (b"[]", "body must be"),
+        ({}, "send either"),
+        ({"all": False}, '"all" must be true'),
+        ({"all": True, "ids": ["x"]}, "send either"),
+        ({"ids": []}, '"ids" must be a non-empty list of request ids'),
+        ({"ids": ["ok", 3]}, '"ids" must be a non-empty list of request ids'),
+        ({"all": True, "oops": 1}, "unexpected field: oops"),
+    ]
+    for body, fragment in cases:
+        if body is None:
+            r = client.request("DELETE", "/v1/jobs/history")
+        elif isinstance(body, bytes):
+            r = client.request("DELETE", "/v1/jobs/history", content=body,
+                               headers={"content-type": "application/json"})
+        else:
+            r = client.request("DELETE", "/v1/jobs/history", json=body)
+        assert r.status_code == 400, (body, r.text)
+        err = r.json()
+        assert err["code"] == "bad_request"
+        assert err["detail"] == err["error"]
+        assert fragment in err["error"], (body, err["error"])
+        assert len(err["error"]) > 10
+
+
+def test_delete_history_engine_error_returns_clear_500(client, engine, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(engine, "delete_history", boom)
+    r = client.request("DELETE", "/v1/jobs/history", json={"all": True})
+    assert r.status_code == 500
+    body = r.json()
+    assert body["code"] == "server_error"
+    assert "could not delete request history" in body["error"]
+    assert "database is locked" in body["error"]
+    assert body["detail"] == body["error"]
+
+
+def test_selected_delete_deduplicates_ids_and_unknown_ids_report_not_found(client):
+    done = finished(client, prompt="delete once")
+    body = client.request("DELETE", "/v1/jobs/history",
+                          json={"ids": [done["id"], done["id"], "ghost", "ghost"]}).json()
+    assert body["deleted"] == [done["id"]]
+    assert body["skipped"] == [{"id": "ghost", "reason": "not_found"}]
+    again = client.request("DELETE", "/v1/jobs/history", json={"ids": [done["id"]]}).json()
+    assert again["deleted"] == []
+    assert again["skipped"] == [{"id": done["id"], "reason": "not_found"}]
+
+
+# -- concurrency: delete vs finishing requests and duplicate deletes -----------------
+
+
+def test_delete_history_waits_for_finishing_request_and_drops_its_log(client, engine, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    orig = engine._telemetry_job
+
+    def blocking_telemetry(job, state, message):
+        entered.set()
+        assert release.wait(5)
+        return orig(job, state, message)
+
+    monkeypatch.setattr(engine, "_telemetry_job", blocking_telemetry)
+    job = submit(client, prompt="finishing while history clears")
+
+    # The request is inside _finish (row already updated to done, event not published yet).
+    assert entered.wait(5)
+    result: dict = {}
+
+    def delete_all():
+        result.update(engine.delete_history(all_finished=True))
+
+    t = threading.Thread(target=delete_all)
+    t.start()
+    time.sleep(0.1)
+    assert t.is_alive(), "the delete must wait for the finishing request's locked finalization"
+    release.set()
+    t.join(5)
+    assert not t.is_alive()
+    assert result["deleted"] == [job["id"]]
+    assert engine.get(job["id"]) is None
+    # No job.done log line may be recorded after the row and its log were forgotten.
+    assert engine.joblog.lines(job["id"]) == []
+    assert engine.worker_errors == []
+
+
+def test_finish_and_fail_unfinished_never_resurrect_a_deleted_row(engine):
+    job = Job(request=JobRequest(model="dummy", prompt="deleted first"), id="gone-job", state=JobState.DONE)
+    engine.store.add(job)
+    assert engine.delete_history(ids=["gone-job"])["deleted"] == ["gone-job"]
+
+    engine._finish(job, JobState.FAILED, "late failure")
+    engine._fail_unfinished(job, RuntimeError("late crash"))
+    assert engine.store.get("gone-job") is None
+    assert engine.get("gone-job") is None
+    assert engine.joblog.lines("gone-job") == []
+
+
+def test_upgrade_follow_up_after_concurrent_history_delete_leaves_no_worker_error(tmp_path, monkeypatch):
+    class FakeUpscaler(DummyImageAdapter):
+        family = "fake-upscaler"
+        task = "image-upscale"
+
+    cfg = Config(home=str(tmp_path / "up-home"), memory_poll_s=0.01, busy_process_pattern=None,
+                 models={"img": {"adapter": "dummy-image"}, "up": {"adapter": "fake-upscaler"}})
+    reg = Registry(cfg, families={"fake-upscaler": FakeUpscaler})
+    eng = Engine(cfg, probe=FakeProbe(), protected=[], registry=reg,
+                 watch_interval_s=0, sample_interval_s=0.01)
+    eng.start()
+    try:
+        eng.pause()
+        holder: list[str] = []
+        deleted = threading.Event()
+        orig_submit = eng.submit
+
+        def submit_with_delete(request, client=None):
+            model = request.get("model") if isinstance(request, dict) else request.model
+            job = orig_submit(request, client=client)
+            if model == "img":
+                holder.append(job.id)
+            elif model == "up" and holder and not deleted.is_set():
+                deleted.set()
+                # The parent finished; remove it (row, log and generated output) before
+                # the post-finish loop records the upscale child id on it.
+                res = eng.delete_history(ids=[holder[0]])
+                assert res["deleted"] == [holder[0]]
+            return job
+
+        monkeypatch.setattr(eng, "submit", submit_with_delete)
+        parent = eng.submit(JobRequest(model="img", width=64, height=64,
+                                       params={"step_s": 0, "steps": 1, "upscale": "2x"}))
+        assert holder == [parent.id]
+        eng.resume()
+
+        def child_finished():
+            rows = eng.store.list(limit=100)
+            return len(rows) == 1 and rows[0].state in (JobState.DONE, JobState.FAILED)
+
+        wait_until(child_finished)
+        assert deleted.is_set(), "the child submit must have raced the parent's history delete"
+        assert eng.store.get(parent.id) is None
+        assert eng.joblog.lines(parent.id) == []
+        assert eng.worker_errors == []
+        assert eng.store.list(limit=100)[0].request.model == "up"
+    finally:
+        eng.stop(timeout=5)
+        eng.store.close()
+
+
+def test_concurrent_selected_deletes_never_claim_the_same_row_twice(client, engine):
+    ids = [finished(client, prompt=f"concurrent {i}")["id"] for i in range(8)]
+    barrier = threading.Barrier(3)
+    results: list[dict] = []
+
+    def worker():
+        barrier.wait()
+        results.append(engine.delete_history(ids=ids))
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert len(results) == 3
+    claimed = [jid for r in results for jid in r["deleted"]]
+    assert sorted(claimed) == sorted(ids)
+    skipped = [s for r in results for s in r["skipped"]]
+    assert sorted(s["id"] for s in skipped) == sorted(ids * 2)
+    assert all(s["reason"] == "not_found" for s in skipped)
+    assert engine.store.list(limit=100) == []
+
+
+def test_clear_all_racing_finishing_requests_leaves_no_crash_or_orphan_log(client, engine):
+    engine.pause()
+    jobs = [submit(client, prompt=f"race {i}", params={"step_s": 0.003, "steps": 2}) for i in range(10)]
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def clearer():
+        try:
+            while not stop.is_set():
+                engine.delete_history(all_finished=True)
+                time.sleep(0.001)
+        except BaseException as e:  # noqa: BLE001 - reported by the test
+            errors.append(e)
+
+    t = threading.Thread(target=clearer)
+    t.start()
+    engine.resume()
+    try:
+        def settled(job):
+            row = engine.store.get(job["id"])
+            return row is None or row.state in (JobState.DONE, JobState.FAILED, JobState.CANCELLED)
+
+        wait_until(lambda: all(settled(j) for j in jobs), timeout=10)
+    finally:
+        stop.set()
+        t.join(5)
+    assert errors == []
+    engine.delete_history(all_finished=True)
+    assert engine.store.list(limit=200) == []
+    assert engine.worker_errors == []
+    for job in jobs:
+        assert engine.joblog.lines(job["id"]) == []
+
+
+# -- large histories -----------------------------------------------------------------
+
+
+def test_large_history_clear_all_deletes_rows_and_files_promptly(client, engine, tmp_path):
+    output_dir = tmp_path / "home" / "outputs"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    total = 1200
+    files = []
+    for i in range(total):
+        out = output_dir / f"bulk-{i}.json"
+        out.write_bytes(b"{}")
+        files.append(out)
+        engine.store.add(Job(request=JobRequest(model="dummy", prompt=f"bulk {i}", output=str(out)),
+                             id=f"bulk-{i}", state=JobState.DONE, result={"output": str(out)}))
+    engine.pause()
+    live = submit(client, prompt="keep across bulk clear")
+
+    t0 = time.perf_counter()
+    body = client.request("DELETE", "/v1/jobs/history", json={"all": True}).json()
+    elapsed = time.perf_counter() - t0
+
+    assert len(body["deleted"]) == total
+    assert set(body["deleted_files"]) == {str(p) for p in files}
+    assert body["missing_files"] == [] and body["skipped_files"] == []
+    assert not any(p.exists() for p in files)
+    assert engine.store.counts()[JobState.QUEUED.value] == 1
+    assert engine.get(live["id"]) is not None
+    assert elapsed < 10.0, f"clearing {total} history rows took {elapsed:.2f}s"
+
+
+def test_large_selected_history_deletes_across_chunks(client, engine):
+    total = 900
+    for i in range(total):
+        engine.store.add(Job(request=JobRequest(model="dummy", prompt=f"selected bulk {i}"),
+                             id=f"sel-{i}", state=JobState.DONE, result={}))
+    ids = [f"sel-{i}" for i in range(total)]
+    t0 = time.perf_counter()
+    body = client.request("DELETE", "/v1/jobs/history", json={"ids": ids}).json()
+    elapsed = time.perf_counter() - t0
+
+    assert set(body["deleted"]) == set(ids)
+    assert body["skipped"] == []
+    assert engine.store.list(limit=10) == []
+    assert elapsed < 10.0, f"deleting {total} selected rows took {elapsed:.2f}s"

@@ -554,6 +554,10 @@ final class EngineStore: ObservableObject {
                 }
             } catch APIError.http(404, _) {
                 lastError = "Update the engine to delete request history."
+            } catch APIError.http(let code, let message) {
+                lastError = message.isEmpty
+                    ? "Could not delete request history (HTTP \(code))."
+                    : "Could not delete request history: \(message)"
             } catch {
                 lastError = error.localizedDescription
             }

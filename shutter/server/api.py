@@ -449,7 +449,10 @@ def create_app(engine: Engine, api_key: Optional[str] = None) -> Starlette:
             if not isinstance(ids, list) or not ids or not all(isinstance(x, str) and x.strip() for x in ids):
                 return _err(400, '"ids" must be a non-empty list of request ids')
             all_finished = False
-        res = await asyncio.to_thread(engine.delete_history, ids, all_finished)
+        try:
+            res = await asyncio.to_thread(engine.delete_history, ids, all_finished)
+        except Exception as e:
+            return _err(500, f"could not delete request history: {type(e).__name__}: {e}")
         return JSONResponse(res)
 
     async def pause(request: Request) -> Response:

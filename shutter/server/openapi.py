@@ -163,8 +163,10 @@ PATHS: dict[str, dict[str, Any]] = {
         "requests. Running, waiting and queued requests are never deleted. Recorded output file(s) of deleted "
         "requests are removed from disk only when they resolve inside the configured output directory; paths "
         "outside it (and symlinks resolving outside), model/work/cache/config files and inputs are never touched. "
-        "Missing files inside the base are reported as missing and do not fail the deletion. Returns the deleted "
-        "ids, skipped ids, and deleted/missing/skipped file paths.",
+        "Missing files inside the base are reported as missing and do not fail the deletion. Concurrent deletes "
+        "and a delete racing a request that finishes are serialized: a request is deleted whole (row, log and "
+        "outputs) or left untouched. Returns the deleted ids, skipped ids (not_found for unknown or "
+        "already-deleted ids, not_finished for live ones), and deleted/missing/skipped file paths.",
         {"200": _json({"type": "object", "properties": {
             "deleted": {"type": "array", "items": {"type": "string"}},
             "skipped": {"type": "array", "items": {"type": "object", "properties": {

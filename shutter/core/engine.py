@@ -601,8 +601,12 @@ class Engine:
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
             if self._running is not None and self._running.id == job_id:
+                # a history delete may have removed the finished row just before the worker
+                # let go of `_running`: never report a deleted request as still present
+                if self.store.get(job_id) is None:
+                    return None
                 return self._live_copy(self._running)
-        return self.store.get(job_id)
+            return self.store.get(job_id)
 
     def list(self, states: Optional[Iterable[JobState]] = None, limit: int = 200) -> list[Job]:
         jobs = self.store.list(states=states, limit=limit)
@@ -955,29 +959,42 @@ class Engine:
             wanted = list(dict.fromkeys(str(i) for i in (ids or []) if str(i)))
             if not wanted:
                 return {"deleted": [], "skipped": [], "deleted_files": [], "missing_files": [], "skipped_files": []}
-        with self._lock:
-            running_id = self._running.id if self._running is not None else None
+        # Serialize the row deletion, log forget and lease cleanup with `_finish` and with
+        # every other delete_history call. A request finishing at the same moment is either
+        # removed whole (row + log + outputs) or left untouched; two concurrent deletes can
+        # never both claim the same row. File removal happens after the lock is dropped.
         skipped: list[dict[str, str]] = []
-        if all_finished:
-            removed = self.store.delete_terminal_jobs()
-        else:
-            eligible: list[str] = []
-            for jid in wanted:
-                job = self.store.get(jid)
-                if job is None:
-                    skipped.append({"id": jid, "reason": "not_found"})
-                elif jid == running_id or job.state not in TERMINAL_STATES:
-                    skipped.append({"id": jid, "reason": "not_finished"})
-                else:
-                    eligible.append(jid)
-            removed = self.store.delete_terminal_jobs(eligible)
-        deleted = [job.id for job in removed]
-        if deleted:
-            self.joblog.forget(deleted)
-            with self._lock:
+        with self._lock:
+            if all_finished:
+                removed = self.store.delete_terminal_jobs()
+            else:
+                eligible: list[str] = []
+                skipped_reasons: dict[str, str] = {}
+                for jid in wanted:
+                    job = self.store.get(jid)
+                    if job is None:
+                        skipped_reasons[jid] = "not_found"
+                    elif job.state not in TERMINAL_STATES:
+                        skipped_reasons[jid] = "not_finished"
+                    else:
+                        eligible.append(jid)
+                removed = self.store.delete_terminal_jobs(eligible)
+                removed_ids = {job.id for job in removed}
+                # Another delete (or a concurrent finish/delete) may have removed an eligible
+                # row after we read it: report it as not_found instead of claiming success.
+                for jid in eligible:
+                    if jid not in removed_ids:
+                        skipped_reasons[jid] = "not_found"
+                skipped = [{"id": jid, "reason": skipped_reasons[jid]}
+                           for jid in wanted if jid in skipped_reasons]
+            deleted = [job.id for job in removed]
+            if deleted:
+                self.joblog.forget(deleted)
                 for jid in deleted:
                     self._leases.pop(jid, None)
+                    self._lease_expired.pop(jid, None)
                     self._wait_reasons.pop(jid, None)
+                    self._midrun_refusals.pop(jid, None)
         deleted_files, missing_files, skipped_files = self._delete_job_output_files(removed)
         return {"deleted": deleted, "skipped": skipped, "deleted_files": deleted_files,
                 "missing_files": missing_files, "skipped_files": skipped_files}
@@ -1479,26 +1496,32 @@ class Engine:
             self._pending_follow[job.id] = reqs
 
     def _finish(self, job: Job, state: JobState, message: str = "", kind: str = "") -> None:
-        if is_load(job.request) and state == JobState.FAILED:
-            self._load_errors[job.request.model] = message or "the model could not be loaded"
-            self._load_error_details[job.request.model] = str((job.result or {}).get("error_detail") or "")
-        job.state = state
-        job.finished_at = time.time()
-        job.message = message
-        job.eta_s = None
+        # Held across the stored update, wait-reason cleanup and publish/record so that a
+        # concurrent delete_history cannot remove the row between the update and the event
+        # (which would leave an orphaned log line after the joblog was forgotten).
         with self._lock:
+            stored = self.store.get(job.id)
+            if stored is None:
+                return  # history was deleted while this request was ending: never resurrect it
+            if is_load(job.request) and state == JobState.FAILED:
+                self._load_errors[job.request.model] = message or "the model could not be loaded"
+                self._load_error_details[job.request.model] = str((job.result or {}).get("error_detail") or "")
+            job.state = state
+            job.finished_at = time.time()
+            job.message = message
+            job.eta_s = None
             self._leases.pop(job.id, None)
-        if state == JobState.CANCELLED and job.id in self._lease_expired:
-            job.message = lease_message(self._lease_expired.pop(job.id))
-        if state == JobState.DONE:
-            job.progress = 1.0
-        self.store.update(job)
-        self._wait_reasons.pop(job.id, None)
-        data: dict[str, Any] = {}
-        if state == JobState.DONE:
-            data["result"] = job.result
-        self._telemetry_job(job, state, message)
-        self._publish(kind or f"job.{state.value}", job, **data)
+            if state == JobState.CANCELLED and job.id in self._lease_expired:
+                job.message = lease_message(self._lease_expired.pop(job.id))
+            if state == JobState.DONE:
+                job.progress = 1.0
+            self.store.update(job)
+            self._wait_reasons.pop(job.id, None)
+            data: dict[str, Any] = {}
+            if state == JobState.DONE:
+                data["result"] = job.result
+            self._telemetry_job(job, state, message)
+            self._publish(kind or f"job.{state.value}", job, **data)
 
     def _telemetry_job(self, job: Job, state: JobState, message: str) -> None:
         """Count the request and report a failure (only while Help The Dev Improve is on; never raises)."""
@@ -1686,11 +1709,12 @@ class Engine:
                   file=_sys.stderr, flush=True)
         except Exception:
             pass
-        stored = self.store.get(job.id)
-        if stored is not None and stored.state in FINISHED_STATES:
-            return
-        job.result = {"error_detail": detail[:2000], "traceback": tb}
-        self._finish(job, JobState.FAILED, plain_error(e, model_name(job.request.model), is_load(job.request)))
+        with self._lock:
+            stored = self.store.get(job.id)
+            if stored is None or stored.state in FINISHED_STATES:
+                return
+            job.result = {"error_detail": detail[:2000], "traceback": tb}
+            self._finish(job, JobState.FAILED, plain_error(e, model_name(job.request.model), is_load(job.request)))
 
     def _run(self, job: Job, adapter: Any, est: Any) -> None:
         req = job.request
@@ -2022,16 +2046,23 @@ class Engine:
                     self._chain_upscale(job, adapter)
                 self._finish(job, state_, message)
         for follow in self._pending_follow.pop(job.id, []):
+            with self._lock:
+                if self.store.get(job.id) is None:
+                    # history was deleted, including this request: do not queue an upscale
+                    # for a request that no longer exists or recreate its stored row
+                    break
             try:
                 child = self.submit(follow, client=job.client)
                 with self._lock:
-                    job.result.setdefault("upscale_jobs", []).append(child.id)
-                    job.result.setdefault("upscale_job", child.id)
-                    self.store.update(job)
+                    if self.store.get(job.id) is not None:
+                        job.result.setdefault("upscale_jobs", []).append(child.id)
+                        job.result.setdefault("upscale_job", child.id)
+                        self.store.update(job)
             except Exception as e:     # the first request is done either way; say why there is no upscale
                 with self._lock:
-                    job.result["upscale_error"] = str(e)
-                    self.store.update(job)
+                    if self.store.get(job.id) is not None:
+                        job.result["upscale_error"] = str(e)
+                        self.store.update(job)
         if state_ == JobState.DONE and not self.config.keep_work_dirs:
             wd = str(work_dir.resolve()) + os.sep
             paths = [req.output] + [v for v in result.values() if isinstance(v, str)]

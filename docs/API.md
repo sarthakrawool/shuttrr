@@ -105,7 +105,13 @@ Conventions:
   disk only when they resolve inside the configured output directory (`output_dir`, default
   `~/.shutter/outputs`); paths outside that base or symlinks resolving outside it are reported as skipped,
   never deleted. Already-missing files inside the base are reported as missing without failing the deletion,
-  and model, work, cache and config files plus request inputs are never touched. Returns `{"deleted":
+  and model, work, cache and config files plus request inputs are never touched. An unknown or already-deleted id
+  is reported under `skipped` with `reason: "not_found"`; a queued, waiting or running id is reported with
+  `reason: "not_finished"`. Malformed bodies return `400` `bad_request` with a specific message (for example
+  `body must be JSON`, `"all" must be true`, or `"ids" must be a non-empty list of request ids`); an unexpected
+  engine error returns `500` `server_error` with `could not delete request history: ...`. Concurrent deletes and
+  a delete racing a request that finishes are serialized: a request is either deleted whole (history row, log
+  and generated outputs) or left untouched, never half-removed. Returns `{"deleted":
   ["<id>", ...], "skipped": [{"id": "<id>", "reason": "not_found" | "not_finished"}], "deleted_files":
   [paths], "missing_files": [paths], "skipped_files": [paths]}`.
 
