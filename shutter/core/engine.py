@@ -1019,7 +1019,7 @@ class Engine:
                 return j
         with self._lock:
             r = self._running
-            if r is not None and r.request.model == model_id and is_load(r.request):
+            if r is not None and r.state not in FINISHED_STATES and r.request.model == model_id and is_load(r.request):
                 return self._copy(r)
         return None
 
@@ -1438,9 +1438,11 @@ class Engine:
         (e.g. "dummy/dit", "longcat/<model id>/generator")."""
         return key in keys or key.startswith(prefix) or prefix[:-1] in key.split("/")
 
-    def _free_unneeded(self, keys: list[str], prefix: str) -> list[str]:
+    def _free_unneeded(self, keys: list[str], prefix: str, *, preserve_held: bool = False) -> list[str]:
         freed = []
         for e in self.pool.stats()["entries"]:
+            if preserve_held and e.get("held"):
+                continue
             if e["pinned"] or e.get("in_use") or self._is_needed(e["key"], keys, prefix):
                 continue
             self.pool.release(e["key"])
@@ -1597,6 +1599,20 @@ class Engine:
         warm = sum(e["size_bytes"] for e in self.pool.stats()["entries"]
                    if self._is_needed(e["key"], keys, prefix))
         need = max(0, int(est.peak) - warm)
+        # On borderline jobs reclaim idle weights before swap starts. Never relax the watchdog.
+        if getattr(adapter, "family", "") in {"fasth3", "h3-image", "kromoss", "fish-drama3", "kandinsky-vsr"}:
+            sample = self.probe.sample()
+            idle = sum(int(e["size_bytes"]) for e in self.pool.stats()["entries"]
+                       if not self._is_needed(e["key"], keys, prefix))
+            if (need + 2 * GB > self.guard.budget(sample) or sample.pressure != "normal"
+                    or (idle and idle + est.peak > sample.total // 2)):
+                self._free_unneeded(keys, prefix, preserve_held=True)
+                mx = _mlx()
+                if mx is not None and hasattr(mx, "clear_cache"):
+                    try:
+                        mx.clear_cache()
+                    except RuntimeError:
+                        pass  # the admission guard still checks live memory below
         label = f"job {job.id} ({req.model})"
         d = self.guard.check(need, label)
         if not d.ok and self._free_unneeded(keys, prefix):

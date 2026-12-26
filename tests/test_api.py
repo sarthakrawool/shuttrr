@@ -288,6 +288,7 @@ def test_licensed_model_needs_acceptance_before_download(client, monkeypatch):
     """Fish Drama 3: without accept_licence=1 the download is refused with the licence; nothing starts."""
     from shutter.core import catalog as cat
     monkeypatch.setattr(cat, "total_memory", lambda: 128 * 2**30)
+    monkeypatch.setattr(cat, "_other_homes", lambda cfg: [])
     started = []
     import subprocess
     real = subprocess.Popen

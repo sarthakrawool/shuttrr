@@ -232,6 +232,12 @@ class FastH3Adapter(H3ImageAdapter):
                 loras.append((str(Path(item[0]).expanduser()), float(item[1] if len(item) > 1 else 1.0)))
             elif item:
                 loras.append((str(Path(str(item)).expanduser()), 1.0))
+        if self.variant() == "singularity-v2-ref2va" and steps == 4 and p.get("loras") is None:
+            turbo = self.model_dir / "loras" / "minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors"
+            if not turbo.is_file():
+                raise ValueError(f"Four-step Singularity V2 needs the LightX2V Ref2VA adapter at {turbo}. "
+                                 "See docs/SINGULARITY-V2.md or set loras=[] for an unadapted baseline.")
+            loras.append((str(turbo), 1.0))
         s = Settings(prompt=request.prompt or "", width=w, height=h, frames=frames, seed=int(request.seed),
                      steps=steps, first_frame=str(Path(first).expanduser()) if first else None,
                      last_frame=str(Path(last).expanduser()) if last else None, x2=x2, crop=crop, loras=loras,
@@ -406,8 +412,12 @@ class FastH3Adapter(H3ImageAdapter):
         if prec == "auto":            # 4-bit streaming on Macs under 32 GB when the build has it (pipeline.has_q4)
             total = int(self.total_bytes(req, ctx) or 0)
             prec = "4-bit" if pipe.has_q4 and 0 < total < 32 * GB else ""
+            if not prec and self.model_id.endswith(("-8bit", "-4bit")):
+                prec = pipe._stack_precision(self.model_dir / "transformer")
         if prec:
             pipe.use_stream_precision(prec)
+            if (rid.startswith("stream") or rid == "adaptive") and pipe.stream_precision != prec:
+                raise ValueError(f"Requested {prec} streaming but only {pipe.stream_precision} is available")
         if _truthy(self._opt("text_cache", True)) and not _truthy(p.get("no_text_cache", False)):
             import os
             pipe.text_cache_dir = Path(os.environ.get("SHUTTER_HOME") or "~/.shutter").expanduser() / "cache" / "fasth3-text"
@@ -454,7 +464,7 @@ class FastH3Adapter(H3ImageAdapter):
                   "steps": res["forwards"], "guidance": 0.0, "seed": s.seed,
                   "seconds": round(time.time() - t0, 1), "peak_memory_bytes": summ["peak_bytes"],
                   "peak_bytes": summ["peak_bytes"], "mode": pick["choice"].mode,
-                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": not s.reuse_refs, "precision": pipe.stream_precision if rid.startswith("stream") or rid == "adaptive" else "8-bit",
+                  "efficiency": pick["choice"].efficiency, "rung": rid, "identical": not s.reuse_refs, "precision": pipe.stream_precision if rid.startswith("stream") or rid == "adaptive" else pipe._stack_precision(self.model_dir / "transformer"),
                   "estimate_peak_bytes": pick["estimates"][rid].peak, "budget_bytes": pick["budget"],
                   "stages": meter.records, **summ, "size_key": f"{s.height}x{s.width}x{s.frames}",
                   "variant": self.variant(), "notes": s.notes, "x2": s.x2,

@@ -251,8 +251,9 @@ class H3ImageAdapter(ZImageAdapter):
             note = f"h3-image {rid}: worst stage {e['worst']} ~{peak / GB:.1f} GB"
             m = None if refs else (M.measured_for(self.model_id, size, rid, data) or self._checked(size, rid))
             if m:
-                peak = int(m["peak_bytes"])
-                note = f"h3-image {rid}: measured {peak / GB:.1f} GB at {size}"
+                # A warm measurement may exclude allocations required on a cold load.
+                peak = max(peak, int(m["peak_bytes"]))
+                note = f"h3-image {rid}: larger of measured and estimated peak {peak / GB:.1f} GB at {size}"
             out[rid] = MemoryEstimate(peak=peak, steady=int(e["steady"]), disk_scratch=int(0.1 * GB), note=note)
         prev = None
         for rid in M.RUNG_IDS:

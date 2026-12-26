@@ -5,20 +5,16 @@ head and one native audio head). It uses the established Ref2VA ordered-referenc
 conditioning and dense attention; it does **not** reuse the Omni PDD head schedule
 or its VSA settings.
 
-The four inference nodes `[1.0, 0.7, 0.4, 0.15]` are taken from the LightX2V H3
+The four inference nodes `[1.0, 0.75, 0.5, 0.25]` are taken from the LightX2V H3
 Turbo adapter metadata/documentation; the sampler appends the terminal zero. The
 converted checkpoint is pruned and has no `attn.to_gate_compress` weights, which
 the sparse Ref2VA router requires. Sparse attention therefore fails on the first
 denoise forward; this contract selects dense attention explicitly and removes the
 VSA-only sparsity, tile, reference-policy, and keep-rate fields.
 
-An earlier short dense-fallback run required a runtime attention override while the
-converted checkpoint still carried its sparse contract. It does **not** validate
-this final contract. Final-contract generation has since completed without an
-attention override. This contract is registered in the worktree as local-only /
-coming-soon: it lists the model but cannot download unpublished weights.
+Use the [four-step setup](../docs/SINGULARITY-V2.md) with the separate Ref2VA Turbo adapter.
 
-## Validation and benchmark
+## Historical benchmark (previous schedule)
 
 The before run was job `314f29f49b28`; the after run used the same prompt, reference
 image, seed (`1941`), 320×320 resolution, 22 frames, four steps, dense attention,

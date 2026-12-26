@@ -321,7 +321,7 @@ def _read_frame_gray(path, index: int, runner=subprocess.run) -> np.ndarray:
     W, H = info["width"], info["height"]
     if index < 0:
         index = (info["frames"] or _count_frames(path, runner)) + index
-    r = runner([FFMPEG, "-loglevel", "error", "-i", str(path), "-vf", f"select=eq(n\\,{index})", "-vsync", "0",
+    r = runner([FFMPEG, "-loglevel", "error", "-i", str(path), "-vf", f"select=eq(n\\,{index})", "-fps_mode", "passthrough",
                 "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True)
     return np.frombuffer(r.stdout, np.uint8)[: W * H].reshape(H, W).astype(np.float32)
 

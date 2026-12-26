@@ -233,7 +233,18 @@ def test_adapter_takes_references_only_on_omni(tmp_path):
     singularity = FastH3Adapter("singularity-v2-ref2va", singularity_dir)
     singularity_req = JobRequest("singularity-v2-ref2va", prompt="<Picture 1> waves", width=640, height=352,
                                  frames=22, inputs={"ref_picture_1": str(p)})
-    assert singularity.settings_for(singularity_req).steps == 4
+    with pytest.raises(ValueError, match="LightX2V"):
+        singularity.settings_for(singularity_req)
+    turbo = singularity_dir / "loras" / "minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors"
+    turbo.parent.mkdir()
+    turbo.touch()
+    settings = singularity.settings_for(singularity_req)
+    assert settings.steps == 4 and settings.loras == [(str(turbo), 1.0)]
+    singularity_req.params = {"loras": []}
+    assert not singularity.settings_for(singularity_req).loras
+    singularity_req.params = {}
+    singularity_req.steps = 8
+    assert not singularity.settings_for(singularity_req).loras
     with pytest.raises(ValueError, match="FastH3 Omni"):
         v2.settings_for(req)
     with pytest.raises(ValueError, match="first or last frame"):

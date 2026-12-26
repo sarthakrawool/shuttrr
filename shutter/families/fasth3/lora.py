@@ -32,7 +32,7 @@ _ORIG = {"attn.qkv_proj": "qkv", "attn.out_proj": "attn.to_out.0", "mlp.fc1": "f
          "attn.to_v": "attn.to_v", "attn.to_out.0": "attn.to_out.0", "ff.net.0.proj": "ff.net.0.proj",
          "ff.net.2": "ff.net.2"}
 _BLOCK = re.compile(r"^(?:diffusion_model\.|transformer\.|base_model\.model\.)?(?:blocks|transformer_blocks)\.(\d+)\.(.+)$")
-_REFINER = re.compile(r"^(?:diffusion_model\.|transformer\.|base_model\.model\.)?token_refiner\.blocks\.(\d+)\.(.+)$")
+_REFINER = re.compile(r"^(?:diffusion_model\.|transformer\.|base_model\.model\.)?token_refiner\.(?:refiner_)?blocks\.(\d+)\.(.+)$")
 
 
 def _meta(path: Path) -> dict:
@@ -81,8 +81,9 @@ def read(path: str, strength: float, heads: int, head_dim: int) -> tuple[dict[tu
         factor_rank = int(a.shape[0])
         rank = factor_rank // 3 if mod == "qkv" and block_diagonal and factor_rank % 3 == 0 else factor_rank
         ranks.add(rank)
-        scale = float(strength) * (1.0 if folded or "alpha" not in d else
-                                   float(d["alpha"].item()) / factor_rank)
+        # LightX2V PEFT exports put alpha in the safetensors header.
+        alpha = d["alpha"].item() if "alpha" in d else meta.get("alpha", factor_rank)
+        scale = float(strength) * (1.0 if folded else float(alpha) / factor_rank)
         if mod == "qkv":
             inner = heads * head_dim
             if b.shape[0] != 3 * inner:

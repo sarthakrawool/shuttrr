@@ -45,7 +45,8 @@ def test_a14b_does_not_fit_under_64_gb_until_measured():
         assert cat.classify_fit(mid, 64 * GB, baseline=3 * GB)["level"] == "barely"
 
 
-def test_fish_downloads_only_once_every_pinned_file_is_on_hugging_face(tmp_path):
+def test_fish_downloads_only_once_every_pinned_file_is_on_hugging_face(tmp_path, monkeypatch):
+    monkeypatch.setattr(cat, "_other_homes", lambda cfg: [])
     files = cat.CATALOG["fish-drama3-8bit"]["files"]
     assert len(files) == 22 and all(f["sha256"] for f in files if f["path"].endswith(".safetensors"))
     assert not cat.remote_ready("fish-drama3-8bit", files_of=lambda r: files[:-1], now=0)        # half uploaded
