@@ -903,6 +903,26 @@ struct Job: Decodable, Identifiable, Sendable {
         return state == .done ? request.output : nil
     }
 
+    /// Every generated output file recorded for this request (result output/outputs and
+    /// legacy output keys; request.output only for a finished request). Used by the history
+    /// delete confirmation to name the files that will be removed, mirroring the engine.
+    var generatedOutputPaths: [String] {
+        var paths: [String] = []
+        func add(_ value: String?) {
+            guard let s = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !s.isEmpty, !paths.contains(s) else { return }
+            paths.append(s)
+        }
+        add(result["output"]?.stringValue)
+        if let list = result["outputs"]?.arrayValue {
+            for item in list { add(item.stringValue) }
+        }
+        add(result["output_path"]?.stringValue)
+        add(result["path"]?.stringValue)
+        if paths.isEmpty && state == .done { add(request.output) }
+        return paths
+    }
+
     /// Peak memory in bytes, if the engine recorded it.
     var peakBytes: Int? {
         for k in ["peak_bytes", "peak_memory_bytes", "peak_memory", "peak"] {
@@ -951,6 +971,38 @@ struct JobList: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         jobs = c.value(.jobs, [])
+    }
+}
+
+/// Response of DELETE /v1/jobs/history: the ids removed, any requested ids skipped
+/// because they are unknown or still live, and the generated output files deleted,
+/// already missing, or left alone.
+struct HistoryDeleteResult: Decodable, Sendable {
+    struct Skipped: Decodable, Sendable {
+        var id: String = ""
+        var reason: String = ""
+    }
+
+    var deleted: [String] = []
+    var skipped: [Skipped] = []
+    var filesDeleted: [String] = []
+    var filesMissing: [String] = []
+    var filesSkipped: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case deleted, skipped
+        case filesDeleted = "deleted_files"
+        case filesMissing = "missing_files"
+        case filesSkipped = "skipped_files"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deleted = c.value(.deleted, [])
+        skipped = c.value(.skipped, [])
+        filesDeleted = c.value(.filesDeleted, [])
+        filesMissing = c.value(.filesMissing, [])
+        filesSkipped = c.value(.filesSkipped, [])
     }
 }
 

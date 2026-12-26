@@ -89,6 +89,7 @@ All are additive. Existing routes and fields are unchanged.
 | `PATCH /v1/jobs/{id}` `{"priority": n}` | Reorder a queued request. Returns `409 not_queued` once it has started |
 | `POST /v1/jobs/{id}/retry` | New request with the same settings, with the body's fields changed (`params` and `inputs` merge). The model can't change |
 | `GET /v1/jobs/{id}/log[?since=t]` | Timeline: queued, waiting (and why), started, each stage, memory steps, cancel, end, `error_detail`. Kept in memory for the last 500 requests |
+| `DELETE /v1/jobs/history` | Delete finished requests from the history and their generated output file(s) under the configured output directory: `{"all": true}` or `{"ids": [...]}`. Live requests stay; files outside the output base are skipped; missing output files are reported gracefully |
 | `GET /v1/queue` | Paused flag, running request, queued requests in run order, counts |
 | `DELETE /v1/queue[?model=&client=&running=1]` | Cancel queued requests (optionally only some, optionally the running one too) |
 | `GET /v1/events?job=<id>&kinds=job.done,job.*` | Server-sent events for one request and/or some kinds only |

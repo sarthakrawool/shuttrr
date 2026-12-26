@@ -98,6 +98,16 @@ Conventions:
 
 - `GET /v1/jobs?state=done,failed&limit=200` returns `{"jobs": [...]}`.
 - `DELETE /v1/jobs/{id}` cancels the job and returns it, or 404.
+- `DELETE /v1/jobs/history` deletes request-history entries and their generated output files (Python engine
+  only; the Rust daemon keeps the routes it had). Body `{"all": true}` clears every finished request (`done`,
+  `failed`, `cancelled`); `{"ids": ["<id>", ...]}` deletes only those finished requests. Running, waiting and
+  queued requests are never deleted. For each deleted request, its recorded output file(s) are removed from
+  disk only when they resolve inside the configured output directory (`output_dir`, default
+  `~/.shutter/outputs`); paths outside that base or symlinks resolving outside it are reported as skipped,
+  never deleted. Already-missing files inside the base are reported as missing without failing the deletion,
+  and model, work, cache and config files plus request inputs are never touched. Returns `{"deleted":
+  ["<id>", ...], "skipped": [{"id": "<id>", "reason": "not_found" | "not_finished"}], "deleted_files":
+  [paths], "missing_files": [paths], "skipped_files": [paths]}`.
 
 ### Local peers (0.4.5): one view of every local render
 

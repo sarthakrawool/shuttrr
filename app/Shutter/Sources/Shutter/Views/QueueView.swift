@@ -16,6 +16,9 @@ struct QueueView: View {
     @ViewState private var showOlder = ProcessInfo.processInfo.environment["SHUTTER_TEST_OLDER"] == "1"
 
     @ViewState private var confirmForceStop = false
+    /// Choose finished requests to delete from the history (live ones cannot be selected).
+    @ViewState private var selecting = false
+    @ViewState private var selectedHistory: Set<String> = []
 
     /// Finished requests stay in the list for this long...
     static let recentWindow: Double = 24 * 60 * 60
@@ -96,18 +99,47 @@ struct QueueView: View {
                 HStack(alignment: .center, spacing: Theme.Space.s4) {
                     PageTitle(title: "Requests", subtitle: subtitle)
                     Spacer()
-                    if store.queuePauseSupported {
-                        Button(store.queuePaused ? "Resume" : "Pause") {
-                            store.setQueuePaused(!store.queuePaused)
+                    if selecting {
+                        let count = selectedHistory.count
+                        Button(count == 0 ? "Delete Selected…" : "Delete Selected (\(count))…") {
+                            if store.deleteRequestHistory(Array(selectedHistory)) {
+                                selectedHistory.removeAll()
+                                selecting = false
+                            }
                         }
                         .buttonStyle(.kit(.line))
-                        .disabled(!store.connection.isConnected)
-                    }
-                    if store.jobs.contains(where: { $0.state.isLive }) {
-                        Button("Force Stop All Requests") { confirmForceStop = true }
+                        .help("Delete the selected finished requests and their generated files (asks first)")
+                        .disabled(count == 0 || !store.connection.isConnected || store.historyDeleting)
+                        Button("Done") {
+                            selecting = false
+                            selectedHistory.removeAll()
+                        }
+                        .buttonStyle(.kit(.line))
+                        .help("Leave selection without deleting anything")
+                    } else {
+                        if store.queuePauseSupported {
+                            Button(store.queuePaused ? "Resume" : "Pause") {
+                                store.setQueuePaused(!store.queuePaused)
+                            }
                             .buttonStyle(.kit(.line))
-                            .help("End every waiting and running request now, also stuck ones")
-                            .disabled(!store.connection.isConnected || store.forceStopping)
+                            .disabled(!store.connection.isConnected)
+                        }
+                        if store.jobs.contains(where: { $0.state.isLive }) {
+                            Button("Force Stop All Requests") { confirmForceStop = true }
+                                .buttonStyle(.kit(.line))
+                                .help("End every waiting and running request now, also stuck ones")
+                                .disabled(!store.connection.isConnected || store.forceStopping)
+                        }
+                        if finishedCount > 0 {
+                            Button("Select") { selecting = true }
+                                .buttonStyle(.kit(.line))
+                                .help("Choose finished requests to delete from the history")
+                                .disabled(!store.connection.isConnected || store.historyDeleting)
+                            Button("Clear History…") { store.clearRequestHistory() }
+                                .buttonStyle(.kit(.line))
+                                .help("Clear all finished requests and their generated files (asks first); live requests and model files stay")
+                                .disabled(!store.connection.isConnected || store.historyDeleting)
+                        }
                     }
                     Button("New Request", action: onNewJob)
                         .buttonStyle(.kit(.ink))
@@ -133,6 +165,14 @@ struct QueueView: View {
                          onCancel: { confirmForceStop = false },
                          onConfirm: { confirmForceStop = false; store.forceStopAll() })
         }
+        // Keep the selection to rows that still exist; leave selection when nothing finished remains.
+        .onChange(of: store.jobs.map(\.id)) { _, ids in
+            selectedHistory.formIntersection(Set(ids))
+            if selecting && !store.jobs.contains(where: { $0.state.isTerminal }) {
+                selectedHistory.removeAll()
+                selecting = false
+            }
+        }
         // Testing: SHUTTER_TEST_SCROLL=bottom shows the end of the list (for screenshots).
         .defaultScrollAnchor(ProcessInfo.processInfo.environment["SHUTTER_TEST_SCROLL"] == "bottom" ? .bottom : .top)
         // Testing: SHUTTER_TEST_SELECT=<id> also scrolls that request into view.
@@ -142,6 +182,10 @@ struct QueueView: View {
             proxy.scrollTo(id, anchor: .center)
         }
         }
+    }
+
+    private var finishedCount: Int {
+        store.jobs.filter { $0.state.isTerminal }.count
     }
 
     private var subtitle: String {
@@ -173,14 +217,30 @@ struct QueueView: View {
             VStack(spacing: 0) {
                 QueueHeaderRow()
                 ForEach(visibleJobs) { job in
-                    JobRow(job: job, selected: selectedJob == job.id) {
+                    JobRow(job: job,
+                           selected: selectedJob == job.id || (selecting && selectedHistory.contains(job.id)),
+                           historySelecting: selecting,
+                           historyChecked: selectedHistory.contains(job.id)) {
                         store.cancel(job)
                     }
                     .onTapGesture {
-                        selectedJob = (selectedJob == job.id) ? nil : job.id
+                        if selecting {
+                            guard job.state.isTerminal else { return }
+                            if selectedHistory.contains(job.id) {
+                                selectedHistory.remove(job.id)
+                            } else {
+                                selectedHistory.insert(job.id)
+                            }
+                        } else {
+                            selectedJob = (selectedJob == job.id) ? nil : job.id
+                        }
                     }
-                    .contextMenu { JobMenu(job: job) { store.cancel(job) } }
-                    if selectedJob == job.id && job.hasPrompt {
+                    .contextMenu {
+                        JobMenu(job: job,
+                                onCancel: { store.cancel(job) },
+                                onDelete: { store.deleteRequestHistory([job.id]) })
+                    }
+                    if !selecting && selectedJob == job.id && job.hasPrompt {
                         PromptDetail(job: job)
                     }
                 }
@@ -251,22 +311,35 @@ private struct JobRow: View {
     @EnvironmentObject private var store: EngineStore
     let job: Job
     let selected: Bool
+    var historySelecting = false
+    var historyChecked = false
     let onCancel: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(middleTruncated(job.displayTitle, max: 90))
-                    .font(job.hasPrompt ? Theme.Fonts.rowMedium : Theme.Fonts.mono)
-                    .foregroundStyle(Theme.rowTitle(selected: selected))
-                    .help(job.hasPrompt ? job.request.prompt : "")
-                Text(job.detailLine)
-                    .font(Theme.Fonts.meta)
-                    .foregroundStyle(Theme.rowMeta(selected: selected))
-                    .help(job.message)
+            HStack(spacing: Theme.Space.s2) {
+                if historySelecting {
+                    Image(systemName: historyChecked ? "checkmark.circle.fill"
+                          : (job.state.isTerminal ? "circle" : "circle.dashed"))
+                        .font(.system(size: Theme.Size.row))
+                        .foregroundStyle(historyChecked ? Theme.Palette.onAccent
+                                         : Theme.rowMeta(selected: selected))
+                        .opacity(job.state.isTerminal ? 1 : 0.4)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(middleTruncated(job.displayTitle, max: 90))
+                        .font(job.hasPrompt ? Theme.Fonts.rowMedium : Theme.Fonts.mono)
+                        .foregroundStyle(Theme.rowTitle(selected: selected))
+                        .help(job.hasPrompt ? job.request.prompt : "")
+                    Text(job.detailLine)
+                        .font(Theme.Fonts.meta)
+                        .foregroundStyle(Theme.rowMeta(selected: selected))
+                        .help(job.message)
+                }
+                .lineLimit(1)
+                .truncationMode(.tail)
             }
-            .lineLimit(1)
-            .truncationMode(.tail)
             .column(nil)
 
             VStack(alignment: .leading, spacing: 0) {
@@ -368,6 +441,7 @@ private struct JobRow: View {
 private struct JobMenu: View {
     let job: Job
     let onCancel: () -> Void
+    var onDelete: () -> Void = {}
 
     var body: some View {
         if job.imageOutputs.count > 1 {
@@ -401,6 +475,10 @@ private struct JobMenu: View {
         if job.state.isLive {
             Divider()
             Button("Cancel Request…", action: onCancel)
+        } else if job.state.isTerminal {
+            Divider()
+            Button("Delete from History…", action: onDelete)
+                .help("Delete this request and its generated files from the history (asks first)")
         }
     }
 }

@@ -503,6 +503,65 @@ final class EngineStore: ObservableObject {
         }
     }
 
+    /// True while a request-history delete is being sent (buttons wait for the answer).
+    @Published private(set) var historyDeleting = false
+
+    /// Every history delete asks first. The question names the entries; Keep History leaves
+    /// them alone, and only Clear History / Delete Selected reaches `sendHistoryDelete`, the
+    /// app's one DELETE /v1/jobs/history call.
+    private lazy var historyDeleteFlow = HistoryDeleteFlow(
+        ask: { HistoryDeleteAlert.confirm($0) },
+        send: { [weak self] prompt in self?.sendHistoryDelete(prompt) }
+    )
+
+    /// "Clear History…": removes every finished request from the history, after confirmation.
+    /// Returns true only when the owner confirmed and the delete was sent.
+    @discardableResult
+    func clearRequestHistory() -> Bool {
+        guard !historyDeleting else { return false }
+        let finished = jobs.filter { $0.state.isTerminal && !$0.isModelOperation }
+        guard !finished.isEmpty else { return false }
+        return historyDeleteFlow.request(HistoryDeletePrompt(allFinished: finished))
+    }
+
+    /// "Delete Selected…": removes only the chosen finished requests, after confirmation.
+    /// Live requests and unknown ids are left out of the prompt. Returns true only when the
+    /// owner confirmed and the delete was sent.
+    @discardableResult
+    func deleteRequestHistory(_ ids: [String]) -> Bool {
+        guard !historyDeleting else { return false }
+        let wanted = Set(ids)
+        let chosen = jobs.filter { wanted.contains($0.id) && $0.state.isTerminal && !$0.isModelOperation }
+        guard !chosen.isEmpty else { return false }
+        return historyDeleteFlow.request(HistoryDeletePrompt(selected: chosen))
+    }
+
+    /// Sends the history delete that the owner confirmed. Only `clearRequestHistory` /
+    /// `deleteRequestHistory` (through `historyDeleteFlow`) call this; no view talks to the
+    /// history endpoint on its own.
+    private func sendHistoryDelete(_ prompt: HistoryDeletePrompt) {
+        guard !historyDeleting else { return }
+        let all = prompt.allFinished
+        let ids = prompt.requestIDs
+        historyDeleting = true
+        Task {
+            do {
+                let result = try await APIClient.current().deleteRequestHistory(all: all, ids: ids)
+                let removed = Set(result.deleted)
+                if !removed.isEmpty {
+                    jobs.removeAll { removed.contains($0.id) }
+                    cancelling = cancelling.subtracting(removed)
+                }
+            } catch APIError.http(404, _) {
+                lastError = "Update the engine to delete request history."
+            } catch {
+                lastError = error.localizedDescription
+            }
+            historyDeleting = false
+            refreshNow()
+        }
+    }
+
     @Published private(set) var forceStopping = false
 
     /// Ends every waiting and running request, also ones stuck on Cancelling…

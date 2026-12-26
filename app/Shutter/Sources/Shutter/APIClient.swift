@@ -96,6 +96,18 @@ struct APIClient: Sendable {
         try await send("DELETE", "/v1/jobs/\(escape(id))")
     }
 
+    /// DELETE /v1/jobs/history: remove finished requests from the history and their generated
+    /// output files. `all` clears every finished request; otherwise only `ids`. Live requests,
+    /// model files and inputs are never touched.
+    func deleteRequestHistory(all: Bool, ids: [String] = []) async throws -> HistoryDeleteResult {
+        struct Body: Encodable {
+            let all: Bool?
+            let ids: [String]?
+        }
+        let body = try JSONEncoder().encode(Body(all: all ? true : nil, ids: all ? nil : ids))
+        return try await send("DELETE", "/v1/jobs/history", body: body)
+    }
+
     /// Unload one pool entry, or all unpinned entries when `key` is nil.
     /// POST /v1/models/<id>/load. Returns nil when the load was queued, or the guard's refusal (409) with numbers.
     /// `wait` queues it to wait for memory instead of refusing.
