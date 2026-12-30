@@ -757,9 +757,33 @@ MAGI2_FULL_LICENCE = {
     ],
 }
 MAGI2_FULL_DEFAULTS = {"width": 640, "height": 352, "frames": 65, "fps": 12.5, "steps": 16}
-# Not measured end-to-end yet: the engine's own smoke record is a single 168-token forward on a 128 GB M5 Max.
-# Hardware measurements on the 64 GB Mac Studio land here after phase 2 (peaks_gb / seconds per memory step).
-MAGI2_FULL_CHECKED: list[dict[str, Any]] = []
+# Measured end-to-end on the 64 GB Mac Studio (2026-12-31, MLX 0.32.5) through the Shuttrr pipeline:
+# peaks_gb is the whole-Mac peak (used memory under memory_pressure; it hit critical and swap churned to
+# ~20 GiB during 5 s runs), mlx_peaks_gb is the process MLX peak. seconds are wall time for the full clip
+# (text encode + DiT load + denoise + TurboVAED/EAR-VAE decode + MP4 mux). dense_bits=8, resident_layers=0,
+# chunks 4096/4096; 6-step runs use the DMD2 v4 LoRA (v3 is within noise, same speed/quality).
+MAGI2_FULL_CHECKED: list[dict[str, Any]] = [
+    {"date": "2026-12-31", "mac": "Mac Studio (64 GB)", "memory_gb": 64, "mlx": "0.32.5",
+     "size": "640x352", "frames": 65, "steps": 6,
+     "lora": "magi2_dmd2_v4_4-6step_WIP_g0120.safetensors",
+     "peaks_gb": {"streamed": 58.0}, "mlx_peaks_gb": {"streamed": 40.8},
+     "seconds": {"streamed": 1592},
+     "seconds_per_step": {"streamed": 258.9}, "decode_s": 7.8,
+     "note": "5 s 640x352 dense8 resident 0 chunks 4096, F_NOCACHE: 6 steps 273/259/263/251/257/255 s "
+             "(1592 s wall, 26.5 min), MLX peak 40.8 GiB, system peak 58.0 GiB, swap peak 20.9 GiB, pressure "
+             "critical, SSD 2.65 GB/s; 1-step same config 251.5 s with direct per-tensor reads; allow_os_cache "
+             "216.8 s with bit-identical frames (framemd5 de7b0298740f28a7), swap peak 10.95 GiB -> projected "
+             "6-step 5 s ~22 min. 1-step at 2.5 s 640x352 dense8 is 135 s (oscache) / 188 s (nocache)."},
+    {"date": "2026-12-31", "mac": "Mac Studio (64 GB)", "memory_gb": 64, "mlx": "0.32.5",
+     "size": "640x352", "frames": 33, "steps": 4,
+     "lora": "magi2_dmd2_v4_4-6step_WIP_g0120.safetensors",
+     "peaks_gb": {"streamed": 54.5}, "mlx_peaks_gb": {"streamed": 36.0},
+     "seconds": {"streamed": 278},
+     "seconds_per_step": {"streamed": 62.1}, "decode_s": 4.8,
+     "note": "fast path: 2.5 s 640x352, dense_bits=4, chunks 1024, allow_os_cache, 4 steps DMD2 v4 LoRA: "
+             "59/74/62/59 s (278 s wall, 4.6 min), swap peak 4.6 GiB, MLX 36.0 GiB; visually coherent (minor "
+             "leash artifact on v4, clean on v3), dense8 same settings 742 s (12.4 min) and clean"},
+]
 CATALOG["magi2-mxfp4"] = {
     "name": "MAGI-2 (full) (Beta)",
     "variant_label": "mxfp4, SSD streaming",

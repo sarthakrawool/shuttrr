@@ -7,8 +7,9 @@ all video, audio, and text tokens.
 This module:
 1. Pins a configurable count of MoE layers permanently in unified RAM (e.g. 8 layers = ~55 GB).
 2. Streams all remaining MoE layers from internal NVMe SSD one layer ahead on a background thread.
-3. Uses macOS ``F_NOCACHE`` direct sequential ``pread`` into reusable staging buffers so streaming
-   ~190 GB/step never pollutes the macOS Unified Buffer Cache or swaps out pinned layers.
+3. Uses macOS ``F_NOCACHE`` direct sequential ``pread`` straight into per-tensor host buffers
+   (released after each tensor) so streaming ~190 GB/step never pollutes the macOS Unified Buffer
+   Cache, keeps no GiB-scale staging buffer pinned, and does not swap out pinned layers.
 """
 
 from __future__ import annotations
@@ -98,12 +99,15 @@ def _pread_all(fd: int, buf: bytearray, offset: int, length: int) -> None:
 def load_safetensors_nocache(
     path: str | Path,
     use_nocache: bool = True,
-    staging_buf: Optional[bytearray] = None,
 ) -> tuple[Dict[str, mx.array], int, float]:
     """Read all tensors from a safetensors file using macOS F_NOCACHE direct I/O.
 
-    Pass a pre-allocated reusable ``staging_buf`` to avoid macOS zero-fill page faults on
-    repeated multi-GB reads (~8.3 GB/s vs ~4.7 GB/s with fresh allocations).
+    Reads tensor by tensor straight into the final Metal buffers and releases each host
+    buffer immediately. Earlier versions kept one full-shard (6.84 GiB) staging bytearray
+    alive for the whole run to save page faults; on a 64 GiB Mac that permanent buffer was
+    the difference between normal memory pressure and heavy swap churn. Peak host memory
+    is now one tensor (4 GiB max for MAGI-2) during load and zero during denoise, at the
+    same 2.5-2.7 GB/s sequential read speed.
 
     Returns ``(tensors, bytes_read, elapsed_seconds)``.
     """
@@ -131,18 +135,8 @@ def load_safetensors_nocache(
         if not items:
             return {}, 8 + hdr_len, time.perf_counter() - t0
 
-        min_off = items[0][1]["data_offsets"][0]
-        max_off = max(v["data_offsets"][1] for _, v in items)
-        payload_len = max_off - min_off
-
-        if staging_buf is not None and len(staging_buf) >= payload_len:
-            raw = staging_buf
-        else:
-            raw = bytearray(payload_len)
-        _pread_all(fd, raw, data_base + min_off, payload_len)
-        mv = memoryview(raw)
-
         tensors: Dict[str, mx.array] = {}
+        payload_len = 0
         for name, meta in items:
             dtype_str = meta["dtype"]
             shape = tuple(meta["shape"])
@@ -150,14 +144,18 @@ def load_safetensors_nocache(
             np_dtype = _SAFETENSORS_DTYPE_TO_NP.get(dtype_str)
             if np_dtype is None:
                 raise ValueError(f"Unsupported safetensors dtype {dtype_str} for {name}")
-            arr_np = np.frombuffer(mv[start - min_off : end - min_off], dtype=np_dtype).reshape(shape)
+            nbytes = end - start
+            payload_len += nbytes
+            arr_np = np.empty(shape, dtype=np_dtype)
+            mv = memoryview(arr_np).cast("B")
+            _pread_all(fd, mv, data_base + start, nbytes)
             arr_mx = mx.array(arr_np)
             if dtype_str == "BF16":
                 arr_mx = arr_mx.view(mx.bfloat16)
+            mx.eval(arr_mx)
+            del mv, arr_np
             tensors[name] = arr_mx
 
-        # Materialize Metal buffers before releasing or reusing the staging buffer.
-        mx.eval(*tensors.values())
         elapsed = time.perf_counter() - t0
         return tensors, 8 + hdr_len + payload_len, elapsed
     finally:
@@ -210,13 +208,6 @@ class DoubleBufferedExpertStreamer:
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="magi2-ssd")
         self._inflight: Dict[int, concurrent.futures.Future[ExpertBundle]] = {}
         self._resident_count = max(0, min(resident_layers, len(self.moe_layer_order)))
-        self._staging_buf: Optional[bytearray] = None
-
-    def _get_staging_buf(self, needed: int) -> bytearray:
-        # Single-worker executor guarantees only one disk read uses _staging_buf at a time.
-        if self._staging_buf is None or len(self._staging_buf) < needed:
-            self._staging_buf = bytearray(needed)
-        return self._staging_buf
 
     @property
     def resident_layer_indices(self) -> list[int]:
@@ -240,8 +231,7 @@ class DoubleBufferedExpertStreamer:
 
     def _load_from_disk(self, layer_idx: int, mark_cache: bool = False) -> ExpertBundle:
         path = self.expert_paths[layer_idx]
-        buf = None if mark_cache else self._get_staging_buf(path.stat().st_size)
-        tensors, nbytes, dt = load_safetensors_nocache(path, use_nocache=self.use_nocache, staging_buf=buf)
+        tensors, nbytes, dt = load_safetensors_nocache(path, use_nocache=self.use_nocache)
         return _bundle_from_tensors(layer_idx, tensors, nbytes, dt, from_cache=mark_cache)
 
     def prefetch(self, layer_idx: int) -> None:
@@ -295,7 +285,6 @@ class DoubleBufferedExpertStreamer:
             fut.cancel()
         self._inflight.clear()
         self.resident.clear()
-        self._staging_buf = None
         mx.clear_cache()
 
     def close(self) -> None:

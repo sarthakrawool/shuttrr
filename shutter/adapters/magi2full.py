@@ -24,7 +24,9 @@ Params (all optional):
   moe_token_chunk, mhc_token_chunk   token chunks bounding activations (default 4096/4096 on 64 GB,
                              8192/8192 on 96-191 GB, 16384/8192 above).
   decoder                    "turbo" (default, TurboVAED) or "wan" (Wan2.2 VAE decoder).
-  use_nocache_io             true (default): F_NOCACHE direct reads; allow_os_cache: true flips it off.
+  use_nocache_io             false (default) / allow_os_cache: true: read expert shards through the OS page
+                             cache (measured 4.1-4.5 GB/s on 64 GB vs 1.5-2.0 GB/s with F_NOCACHE, bit-identical
+                             frames); pass use_nocache_io: true (or allow_os_cache: false) for F_NOCACHE direct reads.
   lora, lora_strength        LoRA safetensors path (or "auto" = first file in companions/loras/; bare
                              names are looked up there), merged into the dense weights before
                              quantization. Strength default 1.0. DMD2 6-step LoRAs set steps=6.
@@ -264,7 +266,9 @@ class Magi2FullAdapter(Adapter):
         elif "allow_os_cache" in self.options:
             use_nocache = not _truthy(self.options["allow_os_cache"])
         else:
-            use_nocache = True
+            # Measured on the 64 GB Mac Studio: OS page cache reads 4.1-4.5 GB/s vs 1.5-2.0 GB/s with F_NOCACHE
+            # and produces bit-identical frames (framemd5), with lower swap peak on the 5 s dense-8 path.
+            use_nocache = False
 
         # LoRA
         lora_raw = p.get("lora", p.get("lora_path", self._opt("default_lora")))

@@ -37,6 +37,7 @@ import os
 import resource
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -57,28 +58,81 @@ BASE = {"width": 640, "height": 352, "fps": 12.5, "seconds": 5.0, "steps": 16, "
 SMOKE_CASE = {**BASE, "name": "smoke_1s_1step", "seconds": 1.0, "steps": 1,
               "note": "minimal smoke: 360p, ~1 s, 1 step, resident 0, dense 8"}
 
+V4_LORA = "magi2_dmd2_v4_4-6step_WIP_g0120.safetensors"
+V3_LORA = "magi2_dmd2_v3_4-6step_WIP_g0042.safetensors"
+
 BENCH_CASES = [
-    {**BASE, "name": "2.5s_4step_r0_b8", "seconds": 2.5, "steps": 4,
-     "note": "short clip, 4 steps (baseline speed)"},
-    {**BASE, "name": "2.5s_8step_r0_b8", "seconds": 2.5, "steps": 8,
-     "note": "short clip, 8 steps"},
-    {**BASE, "name": "5s_16step_r0_b8", "seconds": 5.0, "steps": 16,
-     "note": "default settings: 5 s (65 frames), 16 steps, resident 0, dense 8"},
-    {**BASE, "name": "5s_8step_r0_b8", "seconds": 5.0, "steps": 8,
-     "note": "default clip, 8 steps"},
-    {**BASE, "name": "5s_16step_r1_b8", "seconds": 5.0, "steps": 16, "resident_layers": 1,
-     "note": "one MoE layer pinned with dense_bits 8 (tight on 64 GB; rejected if unsafe)"},
-    {**BASE, "name": "5s_16step_r2_b4", "seconds": 5.0, "steps": 16, "resident_layers": 2, "dense_bits": 4,
-     "note": "two MoE layers pinned with dense_bits 4 (needs the 4-bit dense quality check)"},
-    {**BASE, "name": "5s_16step_r0_b8_chunks8k", "seconds": 5.0, "steps": 16,
+    # 1-step 5 s probes: per-step timing and memory per configuration without waiting for a full clip
+    {**BASE, "name": "5s_1step_r0_b8", "seconds": 5.0, "steps": 1,
+     "note": "5 s per-step timing baseline (resident 0, dense 8, chunks 4096)"},
+    {**BASE, "name": "5s_1step_r0_b4", "seconds": 5.0, "steps": 1, "dense_bits": 4,
+     "note": "5 s per-step with 4-bit dense linears (less RAM than dense 8)"},
+    {**BASE, "name": "5s_1step_r1_b8", "seconds": 5.0, "steps": 1, "resident_layers": 1,
+     "note": "5 s per-step with one pinned MoE layer (dense 8; rejected if unsafe)"},
+    {**BASE, "name": "5s_1step_r1_b4", "seconds": 5.0, "steps": 1, "resident_layers": 1, "dense_bits": 4,
+     "note": "5 s per-step with one pinned MoE layer and dense 4"},
+    {**BASE, "name": "5s_1step_r0_b8_chunks8k", "seconds": 5.0, "steps": 1,
      "moe_token_chunk": 8192, "mhc_token_chunk": 8192,
-     "note": "larger token chunks (8192/8192) vs the 64 GB-safe 4096/4096"},
-    {**BASE, "name": "5s_16step_r0_b8_oscache", "seconds": 5.0, "steps": 16, "allow_os_cache": True,
-     "note": "OS page cache allowed instead of F_NOCACHE direct reads (prefetch tuning)"},
+     "note": "5 s per-step with larger token chunks (8192/8192)"},
+    {**BASE, "name": "5s_1step_r0_b8_oscache", "seconds": 5.0, "steps": 1, "allow_os_cache": True,
+     "note": "5 s per-step with OS page cache allowed instead of F_NOCACHE"},
+    {**BASE, "name": "5s_1step_r0_b8_c1024_oscache", "seconds": 5.0, "steps": 1,
+     "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "5 s 1-step dense 8 + OS page cache + chunks 1024/1024"},
+    {**BASE, "name": "5s_1step_r0_b8_c8192_oscache", "seconds": 5.0, "steps": 1,
+     "moe_token_chunk": 8192, "mhc_token_chunk": 8192, "allow_os_cache": True,
+     "note": "5 s 1-step dense 8 + OS page cache + chunks 8192/8192"},
+    {**BASE, "name": "2.5s_1step_r0_b8_wan", "seconds": 2.5, "steps": 1, "decoder": "wan",
+     "note": "Wan2.2 VAE decoder instead of TurboVAED (decode time/memory)"},
+    # full clip runs: LoRA 6-step distilled clips (and longer baselines where the budget allows)
+    {**BASE, "name": "5s_6step_lora_v4", "seconds": 5.0, "steps": 6, "lora": V4_LORA,
+     "note": "5 s clip, 6 steps with DMD2 v4 LoRA (g0120)"},
+    {**BASE, "name": "5s_6step_lora_v3", "seconds": 5.0, "steps": 6, "lora": V3_LORA,
+     "note": "5 s clip, 6 steps with DMD2 v3 LoRA (g0042)"},
+    {**BASE, "name": "2.5s_6step_lora_v4", "seconds": 2.5, "steps": 6, "lora": V4_LORA,
+     "note": "2.5 s clip, 6 steps with DMD2 v4 LoRA (fast quality check)"},
+    {**BASE, "name": "5s_16step_r0_b8", "seconds": 5.0, "steps": 16,
+     "note": "full default clip: 5 s, 16 steps, resident 0, dense 8 (long)"},
     {**BASE, "name": "5s_6step_lora", "seconds": 5.0, "steps": 6, "lora": "auto",
-     "note": "6-step DMD2 LoRA from companions/loras/ (auto picks the first .safetensors)"},
-    {**BASE, "name": "2.5s_4step_r0_b8_wan", "seconds": 2.5, "steps": 4, "decoder": "wan",
-     "note": "Wan2.2 VAE decoder instead of the default TurboVAED (decode speed/memory)"},
+     "note": "6-step DMD2 LoRA, auto picks the first .safetensors"},
+    # faster-config / memory experiments (phase 2 follow-up)
+    {**BASE, "name": "5s_1step_r0_b8_c1024", "seconds": 5.0, "steps": 1,
+     "moe_token_chunk": 1024, "mhc_token_chunk": 1024,
+     "note": "5 s 1-step, chunks 1024/1024 (lower activation memory)"},
+    {**BASE, "name": "2.5s_1step_r0_b8_c1024", "seconds": 2.5, "steps": 1,
+     "moe_token_chunk": 1024, "mhc_token_chunk": 1024,
+     "note": "2.5 s 1-step (8.3k tokens), chunks 1024/1024"},
+    {**BASE, "name": "2.5s_1step_r0_b4_c1024", "seconds": 2.5, "steps": 1, "dense_bits": 4,
+     "moe_token_chunk": 1024, "mhc_token_chunk": 1024,
+     "note": "2.5 s 1-step dense 4, chunks 1024/1024 (dense-4 vs dense-8 at equal chunks)"},
+    {**BASE, "name": "2.5s_1step_r0_b8_c1024_oscache", "seconds": 2.5, "steps": 1,
+     "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "2.5 s 1-step, chunks 1024/1024, OS page cache allowed"},
+    {**BASE, "name": "448x256_2.5s_1step_r0_b8_c1024", "width": 448, "height": 256, "seconds": 2.5,
+     "steps": 1, "moe_token_chunk": 1024, "mhc_token_chunk": 1024,
+     "note": "small custom 448x256 2.5 s 1-step (~4.4k tokens), chunks 1024/1024"},
+    {**BASE, "name": "448x256_5s_1step_r0_b8_c1024", "width": 448, "height": 256, "seconds": 5.0,
+     "steps": 1, "moe_token_chunk": 1024, "mhc_token_chunk": 1024,
+     "note": "small custom 448x256 5 s 1-step (~8.1k tokens), chunks 1024/1024"},
+    {**BASE, "name": "2.5s_1step_r0_b4_c1024_oscache", "seconds": 2.5, "steps": 1, "dense_bits": 4,
+     "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "2.5 s 1-step dense 4 + OS page cache, chunks 1024/1024"},
+    {**BASE, "name": "2.5s_4step_lora_v4", "seconds": 2.5, "steps": 4, "lora": V4_LORA,
+     "note": "2.5 s clip, 4 steps with DMD2 v4 LoRA (4-step coherence check)"},
+    {**BASE, "name": "2.5s_4step_lora_v3", "seconds": 2.5, "steps": 4, "lora": V3_LORA,
+     "note": "2.5 s clip, 4 steps with DMD2 v3 LoRA (4-step coherence check)"},
+    {**BASE, "name": "5s_1step_r0_b4_c1024_oscache", "seconds": 5.0, "steps": 1, "dense_bits": 4,
+     "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "5 s 1-step dense 4 + OS page cache, chunks 1024/1024"},
+    {**BASE, "name": "2.5s_4step_lora_v4_fast", "seconds": 2.5, "steps": 4, "lora": V4_LORA,
+     "dense_bits": 4, "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "2.5 s, 4 steps, DMD2 v4 LoRA, dense 4 + OS page cache + chunks 1024 (fastest candidate)"},
+    {**BASE, "name": "2.5s_4step_lora_v3_fast", "seconds": 2.5, "steps": 4, "lora": V3_LORA,
+     "dense_bits": 4, "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "2.5 s, 4 steps, DMD2 v3 LoRA, dense 4 + OS page cache + chunks 1024"},
+    {**BASE, "name": "2.5s_4step_lora_v4_b8_osc", "seconds": 2.5, "steps": 4, "lora": V4_LORA,
+     "allow_os_cache": True,
+     "note": "2.5 s, 4 steps, DMD2 v4 LoRA, dense 8 + OS page cache + chunks 4096"},
 ]
 
 
@@ -146,6 +200,15 @@ def process_maxrss_bytes() -> int:
     return v if sys.platform == "darwin" else v * 1024
 
 
+def system_sample() -> dict:
+    """Whole-Mac memory sample from the Shuttrr probe (used, available, swap, pressure), or {}."""
+    try:
+        from shutter.core.memory import default_probe
+        return default_probe().sample().to_dict()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def fmt_gb(b: int | float) -> str:
     return f"{float(b) / (1024 ** 3):.2f} GiB"
 
@@ -194,12 +257,57 @@ def run_one(spec_path: str, result_path: str, model_dir: str, out_dir: str) -> i
     print(f"[{spec['name']}] {est.note}; streaming floor estimate "
           f"{estimated_seconds(s.steps, s.resident_layers):.0f} s", flush=True)
     swap_before = swap_used_bytes()
+    mem_before = system_sample()
+    mem_peak = {"used": int(mem_before.get("used") or 0), "swap": int(mem_before.get("swap_used") or swap_before),
+                "min_available": int(mem_before.get("available") or 0), "pressure": str(mem_before.get("pressure") or "")}
+    stop_sampler = threading.Event()
+
+    timeline: list[dict] = []
+    started = time.monotonic()
+
+    def sampler() -> None:
+        last_log = -1e9
+        while not stop_sampler.wait(0.5):
+            d = system_sample()
+            if not d:
+                continue
+            used = int(d.get("used") or 0)
+            swp = int(d.get("swap_used") or 0)
+            avail = int(d.get("available") or 0)
+            press = str(d.get("pressure") or "normal")
+            if used > mem_peak["used"]:
+                mem_peak["used"] = used
+                mem_peak["used_at_s"] = round(time.monotonic() - started, 1)
+            if swp > mem_peak["swap"]:
+                mem_peak["swap"] = swp
+                mem_peak["swap_at_s"] = round(time.monotonic() - started, 1)
+            if avail and (not mem_peak["min_available"] or avail < mem_peak["min_available"]):
+                mem_peak["min_available"] = avail
+            if press in ("warn", "critical") and mem_peak["pressure"] != "critical":
+                mem_peak["pressure"] = press
+                mem_peak["pressure_at_s"] = round(time.monotonic() - started, 1)
+            now = time.monotonic() - started
+            if now - last_log >= 2.0:
+                last_log = now
+                timeline.append({"t": round(now, 1), "used_gib": round(used / 1024**3, 1),
+                                 "avail_gib": round(avail / 1024**3, 1),
+                                 "swap_gib": round(swp / 1024**3, 2),
+                                 "swap_total_gib": round(int(d.get("swap_total") or 0) / 1024**3, 1),
+                                 "pressure": press})
+
+    sampler_t = threading.Thread(target=sampler, name="magi2full-mem", daemon=True)
+    sampler_t.start()
     t0 = time.perf_counter()
     progress: list[tuple[float, str]] = []
     logs: list[str] = []
     pipe = Magi2FullPipeline(model_dir, report=lambda p, stage: progress.append((round(p, 3), stage)),
                              check_cancelled=lambda: None, logs=logs)
-    res = pipe.generate(s, out_mp4)
+    try:
+        res = pipe.generate(s, out_mp4)
+    finally:
+        stop_sampler.set()
+        sampler_t.join(timeout=2)
+    mem_after = system_sample()
     wall_s = round(time.perf_counter() - t0, 2)
     result = {
         "name": spec["name"], "case": spec, "model_dir": model_dir,
@@ -221,6 +329,18 @@ def run_one(spec_path: str, result_path: str, model_dir: str, out_dir: str) -> i
         "process_maxrss_gib": round(process_maxrss_bytes() / 1024**3, 2),
         "swap_before_bytes": swap_before, "swap_after_bytes": swap_used_bytes(),
         "swap_delta_bytes": swap_used_bytes() - swap_before,
+        "system_mem_before": mem_before, "system_mem_after": mem_after,
+        "system_peak_used_bytes": mem_peak["used"],
+        "system_peak_used_gib": round(mem_peak["used"] / 1024**3, 2),
+        "system_peak_swap_bytes": mem_peak["swap"],
+        "system_peak_swap_gib": round(mem_peak["swap"] / 1024**3, 2),
+        "system_min_available_bytes": mem_peak["min_available"],
+        "system_min_available_gib": round(mem_peak["min_available"] / 1024**3, 2),
+        "system_pressure_max": mem_peak["pressure"],
+        "system_peak_used_at_s": mem_peak.get("used_at_s"),
+        "system_peak_swap_at_s": mem_peak.get("swap_at_s"),
+        "system_pressure_at_s": mem_peak.get("pressure_at_s"),
+        "system_timeline": timeline,
         "estimate_peak_bytes": est.peak, "estimate_note": est.note,
         "wall_s": wall_s, "logs": logs, "stages": progress, "notes": s.notes,
     }
@@ -229,7 +349,9 @@ def run_one(spec_path: str, result_path: str, model_dir: str, out_dir: str) -> i
     rp.write_text(json.dumps(result, indent=2))
     print(f"[{spec['name']}] done in {wall_s:.1f} s: load {res['load_s']:.1f} s, denoise "
           f"{res['denoise_s']:.1f} s, steps {res['step_seconds']}, mlx peak {result['mlx_peak_gib']:.2f} GiB, "
-          f"maxrss {result['process_maxrss_gib']:.2f} GiB, swap +{result['swap_delta_bytes'] / 1e6:.0f} MB, "
+          f"sys peak {result['system_peak_used_gib']:.2f} GiB, avail min "
+          f"{result['system_min_available_gib']:.1f} GiB, swap peak {result['system_peak_swap_gib']:.2f} GiB "
+          f"(+{result['swap_delta_bytes'] / 1e6:.0f} MB), pressure {result['system_pressure_max']}, "
           f"ssd {res['stream'].get('disk_gb_per_sec', 0):.2f} GB/s wait {res['stream'].get('wait_s', 0):.1f} s",
           flush=True)
     return 0
@@ -319,8 +441,10 @@ def main(argv=None) -> int:
     for r in results:
         print(f"  {r['name']:32s} wall {r['wall_s']:6.1f} s | load {r['load_s']:5.1f} s | "
               f"step median {str(r['step_median_s']):>6s} s | mlx {r['mlx_peak_gib']:6.2f} GiB | "
-              f"rss {r['process_maxrss_gib']:6.2f} GiB | wait {r['stream'].get('wait_s', 0):5.1f} s | "
-              f"swap +{r['swap_delta_bytes'] / 1e6:.0f} MB")
+              f"sys peak {r.get('system_peak_used_gib', 0):6.2f} GiB | swap peak "
+              f"{r.get('system_peak_swap_gib', 0):5.2f} GiB (+{r['swap_delta_bytes'] / 1e6:.0f} MB) | "
+              f"avail min {r.get('system_min_available_gib', 0):5.1f} GiB | "
+              f"wait {r['stream'].get('wait_s', 0):5.1f} s")
     return 0 if results else 1
 
 

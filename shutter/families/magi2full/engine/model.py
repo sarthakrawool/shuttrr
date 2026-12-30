@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import time
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -23,6 +25,24 @@ from .ssd_store import DoubleBufferedExpertStreamer, ExpertBundle, load_safetens
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
+
+# Optional stage profiler (MAGI2FULL_PROFILE=1). Adds synchronization points so the time split
+# between attention, routed MoE, shared experts, mHC and SSD acquire/release is measured, not guessed.
+_PROFILE = os.environ.get("MAGI2FULL_PROFILE", "") not in ("", "0")
+_PROF: Dict[str, float] = {}
+_PROF_N: Dict[str, int] = {}
+
+
+def _prof_add(key: str, dt: float) -> None:
+    if _PROFILE:
+        _PROF[key] = _PROF.get(key, 0.0) + dt
+        _PROF_N[key] = _PROF_N.get(key, 0) + 1
+
+
+def _prof_since(key: str, t0: float) -> float:
+    now = time.perf_counter()
+    _prof_add(key, now - t0)
+    return now
 
 
 class ForwardContext:
@@ -246,9 +266,13 @@ class Attention(nn.Module):
 
     def __call__(self, x: mx.array, rope: mx.array, ctx: ForwardContext) -> mx.array:
         rows, H, G, D = x.shape[0], self.num_heads_q, self.num_heads_kv, self.head_dim
+        t0 = time.perf_counter()
         x = self.pre_norm(x, ctx.sizes)
         g = self.linear_g(x.astype(mx.float32), ctx.sizes)
         qkv = self.linear_qkv(x, ctx.sizes)
+        if _PROFILE:
+            mx.eval(g, qkv)
+        t0 = _prof_since("attn_qkv_proj", t0)
         q = qkv[:, : self.q_size]
         k = qkv[:, self.q_size : self.q_size + self.kv_size]
         v = qkv[:, self.q_size + self.kv_size :]
@@ -258,9 +282,16 @@ class Attention(nn.Module):
         v = v.reshape(rows, G, D)[ctx.inv_perm]
 
         out = attention_with_sinks(q, k, v, self.sinks, ctx.valid)
+        if _PROFILE:
+            mx.eval(out)
+        t0 = _prof_since("attn_core", t0)
         gate = mx.sigmoid(g).reshape(rows, H)
         out = (out[ctx.perm].astype(mx.float32) * gate[..., None]).reshape(rows, H * D).astype(mx.bfloat16)
-        return self.linear_proj(out, ctx.sizes)
+        out = self.linear_proj(out, ctx.sizes)
+        if _PROFILE:
+            mx.eval(out)
+        _prof_since("attn_out_proj", t0)
+        return out
 
 
 class DenseMLP(nn.Module):
@@ -415,8 +446,14 @@ class MultiHeadMoE(nn.Module):
     def __call__(self, x: mx.array, bundle: ExpertBundle) -> mx.array:
         S = x.shape[0]
         H, E, d = self.num_heads, self.num_experts, self.d_head
+        t0 = time.perf_counter()
         heads = x.reshape(S, H, d)
         probs, ids = self._route(heads)
+        if _PROFILE:
+            mx.eval(probs, ids)
+        t0 = _prof_since("moe_route", t0)
+        _prof_add("moe_head_calls", 0.0)
+        _PROF_N["moe_head_calls"] = _PROF_N.get("moe_head_calls", 0) + H
 
         head_outs = []
         chunk = self.token_chunk
@@ -452,7 +489,13 @@ class MultiHeadMoE(nn.Module):
             # Evaluate every 4 heads to cap intermediate Metal memory on long sequences.
             if (h + 1) % 4 == 0:
                 mx.eval(*head_outs[-4:])
-        return mx.concatenate(head_outs, axis=-1)
+                t0 = _prof_since("moe_experts_compute", t0)
+        out = mx.concatenate(head_outs, axis=-1)
+        if _PROFILE:
+            mx.eval(out)
+            _prof_since("moe_experts_compute", t0)
+            _PROF_N["moe_token_chunk_calls"] = _PROF_N.get("moe_token_chunk_calls", 0) + ((S + chunk - 1) // chunk)
+        return out
 
 
 class MoELayer(nn.Module):
@@ -472,11 +515,34 @@ class MoELayer(nn.Module):
         self.modality_down_proj = GroupedLinear(specific, hidden, NUM_MODALITY, dtype=mx.bfloat16)
 
     def __call__(self, x: mx.array, ctx: ForwardContext, bundle: ExpertBundle) -> mx.array:
+        t0 = time.perf_counter()
         x = self.pre_norm(x, ctx.sizes)
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(x), bundle))
+        x_in = self.split_linear(x)
+        if _PROFILE:
+            mx.eval(x_in)
+        t0 = _prof_since("moe_split_linear", t0)
+        routed = self.moe_mlp(x_in, bundle)
+        if _PROFILE:
+            mx.eval(routed)
+        t0 = _prof_since("moe_routed_total", t0)
+        routed = self.merge_linear(routed)
+        if _PROFILE:
+            mx.eval(routed)
+        t0 = _prof_since("moe_merge_linear", t0)
         shared = self.shared_down_proj(swiglu7(self.shared_gate_up_proj(x)).astype(x.dtype))
+        if _PROFILE:
+            mx.eval(shared)
+        t0 = _prof_since("moe_shared", t0)
         specific = swiglu7(self.modality_gate_up_proj(x, ctx.sizes)).astype(x.dtype)
-        return routed + (shared + self.modality_down_proj(specific, ctx.sizes))
+        specific = self.modality_down_proj(specific, ctx.sizes)
+        if _PROFILE:
+            mx.eval(specific)
+        t0 = _prof_since("moe_modality", t0)
+        out = routed + (shared + specific)
+        if _PROFILE:
+            mx.eval(out)
+            _prof_since("moe_add", t0)
+        return out
 
 
 @mx.compile
@@ -565,17 +631,40 @@ class TransformerLayer(nn.Module):
         ctx: ForwardContext,
         bundle: Optional[ExpertBundle] = None,
     ) -> mx.array:
+        t0 = time.perf_counter()
         s = x.reshape(x.shape[0], self.n, -1)
         h_post, h_res, inp = self.mhc_attn.pre(s, ctx)
-        s = HyperConnection.post(s, self.attention(inp, rope, ctx), h_post, h_res, chunk=self.mhc_token_chunk)
+        if _PROFILE:
+            mx.eval(h_post, h_res, inp)
+        t0 = _prof_since("mhc_pre", t0)
+        attn = self.attention(inp, rope, ctx)
+        if _PROFILE:
+            mx.eval(attn)
+            t0 = _prof_since("attention_total", t0)
+        s = HyperConnection.post(s, attn, h_post, h_res, chunk=self.mhc_token_chunk)
+        if _PROFILE:
+            mx.eval(s)
+        t0 = _prof_since("mhc_post", t0)
         h_post, h_res, inp = self.mhc_mlp.pre(s, ctx)
+        if _PROFILE:
+            mx.eval(h_post, h_res, inp)
+        t0 = _prof_since("mhc_pre", t0)
         if self.is_moe:
             assert bundle is not None, f"MoE layer {self.layer_idx} requires an ExpertBundle"
             mlp_out = self.mlp(inp, ctx, bundle)
         else:
             mlp_out = self.mlp(inp, ctx)
+        if _PROFILE:
+            mx.eval(mlp_out)
+        t0 = _prof_since("moe_mlp_total" if self.is_moe else "dense_mlp_total", t0)
         s = HyperConnection.post(s, mlp_out, h_post, h_res, chunk=self.mhc_token_chunk)
-        return s.reshape(x.shape[0], -1)
+        if _PROFILE:
+            mx.eval(s)
+        s = s.reshape(x.shape[0], -1)
+        if _PROFILE:
+            mx.eval(s)
+            _prof_since("mhc_post", t0)
+        return s
 
 
 def _freq_bands(num_bands: int) -> mx.array:
@@ -731,6 +820,10 @@ class Magi2TransformerMLX(nn.Module):
         valid: int,
         in_memory_bundles: Optional[Dict[int, ExpertBundle]] = None,
     ) -> mx.array:
+        if _PROFILE:
+            _PROF.clear()
+            _PROF_N.clear()
+            _prof_t0 = time.perf_counter()
         rope = self.pre_adapter.rope(coords)
         hidden = self.pre_adapter(x, text, modality)
         t_dim = time_features.shape[-1]
@@ -738,6 +831,9 @@ class Magi2TransformerMLX(nn.Module):
 
         ctx = ForwardContext(modality, valid)
         hidden = hidden[ctx.perm]
+        if _PROFILE:
+            mx.eval(hidden)
+            _prof_t0 = _prof_since("pre_adapter", _prof_t0)
 
         # Kick off prefetch of the first streamed MoE layer before dense layers 0 and 1 run!
         if self.streamer is not None and self.streamer.streamed_layer_indices:
@@ -751,20 +847,38 @@ class Magi2TransformerMLX(nn.Module):
                 else:
                     assert self.streamer is not None, "No ExpertStreamer attached for MoE execution"
                     nxt = self._next_moe_layer(layer.layer_idx)
+                    ta = time.perf_counter()
                     bundle = self.streamer.acquire(layer.layer_idx, next_layer_idx=nxt)
+                    _prof_since("moe_acquire_wait", ta)
+                    tl = time.perf_counter()
                     try:
                         hidden = layer(hidden, rope, ctx, bundle)
                         # Force Metal evaluation before releasing the streamed layer's weights!
                         mx.eval(hidden)
                     finally:
+                        tr = time.perf_counter()
                         self.streamer.release(bundle)
+                        _prof_since("moe_release", tr)
+                    _prof_since("layer_compute", tl)
+                    _PROF_N["moe_layers"] = _PROF_N.get("moe_layers", 0) + 1
             else:
+                tl = time.perf_counter()
                 hidden = layer(hidden, rope, ctx)
                 mx.eval(hidden)
+                _prof_since("layer_compute", tl)
+                _PROF_N["dense_layers"] = _PROF_N.get("dense_layers", 0) + 1
 
+        tp = time.perf_counter()
         hidden = hidden[ctx.inv_perm]
         out = self.post_adapter(hidden, modality)
         mx.eval(out)
+        if _PROFILE:
+            _prof_since("post_adapter", tp)
+            _PROF["forward_total"] = time.perf_counter() - _prof_t0 + _PROF.get("pre_adapter", 0.0)
+            parts = ", ".join(f"{k}={v:.1f}s" + (f"[{int(_PROF_N[k])}]" if _PROF_N.get(k) else "")
+                              for k, v in sorted(_PROF.items(), key=lambda kv: -kv[1]) if v >= 0.05)
+            counts = ", ".join(f"{k}={int(v)}" for k, v in sorted(_PROF_N.items()) if k in ("moe_layers", "dense_layers", "moe_head_calls", "moe_token_chunk_calls"))
+            print(f"[magi2-mlx] profile step: {parts} | counts: {counts}", flush=True)
         return out
 
     def quantize_dense_in_memory(self, bits: int = 8, group_size: int = 64) -> int:

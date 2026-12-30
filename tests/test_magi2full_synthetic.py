@@ -351,7 +351,7 @@ def test_phase2_script_list_plan_and_incomplete_guard(tmp_path):
     assert r.returncode == 0 and "smoke_1s_1step" in r.stdout and "estimate peak" in r.stdout
     r = subprocess.run([sys.executable, str(script), "--bench", "--plan", "--model-dir", str(missing)],
                        capture_output=True, text=True)
-    assert r.returncode == 0 and "5s_16step_r1_b8" in r.stdout and "5s_16step_r2_b4" in r.stdout
+    assert r.returncode == 0 and "5s_1step_r1_b8" in r.stdout and "5s_6step_lora_v4" in r.stdout
     r = subprocess.run([sys.executable, str(script), "--smoke", "--model-dir", str(missing)],
                        capture_output=True, text=True)
     assert r.returncode == 2 and "not complete" in r.stderr

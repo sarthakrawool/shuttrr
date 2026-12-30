@@ -158,8 +158,10 @@ def test_settings_defaults(monkeypatch, total, resident, moe, mhc):
     s = adapter(total=total * GB, monkeypatch=monkeypatch).settings_for(req())
     assert (s.width, s.height, s.fps, s.steps, s.seed) == (640, 352, 12.5, 16, 42)
     assert (s.resident_layers, s.dense_bits, s.moe_token_chunk, s.mhc_token_chunk) == (resident, 8, moe, mhc)
-    assert (s.decoder, s.use_nocache_io) == ("turbo", True)
+    assert (s.decoder, s.use_nocache_io) == ("turbo", False)
     assert F.output_frames(s.seconds, s.fps) == 65
+    assert adapter(total=total * GB, monkeypatch=monkeypatch).settings_for(
+        req(params={"use_nocache_io": True})).use_nocache_io is True
 
 
 def test_settings_from_options(monkeypatch):
