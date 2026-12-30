@@ -57,6 +57,7 @@ class ForwardContext:
         self.inv_perm = mx.array(inv_perm_np)
         self.sizes: list[int] = [int(c) for c in counts]
         self.valid = int(valid)
+        self.identity = bool(np.array_equal(perm_np, np.arange(mod_np.size, dtype=np.int32)))
 
 
 def _split_by_sizes(x: mx.array, sizes: list[int]) -> list[mx.array]:
@@ -69,6 +70,19 @@ def _split_by_sizes(x: mx.array, sizes: list[int]) -> list[mx.array]:
     return out
 
 
+@mx.compile
+def _rms_norm_f32(x: mx.array, eps: float) -> mx.array:
+    t = x.astype(mx.float32)
+    return t * mx.rsqrt(mx.mean(t * t, axis=-1, keepdims=True) + eps)
+
+
+@mx.compile
+def _rms_norm_weighted(x: mx.array, w: mx.array, eps: float) -> mx.array:
+    t = x.astype(mx.float32)
+    t = t * mx.rsqrt(mx.mean(t * t, axis=-1, keepdims=True) + eps)
+    return t * w
+
+
 def rms_norm(
     x: mx.array,
     weight: Optional[mx.array],
@@ -77,13 +91,13 @@ def rms_norm(
     out_dtype: mx.Dtype,
 ) -> mx.array:
     """RMSNorm over last dim with optional per-modality weights on modality-sorted rows."""
-    t = x.astype(mx.float32)
-    t = t * mx.rsqrt(mx.mean(t * t, axis=-1, keepdims=True) + eps)
     if weight is None:
-        return t.astype(out_dtype)
+        return _rms_norm_f32(x, eps).astype(out_dtype)
     w = weight.astype(mx.float32).reshape(-1, x.shape[-1])
     if w.shape[0] == 1:
-        return (t * w).astype(out_dtype)
+        return _rms_norm_weighted(x, w, eps).astype(out_dtype)
+    t = x.astype(mx.float32)
+    t = t * mx.rsqrt(mx.mean(t * t, axis=-1, keepdims=True) + eps)
     chunks = _split_by_sizes(t, sizes)
     scaled = []
     for m, chunk in enumerate(chunks):
@@ -194,6 +208,11 @@ class GroupedLinear(nn.Module):
 
 
 @mx.compile
+def _attn_gate_apply(out: mx.array, gate: mx.array) -> mx.array:
+    return (out.astype(mx.float32) * gate[..., None]).astype(mx.bfloat16)
+
+
+@mx.compile
 def swiglu7_pair(gate: mx.array, linear: mx.array) -> mx.array:
     """Fused clamped SwiGLU in fp32 matching SandAI MAGI-2."""
     gate_f = mx.minimum(gate.astype(mx.float32), 7.0)
@@ -206,6 +225,7 @@ def swiglu7(x: mx.array) -> mx.array:
     return swiglu7_pair(x[..., :half], x[..., half:])
 
 
+@mx.compile
 def apply_rope(x: mx.array, rope: mx.array) -> mx.array:
     """Rotate the first ``rope.shape[-1]`` channels of ``x`` [S, H, D] by [sin | cos]."""
     half = rope.shape[-1] // 2
@@ -218,6 +238,27 @@ def apply_rope(x: mx.array, rope: mx.array) -> mx.array:
     rest = xf[..., 2 * half :]
     rot = mx.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], axis=-1)
     return rot.astype(mx.bfloat16)
+
+
+_ATTN_QUERY_CHUNK = int(os.environ.get("MAGI2FULL_ATTN_CHUNK", "8192") or 0)
+_ROUTE_TOKEN_CHUNK = int(os.environ.get("MAGI2FULL_ROUTE_CHUNK", "0") or 0)
+
+
+def attention_with_sinks_qk(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    sinks: mx.array,
+) -> mx.array:
+    """Query-block attention against the full valid key/value sequence (t2v identity order)."""
+    D = q.shape[-1]
+    qv = mx.transpose(q, (1, 0, 2))[None, ...]
+    kv = mx.transpose(k, (1, 0, 2))[None, ...]
+    vv = mx.transpose(v, (1, 0, 2))[None, ...]
+    out_v = mx.fast.scaled_dot_product_attention(
+        qv, kv, vv, scale=D**-0.5, sinks=sinks.astype(q.dtype)
+    )
+    return mx.transpose(out_v[0], (1, 0, 2))
 
 
 def attention_with_sinks(
@@ -252,6 +293,7 @@ class Attention(nn.Module):
         hidden, D = config.hidden_size, config.head_dim
         self.num_heads_q = config.num_heads_q
         self.num_heads_kv = config.num_heads_kv
+        self.num_modality = num_modality
         self.head_dim = D
         self.q_size = self.num_heads_q * D
         self.kv_size = self.num_heads_kv * D
@@ -277,6 +319,30 @@ class Attention(nn.Module):
         k = qkv[:, self.q_size : self.q_size + self.kv_size]
         v = qkv[:, self.q_size + self.kv_size :]
 
+        if (_ATTN_QUERY_CHUNK and ctx.identity and self.num_modality == 1
+                and rows == ctx.valid and rows > _ATTN_QUERY_CHUNK):
+            # 720p-long sequences: attend query blocks against the full K/V so the fp32 norm/rope
+            # and gate epilogue temporaries stay block-sized instead of [T, H, D] sized.
+            k_full = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes), rope)
+            v_full = v.reshape(rows, G, D)
+            gate = mx.sigmoid(g).reshape(rows, H)
+            outs: list[mx.array] = []
+            q_all = q.reshape(rows, H, D)
+            for start in range(0, rows, _ATTN_QUERY_CHUNK):
+                end = min(rows, start + _ATTN_QUERY_CHUNK)
+                qn = apply_rope(self.q_norm(q_all[start:end], ctx.sizes), rope[start:end])
+                oc = attention_with_sinks_qk(qn, k_full, v_full, self.sinks)
+                if _PROFILE:
+                    mx.eval(oc)
+                t0 = _prof_since("attn_core", t0)
+                op = self.linear_proj(_attn_gate_apply(oc, gate[start:end]).reshape(end - start, H * D),
+                                      ctx.sizes)
+                mx.eval(op)
+                outs.append(op)
+                if _PROFILE:
+                    t0 = _prof_since("attn_out_proj", t0)
+            return mx.concatenate(outs, axis=0)
+
         q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
         k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
         v = v.reshape(rows, G, D)[ctx.inv_perm]
@@ -286,7 +352,7 @@ class Attention(nn.Module):
             mx.eval(out)
         t0 = _prof_since("attn_core", t0)
         gate = mx.sigmoid(g).reshape(rows, H)
-        out = (out[ctx.perm].astype(mx.float32) * gate[..., None]).reshape(rows, H * D).astype(mx.bfloat16)
+        out = _attn_gate_apply(out[ctx.perm], gate).reshape(rows, H * D)
         out = self.linear_proj(out, ctx.sizes)
         if _PROFILE:
             mx.eval(out)
@@ -338,7 +404,7 @@ class MultiHeadMoE(nn.Module):
         total_e = self.num_heads * self.num_experts
         self.router = Router(total_e, self.d_head)
 
-    def _route(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    def _route_full(self, x: mx.array) -> tuple[mx.array, mx.array]:
         """x [S, H, d] -> (probs [H, S, K], ids [H, S, K])."""
         H, E, d = self.num_heads, self.num_experts, self.d_head
         gate = self.router.weight.reshape(H, E, d).astype(mx.float32)
@@ -354,6 +420,22 @@ class MultiHeadMoE(nn.Module):
         denom = mx.maximum(mx.sum(picked, axis=-1, keepdims=True), 1e-12)
         probs = (picked / denom) * self.route_scale
         return probs, ids.astype(mx.uint32)
+
+    def _route(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        # Routing logits/softmax/biases are [H, S, E] fp32 (several hundred MB per slice at
+        # 720p), so process tokens in bounded slices; top-k per token is independent of the
+        # slice, so routing is exact vs the full-sequence path.
+        S = x.shape[0]
+        chunk = _ROUTE_TOKEN_CHUNK or getattr(self, "route_chunk", 16384)
+        if not chunk or S <= chunk:
+            return self._route_full(x)
+        probs_parts: list[mx.array] = []
+        ids_parts: list[mx.array] = []
+        for start in range(0, S, chunk):
+            p, i = self._route_full(x[start : min(S, start + chunk)])
+            probs_parts.append(p)
+            ids_parts.append(i)
+        return mx.concatenate(probs_parts, axis=1), mx.concatenate(ids_parts, axis=1)
 
     def _run_head_chunk(
         self,
@@ -546,6 +628,37 @@ class MoELayer(nn.Module):
 
 
 @mx.compile
+def _hc_pre_chunk(s: mx.array, w: mx.array, bias: mx.array, norm_eps: float, sink_eps: float):
+    T, n, c = s.shape
+    flat = s.reshape(T, n * c).astype(mx.float32)
+    x = flat * mx.rsqrt(mx.mean(flat * flat, axis=-1, keepdims=True) + norm_eps)
+    h = x @ w.T + bias
+    w_pre = mx.sigmoid(h[:, :n]).astype(s.dtype).astype(mx.float32)
+    mixed = mx.sum(w_pre[..., None] * s.astype(mx.float32), axis=1)
+    h_post = (2.0 * mx.sigmoid(h[:, n : 2 * n])).astype(s.dtype)
+    res_3d = h[:, 2 * n :].reshape(T, n, n)
+    m = mx.softmax(res_3d, axis=-1) + sink_eps
+    for _ in range(20):
+        m = m / (mx.sum(m, axis=-2, keepdims=True) + sink_eps)
+        m = m / (mx.sum(m, axis=-1, keepdims=True) + sink_eps)
+    return h_post, m.astype(s.dtype), mixed.astype(s.dtype)
+
+
+@mx.compile
+def _mhc_pre_mix(s: mx.array, w_pre: mx.array, h_post: mx.array, m: mx.array):
+    w = w_pre.astype(mx.float32)
+    mixed = mx.sum(w[..., None] * s.astype(mx.float32), axis=1)
+    return h_post.astype(s.dtype), m.astype(s.dtype), mixed.astype(s.dtype)
+
+
+@mx.compile
+def _mhc_post_chunk(s: mx.array, out: mx.array, h_post: mx.array, h_res: mx.array) -> mx.array:
+    spread = h_post.astype(mx.float32)[..., None] * out.astype(mx.float32)[:, None, :]
+    mixed = mx.matmul(h_res.astype(mx.float32), s.astype(mx.float32))
+    return (mixed + spread).astype(s.dtype)
+
+
+@mx.compile
 def _sinkhorn_20(res_3d: mx.array) -> mx.array:
     eps = 1e-12
     m = mx.softmax(res_3d, axis=-1) + eps
@@ -567,8 +680,29 @@ class HyperConnection(nn.Module):
         self.proj = GroupedLinear(n * c, 2 * n + n * n, num_modality, dtype=mx.float32)
         self.bias = mx.zeros((2 * n + n * n,), dtype=mx.float32)
 
-    def pre(self, s: mx.array, ctx: ForwardContext) -> tuple[mx.array, mx.array, mx.array]:
+    def pre(self, s: mx.array, ctx: ForwardContext, chunk: int = 0) -> tuple[mx.array, mx.array, mx.array]:
         T, n = s.shape[0], self.n
+        if chunk and T > chunk and self.proj._q_weights is None:
+            # Chunk the pre-mix so the full fp32 [T, n*c] copy (GBs at 720p) never exists; compile
+            # one chunk (norm + projection + sinkhorn + mix) to keep the small per-chunk ops fused.
+            w3 = self.proj.weight.reshape(self.proj.num_modality, self.proj.out_features, self.proj.in_features)
+            if self.proj.num_modality > 1:
+                s_blocks = _split_by_sizes(s, ctx.sizes)
+                w_blocks = [w3[m] for m in range(self.proj.num_modality)]
+            else:
+                s_blocks = [s]
+                w_blocks = [w3[0]]
+            hp_parts: list[mx.array] = []
+            m_parts: list[mx.array] = []
+            mix_parts: list[mx.array] = []
+            for sb, wb in zip(s_blocks, w_blocks):
+                for start in range(0, sb.shape[0], chunk):
+                    hp, mm, mix = _hc_pre_chunk(sb[start : start + chunk], wb, self.bias, 1e-6, 1e-12)
+                    hp_parts.append(hp)
+                    m_parts.append(mm)
+                    mix_parts.append(mix)
+            return (mx.concatenate(hp_parts, axis=0), mx.concatenate(m_parts, axis=0),
+                    mx.concatenate(mix_parts, axis=0))
         flat = s.reshape(T, -1)
         x = rms_norm(flat, None, [], 1e-6, mx.float32)
         h = self.proj(x, ctx.sizes) + self.bias
@@ -578,24 +712,20 @@ class HyperConnection(nn.Module):
 
         m = _sinkhorn_20(res.reshape(T, n, n))
 
-        w_pre = mx.sigmoid(pre).astype(s.dtype).astype(mx.float32)
-        mixed = mx.sum(w_pre[..., None] * s.astype(mx.float32), axis=1)
+        w_pre = mx.sigmoid(pre).astype(s.dtype)
         h_post = (2.0 * mx.sigmoid(post)).astype(s.dtype)
-        return h_post, m.astype(s.dtype), mixed.astype(s.dtype)
+        h_post, m, mixed = _mhc_pre_mix(s, w_pre, h_post, m.astype(s.dtype))
+        return h_post, m, mixed
 
     @staticmethod
     def post(s: mx.array, out: mx.array, h_post: mx.array, h_res: mx.array, chunk: int = 8192) -> mx.array:
         T = s.shape[0]
         if T <= chunk:
-            spread = h_post.astype(mx.float32)[..., None] * out.astype(mx.float32)[:, None, :]
-            mixed = mx.matmul(h_res.astype(mx.float32), s.astype(mx.float32))
-            return (mixed + spread).astype(s.dtype)
+            return _mhc_post_chunk(s, out, h_post, h_res)
         parts = []
         for start in range(0, T, chunk):
             end = min(T, start + chunk)
-            spread = h_post[start:end].astype(mx.float32)[..., None] * out[start:end].astype(mx.float32)[:, None, :]
-            mixed = mx.matmul(h_res[start:end].astype(mx.float32), s[start:end].astype(mx.float32))
-            parts.append((mixed + spread).astype(s.dtype))
+            parts.append(_mhc_post_chunk(s[start:end], out[start:end], h_post[start:end], h_res[start:end]))
         return mx.concatenate(parts, axis=0)
 
 
@@ -633,7 +763,7 @@ class TransformerLayer(nn.Module):
     ) -> mx.array:
         t0 = time.perf_counter()
         s = x.reshape(x.shape[0], self.n, -1)
-        h_post, h_res, inp = self.mhc_attn.pre(s, ctx)
+        h_post, h_res, inp = self.mhc_attn.pre(s, ctx, chunk=self.mhc_token_chunk)
         if _PROFILE:
             mx.eval(h_post, h_res, inp)
         t0 = _prof_since("mhc_pre", t0)
@@ -645,7 +775,7 @@ class TransformerLayer(nn.Module):
         if _PROFILE:
             mx.eval(s)
         t0 = _prof_since("mhc_post", t0)
-        h_post, h_res, inp = self.mhc_mlp.pre(s, ctx)
+        h_post, h_res, inp = self.mhc_mlp.pre(s, ctx, chunk=self.mhc_token_chunk)
         if _PROFILE:
             mx.eval(h_post, h_res, inp)
         t0 = _prof_since("mhc_pre", t0)

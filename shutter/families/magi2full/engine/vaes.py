@@ -133,6 +133,67 @@ def encode_media_conditions(
     }
 
 
+def _turbo_sliding_window_decode(vae, z):
+    """Exact TurboVAED sliding-window decode, streaming each window's output to CPU.
+
+    Upstream holds every decoded window on the MPS device until the final concatenate and never
+    releases the PyTorch MPS cache between windows; at 720p that left ~63 GiB used and 37-40 GiB
+    swap during decode. Offloading each window and clearing the MPS cache between windows keeps
+    the full-precision-equivalent output while bounding peak memory to a single decoder window.
+    """
+    import gc
+    import torch
+
+    z_dtype = z.dtype
+    scale = [t.to(z.device) for t in vae.scale]
+    z = z / scale[1].view(1, vae.z_dim, 1, 1, 1) + scale[0].view(1, vae.z_dim, 1, 1, 1)
+    z = z.to(z_dtype)
+
+    first_chunk_size = vae.first_chunk_size
+    step = vae.step_size
+    overlap = 1 * vae.temporal_compression_ratio
+
+    _, _, num_frames, _, _ = z.shape
+    pad = 0
+    if num_frames < first_chunk_size:
+        pad = first_chunk_size - num_frames
+    elif (num_frames - first_chunk_size) % step != 0:
+        pad = step - (num_frames - first_chunk_size) % step
+    if pad > 0:
+        z = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad, 1, 1)], dim=2)
+        num_frames += pad
+
+    out_chunks = []
+
+    def _emit(out):
+        out_chunks.append(out.cpu())
+        del out
+        gc.collect()
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+
+    if num_frames == first_chunk_size:
+        _emit(vae.decoder(z, is_first_chunk=True))
+    else:
+        out = vae.decoder(z[:, :, 0 : first_chunk_size + 1, :, :], is_first_chunk=True)
+        _emit(out[:, :, :-overlap])
+        for i in range(first_chunk_size, num_frames, step):
+            is_last_chunk = i + step == num_frames
+            left = i - 1
+            right = i + step + 1 if not is_last_chunk else i + step
+            out = vae.decoder(z[:, :, left:right, :, :], is_first_chunk=False)
+            if is_last_chunk:
+                _emit(out[:, :, overlap:])
+            else:
+                _emit(out[:, :, overlap:-overlap])
+
+    out = torch.cat(out_chunks, dim=2)
+    del out_chunks
+    if pad > 0:
+        out = out[:, :, : -pad * vae.temporal_compression_ratio]
+    return out
+
+
 def decode_video_latent(
     latent: mx.array,
     *,
@@ -151,13 +212,22 @@ def decode_video_latent(
     if decoder_type == "turbo":
         from inference.model.turbo_vaed import get_turbo_vaed
 
-        # Try MPS fp32 first, fall back to CPU fp32 if MPS rejects 3D ops.
-        for dev in (_select_torch_device(prefer_mps=True), torch.device("cpu")):
+        # MPS fp16 with per-window CPU offload is ~4.5x faster at 720p and halves the peak
+        # activation footprint; uint8 output differs from fp32 MPS by at most 1 level (65+ dB).
+        # Fall back to CPU fp32 if MPS rejects any 3D op.
+        for dev, dtype in (
+            (_select_torch_device(prefer_mps=True), torch.float16),
+            (torch.device("cpu"), torch.float32),
+        ):
             vae = None
             try:
-                vae = get_turbo_vaed(turbo_vae_dir, dev, torch.float32)
+                vae = get_turbo_vaed(turbo_vae_dir, dev, dtype)
                 with torch.no_grad():
-                    video = vae.decode(lat_t.to(dev, torch.float32))[0].cpu()
+                    z = lat_t.to(dev, dtype)
+                    if dev.type == "mps":
+                        video = _turbo_sliding_window_decode(vae, z)[0]
+                    else:
+                        video = vae.decode(z)[0].cpu()
                 break
             except (NotImplementedError, RuntimeError):
                 if dev.type == "cpu":

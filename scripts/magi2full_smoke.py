@@ -133,6 +133,25 @@ BENCH_CASES = [
     {**BASE, "name": "2.5s_4step_lora_v4_b8_osc", "seconds": 2.5, "steps": 4, "lora": V4_LORA,
      "allow_os_cache": True,
      "note": "2.5 s, 4 steps, DMD2 v4 LoRA, dense 8 + OS page cache + chunks 4096"},
+    # native 720p / 540p token-heavy probes
+    {**BASE, "name": "720p_5s_1step_r0_b4_c1024_osc", "width": 1280, "height": 720, "seconds": 5.0,
+     "steps": 1, "dense_bits": 4, "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "native 1280x720 5 s 1-step dense4 chunks 1024 oscache"},
+    {**BASE, "name": "720p_5s_1step_r0_b4_c2048_osc", "width": 1280, "height": 720, "seconds": 5.0,
+     "steps": 1, "dense_bits": 4, "moe_token_chunk": 2048, "mhc_token_chunk": 2048, "allow_os_cache": True,
+     "note": "native 1280x720 5 s 1-step dense4 chunks 2048 oscache"},
+    {**BASE, "name": "720p_5s_1step_r0_b4_c4096_osc", "width": 1280, "height": 720, "seconds": 5.0,
+     "steps": 1, "dense_bits": 4, "moe_token_chunk": 4096, "mhc_token_chunk": 4096, "allow_os_cache": True,
+     "note": "native 1280x720 5 s 1-step dense4 chunks 4096 oscache"},
+    {**BASE, "name": "720p_5s_1step_r0_b8_c1024_osc", "width": 1280, "height": 720, "seconds": 5.0,
+     "steps": 1, "dense_bits": 8, "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "native 1280x720 5 s 1-step dense8 chunks 1024 oscache"},
+    {**BASE, "name": "540p_5s_1step_r0_b4_c1024_osc", "width": 896, "height": 512, "seconds": 5.0,
+     "steps": 1, "dense_bits": 4, "moe_token_chunk": 1024, "mhc_token_chunk": 1024, "allow_os_cache": True,
+     "note": "540p 896x512 5 s 1-step dense4 chunks 1024 oscache (iteration proxy)"},
+    {**BASE, "name": "720p_5s_4step_lora_v3_fast", "width": 1280, "height": 720, "seconds": 5.0,
+     "steps": 4, "lora": V3_LORA, "dense_bits": 4, "moe_token_chunk": 1024, "mhc_token_chunk": 1024,
+     "allow_os_cache": True, "note": "native 1280x720 5 s 4 steps DMD2 v3 dense4 chunks1024 oscache"},
 ]
 
 
