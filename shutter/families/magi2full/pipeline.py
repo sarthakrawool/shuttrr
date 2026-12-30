@@ -103,7 +103,7 @@ class Magi2FullPipeline:
         import mlx.core as mx
 
         from .engine.model import Magi2TransformerMLX
-        from .engine.pipeline import _shift, sample_noise
+        from .engine.pipeline import sample_noise
         from .engine.sequence import References, SequenceMLX
         from .engine.text_encoder import JointTextEncoderMLX
         from .engine.vaes import (
@@ -227,55 +227,10 @@ class Magi2FullPipeline:
         video = sample_noise((1, Z_DIM, *grid), seed=int(s.seed), stream="base_video")[0]
         audio = sample_noise((1, A, AUDIO_CHANNELS), seed=int(s.seed), stream="base_audio")[0]
         first_frame = cond["first_frame"]
-        schedule = np.linspace(1.0, 0.0, int(s.steps) + 1, dtype=np.float32)
-        video_ts = _shift(schedule, VIDEO_SHIFT)
-        audio_ts = _shift(schedule, AUDIO_SHIFT)
-        T_v = video.shape[1]
-
-        def hold(x):
-            if first_frame is None:
-                return x
-            return mx.concatenate([first_frame.astype(x.dtype), x[:, 1:]], axis=1)
-
-        step_seconds: list[float] = []
-        self.report(0.13, "denoising")
-        denoise_t0 = time.perf_counter()
-        stream_stats: dict[str, float] = {}
         try:
-            for i in range(int(s.steps)):
-                self.check_cancelled()
-                t0 = time.perf_counter()
-                video = hold(video)
-                vt = np.full((T_v,), video_ts[i], dtype=np.float32)
-                if first_frame is not None:
-                    vt[0] = 0.0
-                v_video, v_audio = seq.forward(model, video, mx.array(vt), audio,
-                                               audio_t=float(audio_ts[i]))
-                dv = float(video_ts[i] - video_ts[i + 1])
-                da = float(audio_ts[i] - audio_ts[i + 1])
-                video = hold(video - v_video * dv)
-                audio = audio - v_audio * da
-                mx.eval(video, audio)
-                dt = time.perf_counter() - t0
-                step_seconds.append(round(dt, 2))
-                st = model.streamer.stats if model.streamer is not None else None
-                self.log(format_step_line(
-                    i + 1, int(s.steps), dt,
-                    ssd_gbps=(st.disk_gb_per_sec if st is not None else None),
-                    wait_s=(st.wait_seconds if st is not None else None),
-                ))
-                self.report(0.14 + 0.76 * (i + 1) / int(s.steps), f"denoise {i + 1}/{int(s.steps)}")
-            self.check_cancelled()
-            if model.streamer is not None:
-                st = model.streamer.stats
-                stream_stats = {
-                    "total_reads": int(st.total_reads), "cache_hits": int(st.cache_hits),
-                    "disk_reads": int(st.disk_reads), "disk_bytes": int(st.disk_bytes),
-                    "disk_read_s": round(float(st.disk_read_seconds), 2),
-                    "wait_s": round(float(st.wait_seconds), 2),
-                    "disk_gb_per_sec": round(float(st.disk_gb_per_sec), 3),
-                }
-            timings["denoise_s"] = round(time.perf_counter() - denoise_t0, 2)
+            video, audio, step_seconds, stream_stats, denoise_s = self.denoise(
+                model, seq, video=video, audio=audio, first_frame=first_frame, steps=int(s.steps))
+            timings["denoise_s"] = denoise_s
             video_np = np.asarray(video.astype(mx.float32)).copy()
             audio_np = np.asarray(audio.astype(mx.float32)).copy()
             mlx_peak_denoise = self._mx_peak(mx)
@@ -342,6 +297,67 @@ class Magi2FullPipeline:
             "process_used_delta_bytes": int(max(0, mem_end - mem_start)),
             "logs": list(self.logs),
         }
+
+    def denoise(self, model, seq, *, video, audio, first_frame, steps: int):
+        """Euler integration on the shifted schedule (no CFG), identical to the engine's denoise loop.
+
+        Returns ``(video, audio, step_seconds, stream_stats, denoise_s)``. Reports ``denoise i/N``
+        stages and logs the engine's per-step line after every step; checks cancellation before each
+        step and once after the last one. Shared with the synthetic-model tests.
+        """
+        import mlx.core as mx
+
+        from .engine.pipeline import _shift
+
+        schedule = np.linspace(1.0, 0.0, int(steps) + 1, dtype=np.float32)
+        video_ts = _shift(schedule, VIDEO_SHIFT)
+        audio_ts = _shift(schedule, AUDIO_SHIFT)
+        T_v = video.shape[1]
+
+        def hold(x):
+            if first_frame is None:
+                return x
+            return mx.concatenate([first_frame.astype(x.dtype), x[:, 1:]], axis=1)
+
+        step_seconds: list[float] = []
+        stream_stats: dict[str, float] = {}
+        self.report(0.13, "denoising")
+        denoise_t0 = time.perf_counter()
+        for i in range(int(steps)):
+            self.check_cancelled()
+            t0 = time.perf_counter()
+            video = hold(video)
+            vt = np.full((T_v,), video_ts[i], dtype=np.float32)
+            if first_frame is not None:
+                vt[0] = 0.0
+            v_video, v_audio = seq.forward(model, video, mx.array(vt), audio,
+                                           audio_t=float(audio_ts[i]))
+            dv = float(video_ts[i] - video_ts[i + 1])
+            da = float(audio_ts[i] - audio_ts[i + 1])
+            video = hold(video - v_video * dv)
+            audio = audio - v_audio * da
+            mx.eval(video, audio)
+            dt = time.perf_counter() - t0
+            step_seconds.append(round(dt, 2))
+            st = getattr(getattr(model, "streamer", None), "stats", None)
+            self.log(format_step_line(
+                i + 1, int(steps), dt,
+                ssd_gbps=(st.disk_gb_per_sec if st is not None else None),
+                wait_s=(st.wait_seconds if st is not None else None),
+            ))
+            self.report(0.14 + 0.76 * (i + 1) / int(steps), f"denoise {i + 1}/{int(steps)}")
+        self.check_cancelled()
+        st = getattr(getattr(model, "streamer", None), "stats", None)
+        if st is not None:
+            stream_stats = {
+                "total_reads": int(st.total_reads), "cache_hits": int(st.cache_hits),
+                "disk_reads": int(st.disk_reads), "disk_bytes": int(st.disk_bytes),
+                "disk_read_s": round(float(st.disk_read_seconds), 2),
+                "wait_s": round(float(st.wait_seconds), 2),
+                "disk_gb_per_sec": round(float(st.disk_gb_per_sec), 3),
+            }
+        denoise_s = round(time.perf_counter() - denoise_t0, 2)
+        return video, audio, step_seconds, stream_stats, denoise_s
 
     @staticmethod
     def _data_proxy():

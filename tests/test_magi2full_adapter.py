@@ -339,16 +339,22 @@ def test_lora_merge_per_modality(tmp_path):
     from safetensors.torch import save_file
     A = torch.tensor(np.ones((3, 2, 4), dtype="float32"))
     B = torch.tensor(np.ones((3, 5, 2), dtype="float32"))
+    A2 = torch.tensor(np.ones((2, 8), dtype="float32"))
+    B2 = torch.tensor(np.ones((6, 2), dtype="float32"))
     save_file({"block.layers.2.mlp.modality_gate_up_proj.lora_A": A,
-               "block.layers.2.mlp.modality_gate_up_proj.lora_B": B}, str(path),
+               "block.layers.2.mlp.modality_gate_up_proj.lora_B": B,
+               "block.layers.2.attention.linear_proj.lora_A": A2,
+               "block.layers.2.attention.linear_proj.lora_B": B2}, str(path),
               metadata={"lora_rank": "2", "lora_alpha": "2.0"})
     w = mx.zeros((15, 4), dtype=mx.float32)
+    w2 = mx.zeros((6, 8), dtype=mx.float32)
     out, merged = merge_lora_into_dense_weights(
-        [("block.layers.2.mlp.modality_gate_up_proj.weight", w)], path, strength=1.0)
-    assert merged == 1
-    got = np.asarray(out[0][1])
-    # scale = alpha/rank = 1, B@A = 2 (ones [5,2] @ [2,4]) for each of the 3 modalities
-    assert np.allclose(got, 2.0)
+        [("block.layers.2.mlp.modality_gate_up_proj.weight", w),
+         ("block.layers.2.attention.linear_proj.weight", w2)], path, strength=1.0)
+    assert merged == 2
+    # scale = alpha/rank = 1, B@A = 2 (ones [5,2] @ [2,4]) for each of the 3 modalities; plain B@A = 2 too
+    assert np.allclose(np.asarray(out[0][1]), 2.0)
+    assert np.allclose(np.asarray(out[1][1]), 2.0)
     assert torch.__version__
 
 
