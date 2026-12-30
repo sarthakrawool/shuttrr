@@ -764,7 +764,7 @@ MAGI2_FULL_DEFAULTS = {"width": 640, "height": 352, "frames": 65, "fps": 12.5, "
 # chunks 4096/4096; 6-step runs use the DMD2 v4 LoRA (v3 is within noise, same speed/quality).
 MAGI2_FULL_CHECKED: list[dict[str, Any]] = [
     {"date": "2026-12-31", "mac": "Mac Studio (64 GB)", "memory_gb": 64, "mlx": "0.32.5",
-     "size": "640x352", "frames": 65, "steps": 6,
+     "size": "352x640", "frames": 65, "steps": 6,
      "lora": "magi2_dmd2_v4_4-6step_WIP_g0120.safetensors",
      "peaks_gb": {"streamed": 58.0}, "mlx_peaks_gb": {"streamed": 40.8},
      "seconds": {"streamed": 1592},
@@ -775,7 +775,7 @@ MAGI2_FULL_CHECKED: list[dict[str, Any]] = [
              "216.8 s with bit-identical frames (framemd5 de7b0298740f28a7), swap peak 10.95 GiB -> projected "
              "6-step 5 s ~22 min. 1-step at 2.5 s 640x352 dense8 is 135 s (oscache) / 188 s (nocache)."},
     {"date": "2026-12-31", "mac": "Mac Studio (64 GB)", "memory_gb": 64, "mlx": "0.32.5",
-     "size": "640x352", "frames": 33, "steps": 4,
+     "size": "352x640", "frames": 33, "steps": 4,
      "lora": "magi2_dmd2_v4_4-6step_WIP_g0120.safetensors",
      "peaks_gb": {"streamed": 54.5}, "mlx_peaks_gb": {"streamed": 36.0},
      "seconds": {"streamed": 278},
