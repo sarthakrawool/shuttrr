@@ -1,0 +1,230 @@
+"""Apple Silicon wrappers for MAGI-2 video and audio VAEs (TurboVAED, Wan2.2 VAE, EAR-VAE).
+
+Each VAE loads on demand for its phase (encode or decode), prefers PyTorch MPS with automatic
+CPU fallback for unsupported 3D ops, and unloads immediately to keep 128 GB unified RAM free.
+"""
+
+from __future__ import annotations
+
+import gc
+import os
+import shutil
+import subprocess
+import tempfile
+from typing import Optional
+
+import mlx.core as mx
+import numpy as np
+from PIL import Image
+from scipy.io import wavfile
+
+from .compat import install_shims
+
+_DECODE_CHUNK = 16
+
+
+def _select_torch_device(prefer_mps: bool = True):
+    import torch
+
+    if prefer_mps and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _cleanup_torch() -> None:
+    import torch
+
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
+def resizecrop(image: Image.Image, th: int, tw: int) -> Image.Image:
+    w, h = image.size
+    if w == tw and h == th:
+        return image
+    if h / w > th / tw:
+        new_w, new_h = int(w), int(int(w) * th / tw)
+    else:
+        new_w, new_h = int(int(h) * tw / th), int(h)
+    left, top = (w - new_w) / 2, (h - new_h) / 2
+    return image.crop((left, top, (w + new_w) / 2, (h + new_h) / 2))
+
+
+def encode_media_conditions(
+    *,
+    wan_vae_path: str,
+    ear_vae_dir: str,
+    audio_stats_path: str,
+    first_frame_path: Optional[str],
+    width: int,
+    height: int,
+    images: list[str],
+    videos: list[str],
+    audios: list[str],
+    parents: list[int],
+) -> dict:
+    """Encode first-frame image and any reference images, videos, and audios, then free VAEs."""
+    install_shims()
+    import torch
+    from inference.pipeline.references import (
+        load_image,
+        load_reference_audio,
+        prepare_reference_image,
+        prepare_reference_video,
+    )
+
+    first_frame: Optional[mx.array] = None
+    ref_images: list[mx.array] = []
+    ref_videos: list[mx.array] = []
+    ref_audios: list[mx.array] = []
+
+    if first_frame_path is not None or images or videos:
+        from inference.model.vae2_2 import get_vae2_2
+
+        dev = _select_torch_device(prefer_mps=False)  # Wan2.2 CausalConv3d is safest in fp32 CPU on macOS
+        vae = get_vae2_2(wan_vae_path, dev, weight_dtype=torch.float32)
+        try:
+            with torch.no_grad():
+                if first_frame_path is not None:
+                    img = resizecrop(load_image(first_frame_path), height, width).resize(
+                        (width, height), Image.Resampling.LANCZOS
+                    )
+                    pix = torch.from_numpy(np.asarray(img).astype(np.float32) / 255.0).permute(2, 0, 1)
+                    pix = (2.0 * pix - 1.0).to(dev, torch.float32)
+                    lat = vae.encode(pix[None, :, None])[0].cpu().numpy()
+                    first_frame = mx.array(lat)
+
+                for p in images:
+                    frames = prepare_reference_image(p)
+                    val = torch.as_tensor(frames).to(dev).permute(3, 0, 1, 2).unsqueeze(0).float().div_(127.5).sub_(1.0)
+                    ref_images.append(mx.array(vae.encode(val)[0].cpu().numpy()))
+
+                for p in videos:
+                    frames = prepare_reference_video(p)
+                    val = torch.as_tensor(frames).to(dev).permute(3, 0, 1, 2).unsqueeze(0).float().div_(127.5).sub_(1.0)
+                    ref_videos.append(mx.array(vae.encode(val)[0].cpu().numpy()))
+        finally:
+            del vae
+            _cleanup_torch()
+
+    if audios:
+        from inference.model.ear_vae import AudioVAE
+
+        dev = _select_torch_device(prefer_mps=True)
+        audio_vae = AudioVAE(ear_vae_dir, audio_stats_path, dev)
+        try:
+            own_track = [p >= 0 and path == videos[p] for path, p in zip(audios, parents)]
+            with torch.no_grad():
+                for path, own in zip(audios, own_track):
+                    wav = torch.from_numpy(load_reference_audio(path, own_track=own))
+                    lat = audio_vae.encode(wav).cpu().numpy()
+                    ref_audios.append(mx.array(lat))
+        finally:
+            del audio_vae
+            _cleanup_torch()
+
+    return {
+        "first_frame": first_frame,
+        "ref_images": ref_images,
+        "ref_videos": ref_videos,
+        "ref_audios": ref_audios,
+        "audio_parents": parents,
+    }
+
+
+def decode_video_latent(
+    latent: mx.array,
+    *,
+    decoder_type: str,
+    turbo_vae_dir: str,
+    wan_vae_path: str,
+    tail: int,
+) -> np.ndarray:
+    """Decode [C, T, H, W] video latent to [T' + tail, H', W', 3] uint8 frames."""
+    install_shims()
+    import torch
+
+    lat_np = np.asarray(latent.astype(mx.float32))
+    lat_t = torch.from_numpy(lat_np)[None]
+
+    if decoder_type == "turbo":
+        from inference.model.turbo_vaed import get_turbo_vaed
+
+        # Try MPS fp32 first, fall back to CPU fp32 if MPS rejects 3D ops.
+        for dev in (_select_torch_device(prefer_mps=True), torch.device("cpu")):
+            vae = None
+            try:
+                vae = get_turbo_vaed(turbo_vae_dir, dev, torch.float32)
+                with torch.no_grad():
+                    video = vae.decode(lat_t.to(dev, torch.float32))[0].cpu()
+                break
+            except (NotImplementedError, RuntimeError):
+                if dev.type == "cpu":
+                    raise
+            finally:
+                if vae is not None:
+                    del vae
+                _cleanup_torch()
+    else:
+        from inference.model.vae2_2 import get_vae2_2
+
+        dev = torch.device("cpu")
+        vae = get_vae2_2(wan_vae_path, dev, weight_dtype=torch.float32)
+        try:
+            with torch.no_grad():
+                video = vae.decode(lat_t.to(dev, torch.float32))[0].cpu()
+        finally:
+            del vae
+            _cleanup_torch()
+
+    chunks = []
+    for start in range(0, video.shape[1], _DECODE_CHUNK):
+        chunk = video[:, start : start + _DECODE_CHUNK].float().mul(0.5).add(0.5).clamp(0, 1).mul(255)
+        chunks.append(chunk.permute(1, 2, 3, 0).to(torch.uint8))
+    return torch.cat(chunks + [chunks[-1][-1:]] * tail).numpy()
+
+
+def decode_audio_latent(latent: mx.array, *, ear_vae_dir: str, audio_stats_path: str) -> np.ndarray:
+    """Decode [A, 64] audio latent to [S, 2] float32 waveform at 44.1 kHz."""
+    install_shims()
+    import torch
+    from inference.model.ear_vae import AudioVAE
+
+    lat_t = torch.from_numpy(np.asarray(latent.astype(mx.float32)))
+    for dev in (_select_torch_device(prefer_mps=True), torch.device("cpu")):
+        audio_vae = None
+        try:
+            audio_vae = AudioVAE(ear_vae_dir, audio_stats_path, dev)
+            with torch.no_grad():
+                wav = audio_vae.decode(lat_t).T.float().cpu().numpy()
+            return wav
+        except (NotImplementedError, RuntimeError):
+            if dev.type == "cpu":
+                raise
+        finally:
+            if audio_vae is not None:
+                del audio_vae
+            _cleanup_torch()
+    raise RuntimeError("Failed to decode audio latent")
+
+
+def save_video_mp4(path: str, frames: np.ndarray, fps: float, audio: Optional[np.ndarray] = None, sample_rate: int = 44100) -> None:
+    """Write [T, H, W, 3] uint8 frames and optional [S, 2] float32 audio to MP4 via ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    T, H, W, _ = frames.shape
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd = [ffmpeg, "-y", "-loglevel", "error"]
+        cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:"]
+        if audio is not None:
+            wav_path = os.path.join(tmp, "audio.wav")
+            pcm = np.clip(audio, -1.0, 1.0)
+            wavfile.write(wav_path, sample_rate, (pcm * 32767.0).astype(np.int16))
+            cmd += ["-i", wav_path]
+        cmd += ["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p", "-bf", "0"]
+        if audio is not None:
+            cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+        staged = os.path.join(tmp, "video.mp4")
+        subprocess.run(cmd + [staged], input=np.ascontiguousarray(frames).tobytes(), check=True)
+        shutil.move(staged, path)

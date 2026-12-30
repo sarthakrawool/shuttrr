@@ -453,6 +453,105 @@ LTX25_SIZES = [{"width": 704, "height": 448, "label": "704x448 (landscape)"},
                {"width": 960, "height": 544, "label": "960x544 (bigger, slower)"}]
 
 
+# Full MAGI-2 (shutter/adapters/magi2full.py): 640x352 default at 12.5 fps, 16 steps, no CFG; frames follow the
+# engine's 4-frame latent grid (4n+1 at 12.5 fps; 65 frames = 5.2 s). Other controls (fps, resident_layers,
+# dense_bits, decoder, chunks, LoRA) are per-request params, not saved defaults.
+MAGI2FULL_FIELDS = ("width", "height", "frames", "steps")
+MAGI2FULL_DEFAULTS = {"width": 640, "height": 352, "frames": 65, "fps": 12.5, "steps": 16, "guidance": 1.0}
+LIMITS_MAGI2FULL = {"min_side": 128, "max_side": 1472, "size_multiple": 16, "frames_min": 5, "frames_max": 185,
+                    "frames_rule": "4n+1", "steps_min": 1, "steps_max": 100, "guidance_min": 1.0,
+                    "guidance_max": 1.0, "max_area": 0}
+MAGI2FULL_SIZES = [
+    {"width": 640, "height": 352, "label": "640x352 (360p 16:9, default, fastest)"},
+    {"width": 352, "height": 640, "label": "352x640 (360p 9:16)"},
+    {"width": 576, "height": 432, "label": "576x432 (360p 4:3)"},
+    {"width": 432, "height": 576, "label": "432x576 (360p 3:4)"},
+    {"width": 480, "height": 480, "label": "480x480 (360p 1:1)"},
+    {"width": 768, "height": 320, "label": "768x320 (360p 21:9)"},
+    {"width": 896, "height": 512, "label": "896x512 (540p 16:9, slower)"},
+    {"width": 512, "height": 896, "label": "512x896 (540p 9:16, slower)"},
+    {"width": 1280, "height": 720, "label": "1280x720 (720p 16:9, too big for 64 GB Macs)"},
+    {"width": 720, "height": 1280, "label": "720x1280 (720p 9:16, too big for 64 GB Macs)"},
+]
+
+
+def _magi2full_user(spec: dict[str, Any]) -> dict[str, Any]:
+    opts = dict(spec.get("options") or {})
+    return {k: v for k, v in _from_options(opts, list(opts.get("user_keys") or [])).items()
+            if k in MAGI2FULL_FIELDS}
+
+
+def _magi2full_options(model_id: str, spec: dict[str, Any], total: int) -> dict[str, Any]:
+    from shutter.families.magi2full import (chunk_defaults, default_dense_bits, default_resident_layers)
+    user = _magi2full_user(spec)
+    defaults = {**MAGI2FULL_DEFAULTS, **user}
+    moe_chunk, mhc_chunk = chunk_defaults(total)
+    defaults = {**defaults, "resident_layers": default_resident_layers(total),
+                "dense_bits": default_dense_bits(), "decoder": "turbo",
+                "moe_token_chunk": moe_chunk, "mhc_token_chunk": mhc_chunk}
+    return {"model": model_id, "kind": "video", "editable": True, "defaults": defaults,
+            "mac_defaults": dict(MAGI2FULL_DEFAULTS), "user_defaults": user, "sizes": MAGI2FULL_SIZES,
+            "limits": dict(LIMITS_MAGI2FULL), "audio": True, "memory_step": False,
+            "estimate": _magi2full_estimate(model_id, defaults, total, _user=user)}
+
+
+def _magi2full_estimate(model_id: str, body: dict[str, Any], total: int,
+                        _user: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    from shutter.families.magi2full import (
+        SSD_GB_PER_SEC, chunk_defaults, default_dense_bits, default_resident_layers, estimate_breakdown,
+        estimated_seconds, safe_budget_bytes)
+    v = {**MAGI2FULL_DEFAULTS, **(_user or {}),
+         **{k: x for k, x in _clean_values(body or {}).items() if k in MAGI2FULL_FIELDS}}
+    lim = LIMITS_MAGI2FULL
+    issues = []
+    for k in ("width", "height"):
+        x = int(v[k])
+        if x % 16 or not lim["min_side"] <= x <= lim["max_side"]:
+            fix = min(lim["max_side"], max(lim["min_side"], int(x // 16) * 16))
+            issues.append({"field": k, "message": f"{k.capitalize()} must be a multiple of 16 between "
+                           f"{lim['min_side']} and {lim['max_side']}; it would be made {fix}.", "fix": fix})
+    f = int(v["frames"])
+    if (f - 1) % 4 or not lim["frames_min"] <= f <= lim["frames_max"]:
+        fix = min(lim["frames_max"], max(lim["frames_min"], (f - 1) // 4 * 4 + 1))
+        issues.append({"field": "frames", "message": f"Frames at 12.5 fps must be 4n+1 between "
+                       f"{lim['frames_min']} and {lim['frames_max']} (for example 65 = 5.2 s); it would be made {fix}.",
+                       "fix": fix})
+    steps = int(v["steps"])
+    if not lim["steps_min"] <= steps <= lim["steps_max"]:
+        issues.append({"field": "steps", "message": "Steps should be between 1 and 100.",
+                       "fix": min(lim["steps_max"], max(lim["steps_min"], steps))})
+    h, w, f = int(v["height"]), int(v["width"]), int(v["frames"])
+    fps = float(MAGI2FULL_DEFAULTS["fps"])
+    resident = default_resident_layers(total)
+    moe_chunk, mhc_chunk = chunk_defaults(total)
+    br = estimate_breakdown(w, h, max(1, f) / fps, fps, steps=steps, resident_layers=resident,
+                            dense_bits=default_dense_bits(), moe_token_chunk=moe_chunk,
+                            mhc_token_chunk=mhc_chunk)
+    peak = int(br["peak_bytes"])
+    sec = estimated_seconds(steps, resident)
+    lab = f"About {cat._seconds(sec)} on this Mac (estimate)" if sec else ""
+    warnings = ["MAGI-2 (full) runs without CFG: negative prompts and guidance are not used."]
+    fit = {"level": "unknown", "reason": ""}
+    if total:
+        usable = max(0, total - cat.macos_baseline(total))
+        safe = safe_budget_bytes(total)
+        if peak > safe:
+            fit = {"level": "no_fit", "reason": f"Needs about {peak / GB:.1f} GB (an estimate); this Mac can give "
+                   f"about {safe / GB:.0f} GB safely."}
+            warnings.append(f"Likely too big for this Mac's memory (needs about {peak / GB:.1f} GB). Try a smaller "
+                            "size, a shorter clip, resident_layers 0 or dense_bits 8.")
+        elif peak > usable - 2 * cat.EVERYDAY_APPS:
+            fit = {"level": "barely", "reason": f"About {peak / GB:.1f} GB (an estimate): tight on this Mac."}
+            warnings.append("Tight on this Mac's memory. Close other apps first.")
+        else:
+            fit = {"level": "recommended", "reason": f"About {peak / GB:.1f} GB (an estimate)."}
+    return {"seconds": sec, "label": lab, "measured": False,
+            "basis": f"estimated from the 37 GB dense weights, 36 SSD-streamed mxfp4 expert layers and the engine's "
+                     f"{SSD_GB_PER_SEC} GB/s streaming rate; not measured yet",
+            "peak_bytes": peak, "fit": fit, "warnings": warnings, "issues": issues,
+            "tokens": br["tokens"], "frames_out": br["frames"]}
+
+
 def _ltx25_user(spec: dict[str, Any]) -> dict[str, Any]:
     opts = spec.get("options") or {}
     return {k: v for k, v in _from_options(opts, list(opts.get("user_keys") or [])).items() if k in LTX25_FIELDS}
@@ -698,6 +797,8 @@ def _request_options(cfg: Config, model_id: str, total_bytes: Optional[int] = No
         return _qwen_edit_options(cfg, model_id, spec)
     if spec.get("adapter") == "magi2":
         return _magi2_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
+    if spec.get("adapter") == "magi2full":
+        return _magi2full_options(model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
 
     if spec.get("adapter") == "magi2":
         return _magi2_options(cfg, model_id, spec, cat.total_memory() if total_bytes is None else total_bytes)
@@ -767,6 +868,9 @@ def estimate(cfg: Config, model_id: str, body: dict[str, Any], total_bytes: Opti
     if spec.get("adapter") == "magi2":
         return _magi2_estimate(model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _user=_magi2_user(spec))
+    if spec.get("adapter") == "magi2full":
+        return _magi2full_estimate(model_id, body or {}, cat.total_memory() if total_bytes is None else total_bytes,
+                                   _user=_magi2full_user(spec))
     if spec.get("adapter") == "ltx25":
         return _ltx25_estimate(model_id, body, cat.total_memory() if total_bytes is None else total_bytes,
                                _user=_ltx25_user(spec))
@@ -891,10 +995,14 @@ def save_defaults(cfg: Config, model_id: str, body: dict[str, Any]) -> dict[str,
         raise OptionsError("nothing to save")
     cfg = Config.load(cfg.path)
     spec = dict(_spec(cfg, model_id))
-    if spec.get("adapter") not in ("wan", "magi2", "ltx25") and not _is_image(spec):
+    if spec.get("adapter") not in ("wan", "magi2", "magi2full", "ltx25") and not _is_image(spec):
         raise OptionsError("this model has no editable defaults")
     if spec.get("adapter") == "magi2":
         values = {k: v for k, v in values.items() if k in MAGI2_FIELDS}
+        if not values:
+            raise OptionsError("nothing to save")
+    elif spec.get("adapter") == "magi2full":
+        values = {k: v for k, v in values.items() if k in MAGI2FULL_FIELDS}
         if not values:
             raise OptionsError("nothing to save")
     elif spec.get("adapter") == "ltx25":

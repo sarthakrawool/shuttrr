@@ -39,6 +39,7 @@ BUILTIN_FAMILIES: dict[str, str] = {
     "kandinsky-isr": "shutter.adapters.kandinsky_isr:KandinskyISRAdapter",
     "kandinsky-vsr": "shutter.adapters.kandinsky_vsr:KandinskyVSRAdapter",
     "magi2": "shutter.adapters.magi2:Magi2Adapter",
+    "magi2full": "shutter.adapters.magi2full:Magi2FullAdapter",
     "dummy": "shutter.adapters.dummy:DummyAdapter",
     "dummy-image": "shutter.adapters.dummy:DummyImageAdapter",
 }

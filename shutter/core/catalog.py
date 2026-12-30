@@ -396,6 +396,16 @@ def _estimates_any(model_id: str, total_bytes: int, h: int, w: int, f: int, tile
         return {PLAN_RUNG[p]: int(a.plan_peak(req, p)) for p in PLAN_RUNG}
     if e["adapter"] == "magi2":
         return _magi2_estimates(total_bytes, h, w)
+    if e["adapter"] == "magi2full":
+        from shutter.families.magi2full import (
+            chunk_defaults, default_dense_bits, default_resident_layers, estimate_breakdown)
+        fps = float(e.get("fps") or 12.5)
+        resident = default_resident_layers(total_bytes)
+        moe_chunk, mhc_chunk = chunk_defaults(total_bytes)
+        return {"streamed": estimate_breakdown(
+            w, h, max(1, f) / fps, fps, steps=int(e.get("default_steps") or 16),
+            resident_layers=resident, dense_bits=default_dense_bits(),
+            moe_token_chunk=moe_chunk, mhc_token_chunk=mhc_chunk)["peak_bytes"]}
     if e["adapter"] == "ltx25":
         from shutter.adapters.ltx25 import Ltx25Adapter
         from shutter.types import JobRequest
@@ -717,6 +727,72 @@ CATALOG["magi2-preview"] = {
     "needs": ["mlx>=0.31", "tokenizers>=0.20", "huggingface_hub>=0.34"],
     "check_files": ["shuttrr.json", "transformer", "text_encoder", "vae", "audio_vae"],
     "default_size": (448, 256), "default_steps": 50, "frames": 125, "fps": 12.5, "audio": True,
+}
+
+# Full MAGI-2 (Sand AI 482B MoE: 40 layers, 256 experts top-8, 44.1 kHz stereo sound; adapter
+# shutter/adapters/magi2full.py, family shutter/families/magi2full). Built around the pure-MLX
+# AbusedCookies/MAGI-2-MLX-mxfp4 engine: mxfp4 experts (246.4 GB) are streamed from the internal SSD with
+# F_NOCACHE direct reads and the dense layers stay in RAM, so it runs in 64 GB of unified memory (default
+# resident_layers 0, dense_bits 8). The folder is assembled on this Mac (weights at the root, companions under
+# companions/); nothing is published or uploaded by Shuttrr (local_only, coming_soon): no download flow, no public
+# redistribution. Licence: MAGI Model Community License Agreement v1.0 — non-commercial use free, commercial or
+# hosted use needs a written licence from Sand AI, no training/distilling other models; click-through
+# (no `click_through: False` key). Shuttrr's NOTICE and the model's LICENSE/NOTICE ship in
+# shutter/families/magi2full/engine/.
+MAGI2_FULL_LICENCE = {
+    "name": "MAGI Model Community License Agreement v1.0",
+    "url": "https://huggingface.co/sand-ai/MAGI-2",
+    "points": [
+        "MAGI-2 is made by Sand AI (SANDAI PTE. LIMITED) and released under the MAGI Model Community License "
+        "Agreement v1.0; the mxfp4 MLX engine and quantization are an unofficial derivative by AbusedCookies, "
+        "not made or endorsed by Sand AI.",
+        "Free for non-commercial use (personal learning, personal non-commercial creative work, non-profit teaching "
+        "and academic research, non-profit open-source research).",
+        "Commercial use, including hosted or API services, needs a separate written commercial licence from Sand AI "
+        "(opensource@sand.ai); there is no revenue threshold.",
+        "Do not use the weights, code or outputs to train, improve or distill another AI model.",
+        "Keep the LICENSE and NOTICE files with copies of the model; Shuttrr does not redistribute this build.",
+        "Includes Qwen3.5-27B and Wan2.2 VAE (Apache 2.0) and the EAR-VAE audio decoder; their notices are in the "
+        "model's NOTICE file.",
+    ],
+}
+MAGI2_FULL_DEFAULTS = {"width": 640, "height": 352, "frames": 65, "fps": 12.5, "steps": 16}
+# Not measured end-to-end yet: the engine's own smoke record is a single 168-token forward on a 128 GB M5 Max.
+# Hardware measurements on the 64 GB Mac Studio land here after phase 2 (peaks_gb / seconds per memory step).
+MAGI2_FULL_CHECKED: list[dict[str, Any]] = []
+CATALOG["magi2-mxfp4"] = {
+    "name": "MAGI-2 (full) (Beta)",
+    "variant_label": "mxfp4, SSD streaming",
+    "summary": "Full 482B MAGI-2 MoE (40 layers, 256 experts): video with 44.1 kHz stereo sound from a prompt or a "
+               "first frame. Experts stream from the SSD so it runs in 64 GB of unified memory. By Sand AI; "
+               "non-commercial licence, commercial use needs Sand AI's written licence.",
+    "beta": True,
+    "kind": "video", "adapter": "magi2full", "family": "magi2full", "variant": "magi2-mxfp4",
+    "task": "t2av",
+    "repo": "AbusedCookies/MAGI-2-MLX-mxfp4", "source": "sand-ai/MAGI-2",
+    "folder": "MAGI-2-MLX-mxfp4",
+    "local_only": True, "coming_soon": True,
+    # transformers 283.8 GB + companions (~16 GB Qwen3.5-27B 4-bit + VAEs + upstream code ~20 GB)
+    "size_gb": 305.0, "size_approximate": True,
+    "min_memory_gb": 64, "min_total_gb": 64,
+    "licence": MAGI2_FULL_LICENCE,
+    "licence_note": "MAGI Model Community License Agreement v1.0: non-commercial use is free; commercial and hosted "
+                    "use need a written licence from Sand AI; no training or distilling other models with it.",
+    "needs": ["mlx>=0.32.5", "mlx-vlm>=0.8", "torch>=2.6", "transformers>=5", "safetensors", "numpy", "scipy",
+              "Pillow", "ffmpeg"],
+    "check_files": ["manifest.json", "adapters.safetensors", "layer_00_dense.safetensors",
+                    "layer_02_experts.safetensors", "layer_37_experts.safetensors",
+                    "audio_latent_stats.safetensors", "companions/text_encoder/config.json",
+                    "companions/turbo_vae/model.safetensors",
+                    "companions/ear_vae/pretrained_weight/ear_vae_44k.pyt",
+                    "companions/vae/Wan2.2_VAE.pth",
+                    ("companions/upstream/inference", "upstream/inference")],
+    # (height, width, frames): 640x352 (360p 16:9) at 12.5 fps -> 65 frames (5.2 s) with sound
+    "default_size": (352, 640), "default_request": (352, 640, 65),
+    "default_steps": 16, "frames": 65, "fps": 12.5, "audio": True,
+    "checked_on": MAGI2_FULL_CHECKED,
+    "sample": {"prompt": "A golden retriever running on a sunlit beach, ocean waves crashing, handheld, natural "
+                         "light", "width": 640, "height": 352, "seed": 42},
 }
 LOCAL_ONLY_NOTE = "Coming soon: no download yet. A build made on this Mac can be added in config.json."
 
@@ -1365,6 +1441,13 @@ def makes_line(model_id: str, total_bytes: int) -> str:
         from shutter.adapters.magi2 import seconds_per_step
         sec = seconds_per_step(h, w) * int(e.get("default_steps", 50))
         return f"Makes 10 s {w}x{h} clips with sound, about {_minutes(sec)} each on this Mac (estimate)"
+    if e["adapter"] == "magi2full":
+        fps = float(e.get("fps") or 12.5)
+        t = expected_time(model_id, total_bytes)
+        if t.get("seconds"):
+            est = "" if t["measured"] else " (estimate)"
+            return f"Makes {f / fps:.1f} s {w}x{h} clips with sound, about {_minutes(t['seconds'])} each on this Mac{est}"
+        return f"Makes {f / fps:.1f} s {w}x{h} clips with sound on this Mac"
     if e["adapter"] == "wan" and e.get("shape"):
         fps = _wan_fps(e)
         t = expected_time(model_id, total_bytes)
@@ -1438,6 +1521,17 @@ def expected_time(model_id: str, total_bytes: int, h: Optional[int] = None, w: O
         return _fasth3_time(e, total_bytes, h, w, f, tiled)
     if e.get("adapter") == "kandinsky-vsr":
         return _vsr_time(model_id, total_bytes, h, w, f)
+    if e.get("adapter") == "magi2full":
+        from shutter.families.magi2full import SSD_GB_PER_SEC, default_resident_layers, estimated_seconds
+        h, w, f = default_request_any(model_id, total_bytes)
+        steps = int(steps or default_steps(model_id, total_bytes))
+        resident = default_resident_layers(total_bytes)
+        seconds = estimated_seconds(steps, resident)
+        gb = f"{total_bytes / GB:.0f} GB " if total_bytes else ""
+        return {"seconds": seconds, "label": f"About {_minutes(seconds)} on this Mac (estimate)",
+                "measured": False,
+                "basis": f"streaming floor from the engine's SSD rate ({SSD_GB_PER_SEC} GB/s) on a {gb}Mac; "
+                         f"{resident} resident MoE layers, {steps} steps; not measured yet"}
     if not image and (e.get("adapter") != "wan" or not e.get("shape")):
         return none
     if h is None:
