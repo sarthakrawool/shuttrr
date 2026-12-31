@@ -168,10 +168,12 @@ Set it at the top level of `~/.shutter/config.json` (or a smoke test's `SHUTTER_
 {"swap_growth_mb": 1536}
 ```
 
-`swap_growth_mb` is engine-wide, not per model: raise it for Ideogram's load, keep the default for smaller models,
-and put it back afterwards. The soft threshold only frees caches when crossed; the hard stop is 3x that value,
-critical pressure still triggers a relief and stops the run if it persists, and the preflight still decides
-admission from `vm_stat` available memory.
+`swap_growth_mb` is the global default for models without their own override: `model_swap_growth_mb` in the Python
+engine maps a model id to its own soft threshold (currently only `magi2-mxfp4` has a 24 GiB default), while every
+other model, Ideogram included, uses `swap_growth_mb`. Raise the global value for Ideogram's load, keep the default
+for smaller models, and put it back afterwards. The soft threshold only frees caches when crossed; the hard stop is
+3x that value, critical pressure still triggers a relief and stops the run if it persists, and the preflight still
+decides admission from `vm_stat` available memory.
 
 ### Decode cost vs. chunk
 

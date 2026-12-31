@@ -35,7 +35,10 @@ one kind of content lives in optional add-ons that adapters read from `params`.
    shared with other tools on the machine.
 2. Never push the Mac into swap. Before every load and every job the MemoryGuard checks
    (a) the adapter's estimate fits in available memory (free + reclaimable, no reserve), (b) swap is not
-   growing, (c) memory pressure is not critical. While a protected app runs (the user's chat model on oMLX,
+   growing, (c) memory pressure is not critical. During a run the watchdog's swap-growth soft threshold is
+   model-aware: full MAGI-2 (`magi2-mxfp4`) streams its experts from the SSD and legitimately swaps, so it gets
+   a 24 GiB allowance (`model_swap_growth_mb`, 3x hard stop); every other model keeps the global 256 MB soft /
+   768 MB hard rule. While a protected app runs (the user's chat model on oMLX,
    Splash or Strata: a process matching `protected_process_pattern` above `protected_process_min_gb`, or oMLX with
    a model loaded), (a) uses the careful budget instead: free + speculative + purgeable + inactive pages plus only
    half of the active file cache, minus `protected_margin_gb` (2 GB) for the app to grow. Since 0.4.0 a running app
@@ -62,10 +65,16 @@ All shared data types live in `shutter/types.py`; the adapter contract in
 - `ProtectedService` (Protocol): `busy() -> Optional[str]` returns a reason string when
   the service holds memory we must not compete with. `OmlxService(base_url)` checks the
   oMLX server (read-only GETs only) for loaded models; unreachable server = not busy.
-- `MemoryGuard(probe, protected=[...], headroom_bytes, swap_growth_bytes)`:
+- `MemoryGuard(probe, protected=[...], headroom_bytes, swap_growth_bytes, model_swap_growth_bytes=None)`:
   `check(need_bytes, what) -> Decision(ok, reason, sample)`; `admit(need_bytes, what)`
-  raises `MemoryRefused`; `watch()` used during a run: returns a reason to abort when swap
-  grows by more than `swap_growth_bytes` since the run started or pressure is critical.
+  raises `MemoryRefused`; `swap_growth_for(model)` returns the model's override (default map:
+  `magi2-mxfp4` = 24 GiB) or `swap_growth_bytes`; `begin_run(model=None)` starts the run with that
+  model's watchdog allowance and `end_run()` restores the global one. `watch()` / `watch_step()`
+  used during a run: returns a reason to act when swap grows by more than the active allowance
+  since the run started (soft relieves caches; hard stops at 3x it or at 2x the allowance / 2 GiB
+  any-cause growth) or pressure is critical. Non-MAGI-2 models keep `swap_growth_bytes`
+  (256 MB soft, 768 MB hard by default). Snapshots expose both the global `swap_growth_bytes`
+  and `model_swap_growth_bytes` / `active_swap_growth_bytes` / `active_model`.
 - `GpuLock(path)`: cross-process exclusive lock with `fcntl.flock`, context manager,
   `try_acquire(timeout)`; writes owner pid + label into the file.
 

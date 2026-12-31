@@ -40,6 +40,46 @@ final class Magi2Tests: XCTestCase {
         XCTAssertFalse(body.contains("vae_tile"))
     }
 
+    /// Full MAGI-2 (local-only Beta): editable frames and duration, no fixed length, no sound guidance field,
+    /// no memory step, and a default draft that still carries tiled decode (ignored by the adapter).
+    func testFullOptionsEditableFrames() throws {
+        let json = #"""
+        {"model":"magi2-mxfp4","kind":"video","editable":true,"audio":true,"memory_step":false,
+         "defaults":{"width":640,"height":352,"frames":65,"fps":12.5,"steps":16,"guidance":1.0,
+                     "resident_layers":0,"dense_bits":8,"decoder":"turbo","moe_token_chunk":4096,"mhc_token_chunk":4096},
+         "mac_defaults":{"width":640,"height":352,"frames":65,"fps":12.5,"steps":16,"guidance":1.0},
+         "user_defaults":{},
+         "sizes":[{"width":640,"height":352,"label":"640x352 (360p 16:9, default, fastest)"}],
+         "limits":{"min_side":128,"max_side":1472,"size_multiple":16,"frames_min":5,"frames_max":185,
+                   "frames_rule":"4n+1","steps_min":1,"steps_max":100,"guidance_min":1.0,"guidance_max":1.0,
+                   "max_area":0}}
+        """#
+        let o = try JSONDecoder().decode(RequestOptions.self, from: Data(json.utf8))
+        XCTAssertTrue(o.audio)
+        XCTAssertFalse(o.memoryStep)
+        XCTAssertNil(o.fixedFrames)
+        XCTAssertNil(o.clipSeconds)
+        XCTAssertEqual(o.defaults.width, 640)
+        XCTAssertEqual(o.defaults.height, 352)
+        XCTAssertEqual(o.defaults.frames, 65)
+        XCTAssertEqual(o.defaults.fps, 12.5)
+        XCTAssertEqual(o.defaults.steps, 16)
+        XCTAssertEqual(o.defaults.guidance, 1)
+        XCTAssertNil(o.defaults.audioGuidance)
+
+        var d = RequestDraft(o.defaults, options: o)
+        XCTAssertNil(d.problem)
+        XCTAssertEqual(d.duration, "5.12")
+        XCTAssertEqual(d.values.frames, 65)
+        XCTAssertEqual(d.values.vaeTile, true)
+        XCTAssertEqual(d.values.summary,
+                       "640x352 · 65 frames · 16 steps · guidance 1 · tiled decode on")
+        d.frames = "129"
+        XCTAssertEqual(d.values.frames, 129)
+        d.syncDuration()
+        XCTAssertEqual(d.duration, "10.24")
+    }
+
     func testWanOptionsUnchanged() throws {
         let o = try JSONDecoder().decode(RequestOptions.self, from: Data(#"{"model":"wan","editable":true,"defaults":{"frames":25}}"#.utf8))
         XCTAssertNil(o.fixedFrames)

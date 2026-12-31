@@ -1,8 +1,8 @@
 # Third-party notices
 
 Shuttrr's own code is MIT licensed (see `LICENSE`). This file lists what ships inside this repository or the
-Shuttrr app, and what the installer fetches on the user's Mac. Apart from the vendored mlx-video and mflux code below,
-nothing from these projects is modified.
+Shuttrr app, and what the installer fetches on the user's Mac. Apart from the vendored model code listed below
+(each with its notice and patch list next to the files), nothing from these projects is modified.
 
 ## Bundled in this repository and in Shuttrr.app
 
@@ -23,6 +23,7 @@ nothing from these projects is modified.
 | [mlx-lm](https://github.com/ml-explore/mlx-lm) Gemma-4 model code (vendored subset) | `shutter/families/ltx25/vendor/mlx_lm/` | MIT, Copyright © Apple Inc. (`LICENSE` next to the files) |
 | [mlx-arsenal](https://github.com/dgrauet/mlx-arsenal) 0.20.0 diffusion primitives (vendored subset) | `shutter/families/ltx25/vendor/mlx_arsenal/` | Apache-2.0 (`LICENSE` next to the files) |
 | [Ideogram 4.6](https://github.com/ideogram-oss/ideogram4.6) reference inference code (vendored) | `shutter/families/ideogram/vendor/` | Apache-2.0 (`IDEOGRAM4-LICENSE.md` next to the files) |
+| [AbusedCookies/MAGI-2-MLX-mxfp4](https://huggingface.co/AbusedCookies/MAGI-2-MLX-mxfp4) pure-MLX MAGI-2 engine (vendored, patched; revision `0e241045d022488b2a9d4de71c6aecd1c95398bd`) | `shutter/families/magi2full/engine/` | MAGI Model Community License Agreement v1.0 (`LICENSE` and `NOTICE` next to the files; per-file Shuttrr patches in `shutter/families/magi2full/NOTICE.md`) |
 | Shuttrr Ideogram 4.6 MLX port and 8-bit converter | `shutter/families/ideogram4mlx/` | MIT (Shuttrr's own code; the model weights are not bundled, see `NOTICE.md` and "Model weights" below) |
 
 The Wan model code in `shutter/families/wan/model/` was adapted for Shuttrr (bounded-memory VAE decode, loader
@@ -113,3 +114,29 @@ https://huggingface.co/colinb83/MAGI-2-preview-NVFP4 (Apache License 2.0, a quan
 its MoE experts are NVFP4, everything else bf16) together with the Wan2.2 VAE (Apache-2.0, Wan-AI / Alibaba, see
 `docs/WAN.md`) and the Stable Audio Open 1.0 (Stability AI Community License, https://huggingface.co/stabilityai/stable-audio-open-1.0). Check those terms
 before commercial use.
+
+MAGI-2 (full) (Sand AI, [MAGI Model Community License Agreement v1.0](https://huggingface.co/AbusedCookies/MAGI-2-MLX-mxfp4))
+is **not** downloaded, packaged or redistributed by Shuttrr: it is local-only (`magi2-mxfp4` in the catalog with
+`local_only`, `coming_soon`, about 305 GB, 64 GB minimum memory) and the person assembles the folder
+`~/.shutter/models/MAGI-2-MLX-mxfp4` and accepts the licence themselves. The bundled engine code under
+`shutter/families/magi2full/engine/` is vendored from AbusedCookies/MAGI-2-MLX-mxfp4 revision
+`0e241045d022488b2a9d4de71c6aecd1c95398bd` under the same licence, with the upstream `LICENSE` and `NOTICE` kept in
+`engine/` and the per-file Shuttrr patch list in `shutter/families/magi2full/NOTICE.md`. Key terms:
+
+- **Non-commercial use is free** (personal learning and creative activities, non-profit teaching, academic research
+  and non-profit open-source research). There is **no revenue threshold**: any commercial use, including hosted or
+  API services, commercial deployment/operation/maintenance for third parties, and use by or for a for-profit
+  organisation, needs a separate written licence from Sand AI (opensource@sand.ai). The full definition of
+  Commercial Use is in `engine/LICENSE`.
+- **No training or distilling:** do not use the model, code or outputs to train, improve or distill another model.
+- **Keep notices** (`LICENSE` and `NOTICE`) with copies of the model or Derivative Models, including quantised
+  repacks, format conversions and LoRAs. AbusedCookies' MLX engine and mxfp4 quantisation are an unofficial
+  derivative and are not made or endorsed by Sand AI.
+- **Companions** in the local folder keep their own terms: Qwen3.5-27B 4-bit (`mlx-community/Qwen3.5-27B-4bit`,
+  Alibaba Cloud, Apache-2.0) and Wan2.2 VAE (`Wan-AI/Wan2.2-TI2V-5B`, Alibaba Wan Team, Apache-2.0) are Apache-2.0;
+  Sand AI's TurboVAED is under the MAGI licence; EAR-VAE (`earlab/EAR_VAE`) is Apache-2.0 per the model's
+  `NOTICE`. Community DMD2 LoRAs (for example `Alissonerdx/MAGI-2-ComfyUI`) are Derivative Models under the MAGI
+  licence, so check before distributing them; Shuttrr never bundles them and they are only loaded when a request
+  asks for a LoRA.
+- Upstream reference code (`SandAI-org/MAGI-2`, `companions/upstream/`) is not vendored in this repository; the
+  local model folder carries it and the adapter adds it to `sys.path` at run time.

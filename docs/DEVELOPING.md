@@ -33,7 +33,10 @@ them to `models` in `~/.shutter/config.json`:
    port 8000, big `omlx|splash|strata` processes) holds a model, and no other render
    (`busy_process_pattern`) runs. Otherwise the job waits in `waiting_memory` with the
    reason. During a run, swap growth over `swap_growth_mb` or critical pressure stops the job
-   ("stopped to protect the Mac") and unloads every model.
+   ("stopped to protect the Mac") and unloads every model. The Python engine's watchdog is
+   model-aware: `model_swap_growth_mb` gives a model its own soft allowance (default
+   `magi2-mxfp4`: 24 GiB, hard stop at 3x) while other models keep the global 256 MB soft /
+   768 MB hard rule.
 3. **Hands off other apps.** Shuttrr only reads from oMLX (GET requests); it never unloads
    or changes anything in oMLX, Splash or Strata.
 4. Models stay loaded for `idle_unload_s` (900 s) after the last job; 0 unloads at once.

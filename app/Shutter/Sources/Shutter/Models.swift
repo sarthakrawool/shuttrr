@@ -380,7 +380,7 @@ struct ModelInfo: Decodable, Identifiable, Hashable, Sendable {
     /// While a request runs on this model: the memory step it uses and whether most of it streams from the SSD.
     var inUseRung: String = ""
     var inUseResidency: String = ""
-    /// A video model whose clips carry sound (MAGI-2).
+    /// A video model whose clips carry sound (MAGI-2 preview and full).
     var audio: Bool = false
 
     struct InUse: Decodable {
@@ -1052,7 +1052,8 @@ struct RequestValues: Codable, Equatable, Sendable {
     var shift: Double?
     var fps: Double?
     var vaeTile: Bool?
-    /// Guidance of the sound track (MAGI-2: video with sound); nil for models without one.
+    /// Guidance of the sound track (MAGI-2 preview: video with sound); nil for models without one or without a
+    /// sound guidance field (full MAGI-2 has none).
     var audioGuidance: Double?
 
     enum CodingKeys: String, CodingKey {
@@ -1270,13 +1271,15 @@ struct RequestOptions: Decodable, Equatable, Sendable {
     /// request sends no loras and the model's default_loras apply; off = the request sends an empty loras list.
     var realismLora: Bool = false
     var realismLoraDefault: Bool = false
-    /// The clips carry a sound track (MAGI-2).
+    /// The clips carry a sound track (MAGI-2 preview and full).
     var audio: Bool = false
-    /// The model always makes this many frames (MAGI-2: 125, a 10 s clip): no frames or duration field.
+    /// The model always makes this many frames (MAGI-2 preview: 125, a 10 s clip): no frames or duration field.
+    /// Nil for full MAGI-2, whose frames are editable.
     var fixedFrames: Int?
     /// Length of every clip when frames are fixed, in seconds.
     var clipSeconds: Double?
-    /// False when the Fast / Low memory step does not apply (MAGI-2 always streams its layers from the SSD).
+    /// False when the Fast / Low memory step does not apply (both MAGI-2 models always stream their layers from
+    /// the SSD).
     var memoryStep: Bool = true
     var editable: Bool = false
     var defaults = RequestValues()

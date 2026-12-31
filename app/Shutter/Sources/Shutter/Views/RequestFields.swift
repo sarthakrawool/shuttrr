@@ -13,9 +13,10 @@ struct RequestDraft: Equatable {
     var fps: Double = 0
     /// An image model: no frames, duration, shift or tiled decode.
     var image = false
-    /// Sound guidance (MAGI-2); empty for models without a sound track.
+    /// Sound guidance (MAGI-2 preview only); empty for models without a sound track or a sound guidance field.
     var audioGuidance = ""
-    /// The model always makes this many frames (MAGI-2): no frames, duration or tiled decode fields.
+    /// The model always makes this many frames (MAGI-2 preview): no frames, duration or tiled decode fields.
+    /// Full MAGI-2 leaves this nil and shows the regular editable fields.
     var fixedFrames: Int?
 
     init() {}
@@ -189,8 +190,8 @@ struct RequestValueFields: View {
     private static let shown: Set<String> = ["width", "height", "size", "frames", "duration", "steps",
                                              "guidance", "shift", "vae_tile", "audio_guidance"]
 
-    /// A model that always makes clips of one length (MAGI-2, 10 s with sound): the length is shown, not asked;
-    /// the sound's own guidance sits next to the picture's.
+    /// A model that always makes clips of one length (MAGI-2 preview, 10 s with sound): the length is shown, not
+    /// asked; the sound's own guidance sits next to the picture's.
     @ViewBuilder
     private func fixedLengthFields(frames: Int) -> some View {
         row(issues: ["frames", "steps"]) {

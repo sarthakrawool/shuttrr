@@ -75,7 +75,8 @@ struct NewJobSheet: View {
 
     private var editable: Bool { options?.editable == true }
     private var showsMemoryStep: Bool { options != nil && options?.memoryStep != false && store.settings != nil }
-    /// A text-to-video model that makes its own sound (MAGI-2): no image or audio input.
+    /// A text-to-video model that makes its own sound (MAGI-2 preview and full): no image or audio path field in
+    /// the sheet. (The API still accepts a first frame and references for full MAGI-2 through other clients.)
     private var isVideoWithSound: Bool { options?.audio == true && !isImage && !isVoice }
     /// Every form has an Advanced section now: the main form keeps only what most requests need, and seed,
     /// priority, negative prompt, texture, portrait detail, LoRA, upscale, memory step and the video upscaler's
@@ -148,6 +149,7 @@ struct NewJobSheet: View {
                 }
 
                 if isVideoWithSound {
+                    // Preview carries clip_seconds (10 s); full MAGI-2 has no fixed length so this is the generic line.
                     HStack(spacing: Theme.Space.s2) {
                         Image(systemName: "speaker.wave.2.fill").foregroundStyle(Theme.Palette.violet)
                         Text(options?.clipSeconds.map { "Makes a \(RequestValues.text($0)) second clip with sound." }
@@ -1142,6 +1144,7 @@ struct NewJobSheet: View {
             req.guidance = v.guidance
             if let shift = v.shift { params["shift"] = .number(shift) }
             if let ag = v.audioGuidance { params["audio_guidance"] = .number(ag) }
+            // Full MAGI-2 shows the toggle too, but its adapter ignores vae_tile (there is no tiled decode there).
             if draft.fixedFrames == nil { params["vae_tile"] = .bool(draft.vaeTile) }
         }
         if isVideoWithSound {

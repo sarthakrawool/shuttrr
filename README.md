@@ -36,7 +36,8 @@ and the video that comes out is **identical, bit for bit**. It costs about 5% mo
   Fast mode picks a lower memory step that does fit and says so. While it runs, MLX is capped at what was free,
   and a watchdog checks memory every second: at the first sign of trouble (critical memory pressure, or swap
   growing by 256 MB) it frees caches; if swap keeps growing it stops the request (at once once swap has grown by
-  768 MB), frees the memory and tells you:
+  768 MB), frees the memory and tells you. Full MAGI-2 (`magi2-mxfp4`) streams its experts from the SSD and gets
+  a 24 GiB swap allowance instead (3x hard stop), while every other model keeps 256 MB / 768 MB:
   "Stopped to protect your Mac: it was running out of memory. Close other apps or pick a smaller size."
 - **One app, no Terminal.** Download the app, open it, pick a model. It installs its own engine and
   downloads the weights for you.
@@ -204,6 +205,7 @@ turn it on, and it matches the full decode at 46.6 dB.
 | [Ideogram 4.6, 8-bit MLX](https://huggingface.co/SarthakRawool/Ideogram-4.6-MLX-8bit) (Ideogram Non-Commercial Model Agreement: non-commercial; commercial only under US$1M combined annual revenue, no API/hosting without a separate agreement) | pictures from text, and reference edits (1–8 pictures) | 25.2 GB (23.44 GiB), from Hugging Face; local build folder in `~/.shutter/config.json` | supported, 704x1280 with references in 55.34 s using 18.418 GiB MLX peak; all memory steps byte-identical at 1536x992; see [docs/IDEOGRAM4MLX.md](docs/IDEOGRAM4MLX.md) |
 | LTX-2.5, 8-bit (Lightricks, LTX-2.x Community License) | 4-second video with sound, from text or a first frame | **local only, no download package**: put a build in `~/.shutter/models/LTX-2.5-MLX-8bit` and it is picked up | supported, 704x448 in 40 s using 22.3 GB on a 64 GB M5 Max; 32 GB minimum; see `docs/LTX25.md` |
 | MiniMax H3 Singularity V2 Ref2VA, converted 8-bit (MiniMax licence) | video with joint audio, dense four steps | **local only, no download package**: an installed converted build in `~/.shutter/models/MiniMax-H3-Singularity-V2-Ref2VA-MLX-8bit` | supported, 320x320x22 frames in 24.3 s using 22.2 GB on a 64 GB M5 Max; see `docs/SINGULARITY-V2.md` |
+| [MAGI-2 (full), mxfp4 SSD streaming](docs/MAGI2FULL.md) (Beta; Sand AI MAGI Model Community License v1.0: **non-commercial**; commercial use needs a written licence from Sand AI) | video with sound, from text or a first frame | **local only, no download package**: put a build in `~/.shutter/models/MAGI-2-MLX-mxfp4` | Beta; 64 GB minimum, about 305 GB on disk; measured 640x352 5 s 6-step DMD2 run in 1592 s (MLX 40.8 GiB) and 1280x720 5 s 6-step in 2124 s on a 64 GB M5 Max; see [docs/MAGI2FULL.md](docs/MAGI2FULL.md) |
 | Wan 2.1 family (other 2.1 checkpoints and fine-tunes) | text to video | your own checkpoint, converted to 8-bit low-memory with `shutter convert` | early support |
 
 Shuttrr accepts Wan 2.1 checkpoints in the official, diffusers and ComfyUI layouts, bare fine-tune files, and
@@ -270,7 +272,8 @@ Press **Copy Diagnostics** on the app's Server tab and paste it into a
 [Install guide](docs/INSTALL.md) · [API](docs/API.md) · [Agents](docs/AGENTS.md) · [Modes](docs/MODES.md) ·
 [Integrations](docs/INTEGRATIONS.md) · [Architecture](docs/ARCHITECTURE.md) · [Developing](docs/DEVELOPING.md) ·
 [LTX-2.5](docs/LTX25.md) · [Singularity V2 Ref2VA](docs/SINGULARITY-V2.md) ·
-[Qwen-Image-2.1](docs/QWENIMAGE21.md) · [Ideogram 4.6 MLX](docs/IDEOGRAM4MLX.md)
+[Qwen-Image-2.1](docs/QWENIMAGE21.md) · [Ideogram 4.6 MLX](docs/IDEOGRAM4MLX.md) ·
+[MAGI-2 full](docs/MAGI2FULL.md)
 
 ## License
 

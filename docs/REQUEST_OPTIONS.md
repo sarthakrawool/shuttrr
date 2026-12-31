@@ -112,3 +112,48 @@ duration and tiled decode fields, and leaves out the memory step (the model alwa
   `"models": {"magi2-preview": {"adapter": "magi2", "dir": "~/.shutter/models/MAGI-2-preview-Shuttrr"}}`.
 - `GET /v1/models` rows carry `"audio": true` for it (the Models page says "Video + sound"); a finished job's result has
   `"audio": true`, and the Requests list plays the clip with its sound in a popover.
+
+## MAGI-2 full (video with sound)
+
+`magi2full` models (the local-only full 482B MAGI-2, Beta) make clips at 12.5 fps (or 25 fps via `params.fps`) with a
+44.1 kHz stereo track in the same mp4. Unlike the preview, frames are editable and there is no fixed length; there is
+still no memory step (the model always streams its MoE experts from the SSD):
+
+```json
+{"kind": "video", "editable": true, "audio": true, "memory_step": false,
+ "defaults": {"width": 640, "height": 352, "frames": 65, "fps": 12.5, "steps": 16, "guidance": 1.0,
+              "resident_layers": 0, "dense_bits": 8, "decoder": "turbo",
+              "moe_token_chunk": 4096, "mhc_token_chunk": 4096},
+ "mac_defaults": {"width": 640, "height": 352, "frames": 65, "fps": 12.5, "steps": 16, "guidance": 1.0},
+ "user_defaults": {},
+ "sizes": [640x352 (360p 16:9, default), 352x640, 576x432, 432x576, 480x480, 768x320, 896x512, 512x896,
+           1280x720 (720p, too big for 64 GB), 720x1280 (720p, too big for 64 GB)],
+ "limits": {"min_side": 128, "max_side": 1472, "size_multiple": 16, "frames_min": 5, "frames_max": 185,
+            "frames_rule": "4n+1", "steps_min": 1, "steps_max": 100, "guidance_min": 1.0, "guidance_max": 1.0}}
+```
+
+- Editable and validated: `width` / `height` (multiples of 16, 128 to 1472), `frames` (4n+1 at 12.5 fps, 5 to 185;
+  65 = 5.2 s at 12.5 fps, the default 5 s clip), and `steps` (1 to 100). `guidance` is pinned to 1.0: full MAGI-2
+  runs without CFG, so the estimate warns that negative prompts and guidance are not used.
+- `defaults` also carries the machine-dependent starting values for the optional per-request params
+  `resident_layers` (`0` on a 64 GB Mac), `dense_bits` (`8`), `decoder` (`"turbo"`) and
+  `moe_token_chunk` / `mhc_token_chunk` (`4096` / `4096` on 64 GB; 8192/8192 and 16384/8192 on larger Macs).
+  `frames`, `duration`, `fps`, `resident_layers`, `dense_bits`, `decoder`, chunks and LoRA are request fields/params,
+  not saved defaults. There is no `fixed_frames` or `clip_seconds` key (so the app shows the regular frames and
+  duration fields), `memory_step` is false, and `audio` is true.
+- Saved defaults keep only `width`, `height`, `frames` and `steps` (`MAGI2FULL_FIELDS`); PUT/DELETE defaults round-trip
+  through `options.user_keys` like Wan. Other values in a PUT body are dropped.
+- `vae_tile` is not in the defaults and is ignored by the adapter (there is no tiled decode).
+- A job sends `width`, `height`, `frames` (or `duration_s`), `steps` and `seed`; `fps` (12.5 or 25), `resolution` /
+  `aspect_ratio` size keys (`360p` / `540p` / `720p` x `16:9` / `9:16` / `4:3` / `3:4` / `1:1` / `21:9`), `seconds`,
+  `resident_layers`, `dense_bits`, `decoder` (`turbo` / `wan`), `moe_token_chunk`, `mhc_token_chunk`,
+  `use_nocache_io` / `allow_os_cache`, `lora` / `lora_strength` and `references` go in `params`. LoRA is opt-in only
+  (never loaded by default); the WIP DMD2 LoRAs are optional. See [MAGI2FULL.md](MAGI2FULL.md).
+- The estimate (`POST /v1/models/{id}/estimate` uses only `width`, `height`, `frames`, `steps`) uses
+  `shutter.families.magi2full.estimate_breakdown` with this Mac's default dense bits, resident layers and chunks, and
+  always says "(estimate)": it is scaled from the 37 GB dense weights, 36 streamed mxfp4 layers and a 3.11 GB/s SSD
+  streaming rate, not measured per request. Its `fit` compares the peak against the safe budget (total minus macOS
+  baseline and 4 GB for apps) and warns about no-CFG and tight memory. Configurations over the safe budget are
+  rejected by the adapter before loading anything.
+- Licence: MAGI Model Community License Agreement v1.0, non-commercial; see [MAGI2FULL.md](MAGI2FULL.md) and
+  `THIRD_PARTY_NOTICES.md`.

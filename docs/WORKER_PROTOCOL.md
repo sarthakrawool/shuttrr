@@ -26,7 +26,13 @@ watchdog can stop a job the instant swap starts to grow.
   mkdir dir locks. Otherwise the job is `waiting_memory` with a plain-language reason.
 - Watchdog while a job runs (every 2 s): if swap grew more than `swap_growth_mb` since
   the job started, or pressure is critical: SIGKILL the worker's process group, fail the
-  job with "stopped to protect the Mac: <reason>", release locks.
+  job with "stopped to protect the Mac: <reason>", release locks. `shutterd` uses the
+  global `swap_growth_mb` (256 MB default). The Python engine (`shutter serve`) uses the same
+  rule with a model-aware allowance: `model_swap_growth_mb` maps a model id to its own soft
+  threshold (default `{"magi2-mxfp4": 24576.0}` MB, 3x hard stop) while every other model
+  keeps the global value; `MemoryGuard.begin_run(model)` selects it and the Python worker
+  passes the same map when it builds its guard. `shutterd` has not been updated for the
+  per-model map yet.
 - Cancel: send `cancel`; if the worker has not answered within `cancel_grace_s` (30 s),
   kill it.
 - Idle: `idle_unload_s` after the last job, stop the worker (`shutdown`, then kill after
