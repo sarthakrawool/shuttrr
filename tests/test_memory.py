@@ -436,6 +436,71 @@ def test_snapshot():
     assert snap["sample"]["total"] == 64 * GB
 
 
+def test_config_model_swap_growth_defaults_and_override():
+    from shutter.core.config import Config
+    cfg = Config()
+    assert cfg.swap_growth_mb == 256.0
+    assert cfg.swap_growth_bytes == 256 * MiB
+    assert cfg.swap_growth_bytes_for("magi2-mxfp4") == 24 * GB
+    assert cfg.swap_growth_bytes_for("z-image-turbo") == 256 * MiB
+    assert cfg.swap_growth_bytes_for(None) == 256 * MiB
+    # the global setting still applies to every other model, and the legacy value conversion still works
+    cfg.swap_growth_mb = 1024.0
+    assert cfg.swap_growth_bytes == 256 * MiB
+    assert cfg.swap_growth_bytes_for("other") == 256 * MiB
+    assert cfg.swap_growth_bytes_for("magi2-mxfp4") == 24 * GB
+    # a per-model override in config.json wins; non-positive and junk entries fall back to the global value
+    cfg2 = Config(model_swap_growth_mb={"magi2-mxfp4": 4096, "other": 512, "zero": 0, "junk": "x"})
+    assert cfg2.model_swap_growth_bytes == {"magi2-mxfp4": 4096 * MiB, "other": 512 * MiB}
+    assert cfg2.swap_growth_bytes_for("magi2-mxfp4") == 4096 * MiB
+    assert cfg2.swap_growth_bytes_for("other") == 512 * MiB
+    assert cfg2.swap_growth_bytes_for("zero") == 256 * MiB
+    assert cfg2.swap_growth_bytes_for("junk") == 256 * MiB
+
+
+def test_guard_model_aware_swap_allowance():
+    p = FakeProbe(swap_used=0)
+    g = MemoryGuard(p, swap_growth_bytes=256 * MiB, model_swap_growth_bytes={"magi2-mxfp4": 24 * GB},
+                    grace_s=10)
+    assert g.swap_growth_for("magi2-mxfp4") == 24 * GB
+    assert g.swap_growth_for("other") == 256 * MiB
+    # unlisted model: unchanged 256 MB soft / 768 MB hard
+    g.begin_run("other")
+    assert g.active_model == "other" and g.active_swap_growth_bytes == 256 * MiB
+    p.set(swap_used=300 * MiB)
+    assert g.watch_step(now=0)[0] == m.ACTION_RELIEVE
+    p.set(swap_used=801 * MiB)
+    assert g.watch_step(now=1)[0] == m.ACTION_STOP
+    g.end_run()
+    assert g.active_model is None and g.active_swap_growth_bytes == 256 * MiB
+    # magi2-mxfp4: 24 GiB soft allowance, so 3 GiB of swap growth is not trouble
+    p.set(swap_used=0)
+    g.begin_run("magi2-mxfp4")
+    assert g.active_model == "magi2-mxfp4" and g.active_swap_growth_bytes == 24 * GB
+    assert g.watchdog.swap_soft_bytes == 24 * GB and g.watchdog.swap_hard_bytes == 72 * GB
+    snap = g.snapshot()
+    assert snap["swap_growth_bytes"] == 256 * MiB
+    assert snap["model_swap_growth_bytes"] == {"magi2-mxfp4": 24 * GB}
+    assert snap["active_swap_growth_bytes"] == 24 * GB and snap["active_model"] == "magi2-mxfp4"
+    p.set(swap_used=3 * GB)
+    assert g.watch_step(now=0)[0] is None
+    p.set(swap_used=24 * GB + MiB)
+    assert g.watch_step(now=2)[0] == m.ACTION_RELIEVE
+    g.end_run()
+    assert g.active_model is None and g.active_swap_growth_bytes == 256 * MiB
+    # no model passed: global behavior
+    g.begin_run()
+    assert g.active_swap_growth_bytes == 256 * MiB
+    g.end_run()
+    # the hard limit for magi2 is 3x its allowance and stops at once
+    p.set(swap_used=0)
+    g.begin_run("magi2-mxfp4")
+    p.set(swap_used=72 * GB + MiB)
+    a, why = g.watch_step(now=0)
+    assert a == m.ACTION_STOP and "limit 72.0 GB" in why
+    g.end_run()
+
+
 # ---------------------------------------------------------------- OmlxService
 
 class FakeFetch:

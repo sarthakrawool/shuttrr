@@ -57,6 +57,13 @@ def _machine_total() -> int:
 LEGACY_SWAP_GROWTH_MB = 1024.0
 SWAP_GROWTH_DEFAULT_MB = 256.0
 
+#: Per-model swap-growth allowances (MB), overriding swap_growth_mb while that model runs. Full MAGI-2 streams
+#: its ~300 GB weights from the SSD, and macOS legitimately swaps part of its working set while it runs (measured
+#: peaks 10.9-20.9 GiB); the 24 GiB allowance lets it finish where the 256 MB global value stopped a 480p clip at
+#: 1.2 GB. The watchdog still relieves at the allowance, stops 3x past it, and stops on sustained critical pressure.
+#: Every other model keeps the global swap_growth_mb (model-aware guard).
+DEFAULT_MODEL_SWAP_GROWTH_MB = {"magi2-mxfp4": 24 * 1024.0}
+
 # Fields whose default is derived from `home` (stored as "" = derive).
 _DERIVED = {
     "db_path": "jobs.db",
@@ -96,6 +103,10 @@ class Config:
     # so a request that pushes the Mac into swap is stopped at 768 MB; before it was 1 GB / 2 GB and a run that grew
     # swap by 1.1 GB was let through).
     swap_growth_mb: float = 256.0
+    # {model id: MB}: per-model override of swap_growth_mb for models that legitimately use swap (magi2-mxfp4).
+    # Unlisted models keep swap_growth_mb. Set a model to a number in config.json to change it.
+    model_swap_growth_mb: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_MODEL_SWAP_GROWTH_MB))
     max_fraction: Optional[float] = None
     memory_poll_s: float = 15.0
     idle_unload_s: float = 900.0
@@ -159,6 +170,26 @@ class Config:
         if mb == LEGACY_SWAP_GROWTH_MB:  # the old default, saved by 0.2.3 - 0.2.14
             mb = SWAP_GROWTH_DEFAULT_MB
         return int(mb * 1024**2)
+
+    @property
+    def model_swap_growth_bytes(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for model, mb in (self.model_swap_growth_mb or {}).items():
+            try:
+                value = float(mb) * 1024**2
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                out[str(model)] = int(value)
+        return out
+
+    def swap_growth_bytes_for(self, model: Optional[str]) -> int:
+        """Swap-growth allowance for a model: its per-model override if set, else the global swap_growth_mb."""
+        if model:
+            value = self.model_swap_growth_bytes.get(str(model))
+            if value:
+                return value
+        return self.swap_growth_bytes
 
     @property
     def cache_max_bytes(self) -> int:

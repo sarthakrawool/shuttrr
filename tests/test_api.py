@@ -162,6 +162,8 @@ def test_no_reserve_by_default(tmp_path):
     s = TestClient(create_app(eng)).get("/v1/system").json()
     assert s["guard"]["headroom_bytes"] == 0 and s["guard"]["headroom_auto"] is True
     assert s["guard"]["swap_growth_bytes"] == 256 * 1024**2      # 0.3.0: stops at 768 MB of swap growth
+    assert s["guard"]["model_swap_growth_bytes"] == {"magi2-mxfp4": 24 * 1024**3}
+    assert s["guard"]["active_swap_growth_bytes"] == 256 * 1024**2 and s["guard"]["active_model"] is None
     assert eng.guard.check(4 * GB, "a 4 GB job").ok
     assert not eng.guard.check(int(4.1 * GB), "a 4.1 GB job").ok
     # an explicit number still wins

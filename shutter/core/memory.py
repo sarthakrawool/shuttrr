@@ -833,6 +833,9 @@ class MemoryGuard:
        There is no fixed reserve: `headroom_bytes` is 0 unless the user sets `headroom_gb` themselves.
 
     While a request runs, a `Watchdog` (watch_step) decides when to free caches and when to stop.
+    The watchdog's swap-growth allowance is model-aware: `model_swap_growth_bytes` maps a model id to its own
+    soft threshold (e.g. full MAGI-2, which legitimately swaps while streaming); every other model and any
+    run without a model uses `swap_growth_bytes`.
     """
 
     def __init__(
@@ -845,6 +848,7 @@ class MemoryGuard:
         grace_s: float = 10.0,
         protected_refuse: bool = False,
         protected_margin_bytes: int = 2 * GiB,
+        model_swap_growth_bytes: Optional[dict[str, int]] = None,
     ):
         self.probe = probe
         self.protected = list(protected)
@@ -852,6 +856,11 @@ class MemoryGuard:
         self.protected_margin_bytes = int(protected_margin_bytes)
         self.headroom_bytes = int(headroom_bytes)
         self.swap_growth_bytes = int(swap_growth_bytes)
+        self.model_swap_growth_bytes = {
+            str(k): int(v) for k, v in (model_swap_growth_bytes or {}).items() if int(v) > 0
+        }
+        self.active_model: Optional[str] = None
+        self.active_swap_growth_bytes = self.swap_growth_bytes
         self.max_fraction = max_fraction
         self.grace_s = float(grace_s)
         # Test hook only (proves the watchdog on a real Mac): admit any request whatever its estimate.
@@ -936,17 +945,29 @@ class MemoryGuard:
             raise MemoryRefused(d.reason)
         return d
 
-    def begin_run(self) -> MemorySample:
+    def swap_growth_for(self, model: Optional[str] = None) -> int:
+        """The swap-growth soft allowance for `model` (its override when configured, else the global value)."""
+        if model:
+            value = self.model_swap_growth_bytes.get(str(model))
+            if value:
+                return value
+        return self.swap_growth_bytes
+
+    def begin_run(self, model: Optional[str] = None) -> MemorySample:
         s = self._sample()
         self.swap_baseline = s.swap_used
         self.run_started_at = time.time()
-        self.watchdog = Watchdog(self.swap_growth_bytes, grace_s=self.grace_s)
+        self.active_model = str(model) if model else None
+        self.active_swap_growth_bytes = self.swap_growth_for(model)
+        self.watchdog = Watchdog(self.active_swap_growth_bytes, grace_s=self.grace_s)
         self.watchdog.start(s)
         return s
 
     def end_run(self) -> None:
         self.swap_baseline = None
         self.run_started_at = None
+        self.active_model = None
+        self.active_swap_growth_bytes = self.swap_growth_bytes
 
     def watch_step(self, now: Optional[float] = None,
                    own_bytes: Optional[int] = None) -> tuple[Optional[str], str]:
@@ -985,6 +1006,9 @@ class MemoryGuard:
             "sample": s.to_dict(),
             "headroom_bytes": self.headroom_bytes,
             "swap_growth_bytes": self.swap_growth_bytes,
+            "model_swap_growth_bytes": dict(self.model_swap_growth_bytes),
+            "active_swap_growth_bytes": self.active_swap_growth_bytes,
+            "active_model": self.active_model,
             "max_fraction": self.max_fraction,
             "swap_baseline": self.swap_baseline,
             "run_started_at": self.run_started_at,

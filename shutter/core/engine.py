@@ -427,6 +427,7 @@ class Engine:
         self.guard = MemoryGuard(self.probe, protected=list(protected),
                                  headroom_bytes=headroom,
                                  swap_growth_bytes=self.config.swap_growth_bytes,
+                                 model_swap_growth_bytes=self.config.model_swap_growth_bytes,
                                  max_fraction=self.config.max_fraction,
                                  protected_refuse=bool(getattr(self.config, 'protected_refuse', False)),
                                  protected_margin_bytes=self.config.protected_margin_bytes)
@@ -1272,6 +1273,9 @@ class Engine:
                 "headroom_bytes": self.guard.headroom_bytes,
                 "headroom_auto": self.headroom_auto,
                 "swap_growth_bytes": self.guard.swap_growth_bytes,
+                "model_swap_growth_bytes": dict(self.guard.model_swap_growth_bytes),
+                "active_swap_growth_bytes": self.guard.active_swap_growth_bytes,
+                "active_model": self.guard.active_model,
                 "protected": [{"name": p["name"], "busy": p["busy"], "running": p.get("running")} for p in snap["protected"]],
             },
             "pool": {
@@ -1730,7 +1734,7 @@ class Engine:
                     f"Shuttrr cannot write the output file to {req.output}: the folder {parent} cannot be made "
                     f"({why}). Choose a path inside your home folder, or one the engine may write to.") from e
 
-        base = self.guard.begin_run()
+        base = self.guard.begin_run(req.model)
         peak = {"used": base.used, "swap": base.swap_used, "avail_min": base.available,
                 "base_used": base.used, "own": 0}
         self._publish("job.started", job, estimate_peak=int(est.peak), model=req.model)
@@ -2009,6 +2013,7 @@ class Engine:
         result["estimate_peak_bytes"] = int(est.peak)
         result["watchdog"] = {"events": wd["events"], "max_pressure": self.guard.watchdog.max_pressure,
                               "swap_growth_max_bytes": int(self.guard.watchdog.max_swap_growth),
+                              "swap_growth_bytes": int(self.guard.watchdog.swap_soft_bytes),
                               "mlx_cap_bytes": int(cap_bytes) if cap_bytes else None}
         if state_ == JobState.DONE and not loading:
             result.setdefault("output", req.output)

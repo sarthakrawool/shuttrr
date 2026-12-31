@@ -256,6 +256,35 @@ def test_swap_growth_aborts_and_releases_pool(tmp_path, engines, gated):
     assert eng.pool.keys() == []
     assert not eng.gpu_lock.held
     assert j.result["watchdog"]["events"][-1]["action"] == "stop"
+    assert j.result["watchdog"]["swap_growth_bytes"] == 256 * 1024**2
+
+
+def test_magi2_full_run_gets_the_model_swap_allowance(tmp_path, engines, gated):
+    probe = FakeProbe()
+    eng = make_engine(tmp_path, probe=probe, models={"magi2-mxfp4": {"adapter": "gated"}})
+    engines.append(eng)
+    seen = {}
+
+    def hook(job, step, ctx):
+        probe.set(swap_used=3 * GB)   # far past the global 768 MB hard limit, inside magi2's 24 GiB
+        if not seen:
+            seen["guard"] = eng.system()["guard"]
+    gated.step_hook = hook
+    job = JobRequest(model="magi2-mxfp4", params={"step_s": 0, "steps": 3})
+    j = eng.submit(job)
+    # let the watchdog see 3 GB of swap while the request is still at its first step
+    timeout = time.monotonic() + 5
+    while not seen and time.monotonic() < timeout:
+        assert eng.get(j.id).state not in (JobState.DONE, JobState.FAILED)
+        time.sleep(0.02)
+    gated.gate.set()
+    wait_until(lambda: eng.get(j.id).state == JobState.DONE)
+    done = eng.get(j.id)
+    assert done.result["watchdog"]["swap_growth_bytes"] == 24 * 1024**3
+    assert seen and seen["guard"]["active_swap_growth_bytes"] == 24 * 1024**3
+    assert seen["guard"]["active_model"] == "magi2-mxfp4"
+    assert seen["guard"]["swap_growth_bytes"] == 256 * 1024**2
+    assert eng.system()["guard"]["active_swap_growth_bytes"] == 256 * 1024**2
 
 
 def test_pressure_spike_relieves_and_the_job_finishes(tmp_path, engines, gated):

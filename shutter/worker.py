@@ -157,6 +157,7 @@ class Worker:
         self.guard = MemoryGuard(self.probe, protected=list(protected),
                                  headroom_bytes=self.config.headroom_bytes,
                                  swap_growth_bytes=self.config.swap_growth_bytes,
+                                 model_swap_growth_bytes=self.config.model_swap_growth_bytes,
                                  max_fraction=self.config.max_fraction,
                                  protected_refuse=bool(getattr(self.config, 'protected_refuse', False)),
                                  protected_margin_bytes=self.config.protected_margin_bytes)
