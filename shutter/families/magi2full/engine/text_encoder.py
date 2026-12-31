@@ -51,14 +51,17 @@ def _qwen_video_frames(path: str, processor) -> tuple[list[Image.Image], float]:
     visual = processor.video_processor
     max_frames = min(QWEN_MAX_VIDEO_FRAMES, visual.max_frames)
     fps = min(QWEN_VIDEO_FPS, (max_frames - 1) / seconds)
+    size = getattr(visual, "size", None)
+    min_pixels = _size_value(size, "shortest_edge") if size is not None else visual.min_pixels
+    max_pixels = _size_value(size, "longest_edge") if size is not None else visual.max_pixels
     height, width = smart_resize(
         num_frames=max(2, min(max_frames, math.ceil(seconds * fps))),
         height=height,
         width=width,
         temporal_factor=visual.temporal_patch_size,
         factor=visual.patch_size * visual.merge_size,
-        min_pixels=_size_value(visual.size, "shortest_edge"),
-        max_pixels=_size_value(visual.size, "longest_edge"),
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
     )
     command = [
         FFMPEG, "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1",
@@ -94,6 +97,9 @@ class JointTextEncoderMLX:
         from inference.pipeline.references import load_image
         from transformers.video_utils import VideoMetadata
 
+        images, videos = [], []
+        mlx_video = any(group.get("video_path") for group in groups) and not hasattr(processor.video_processor, "size")
+
         content: list[dict[str, Any]] = [{"type": "text", "text": RULES}]
         counts = {"image": 0, "video": 0, "audio": 0}
         metadata = []
@@ -104,9 +110,13 @@ class JointTextEncoderMLX:
             content.append({"type": "text", "text": f"ref_{ordinal} / {name}_{counts[kind]}: "})
             path = group[kind + "_path"]
             if kind == "image":
-                content.append({"type": "image", "image": load_image(path)})
+                image = load_image(path)
+                images.append(image)
+                content.append({"type": "image", "image": image})
             elif kind == "video":
                 frames, fps = _qwen_video_frames(path, processor)
+                if mlx_video:
+                    videos.append(np.stack([np.asarray(frame) for frame in frames]))
                 content.append({"type": "video", "video": frames})
                 w, h = frames[0].size
                 metadata.append(
@@ -127,14 +137,16 @@ class JointTextEncoderMLX:
         options: dict[str, Any] = {"cap_pixels_per_frame": False}
         if metadata:
             options.update(video_metadata=metadata, fps=QWEN_VIDEO_FPS)
-        inputs = processor.apply_chat_template(
-            [{"role": "user", "content": content}],
-            tokenize=True,
-            add_generation_prompt=False,
-            return_dict=True,
-            return_tensors="np",
-            processor_kwargs=options,
-        )
+        messages = [{"role": "user", "content": content}]
+        if mlx_video:
+            text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+            inputs = processor(text=text, images=images or None, videos=videos,
+                               video_metadata=metadata, fps=QWEN_VIDEO_FPS, return_tensors="np")
+        else:
+            inputs = processor.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=False, return_dict=True,
+                return_tensors="np", processor_kwargs=options,
+            )
 
         # Match upstream verbatim: tokenize "\n" and prompt separately after "User Prompt:".
         tokenizer = processor.tokenizer

@@ -9,7 +9,11 @@ Community License Agreement v1.0, Copyright © 2026 SANDAI PTE. LIMITED) and `NO
 
 | File | From | Changes |
 |---|---|---|
-| `engine/config.py`, `engine/compat.py`, `engine/model.py`, `engine/pipeline.py`, `engine/sequence.py`, `engine/ssd_store.py`, `engine/text_encoder.py`, `engine/vaes.py` | `code/magi2_mlx/` | upstream as published (relative imports unchanged); `engine/__init__.py` is Shuttrr's |
+| `engine/config.py`, `engine/compat.py`, `engine/pipeline.py`, `engine/sequence.py`, `engine/ssd_store.py` | `code/magi2_mlx/` | upstream as published (relative imports unchanged); `engine/__init__.py` is Shuttrr's |
+| `engine/model.py` | `code/magi2_mlx/model.py` | Shuttrr patch: invert the sorting permutation in the grouped MoE scatter path with one write per slot for batches of 4600+ elements (`inv_order[order] = arange`) instead of a second `mx.argsort`; identical indices, slightly faster. |
+| `engine/text_encoder.py` | `code/magi2_mlx/text_encoder.py` | Shuttrr patch: accept processors whose `visual.size` is absent (fall back to `min_pixels` / `max_pixels`), and support the MLX-video processor path (pass images/videos through `processor(...)` instead of `apply_chat_template(... tokenize=True)`). |
+| `engine/vaes.py` | `code/magi2_mlx/vaes.py` | Shuttrr patch: construct `Wan2_2_VAE` directly (avoiding the upstream factory's CUDA construction), use eager forwards on CPU, build the VAE lazily in `get_vae()`, route reference image/video encoding through the CPU latent cache, and fit reference frames under 848x480 (images 640x480, videos 512x288). |
+| `engine/ref_cache.py` | Shuttrr's own | Local exact cache for deterministic CPU reference encoding: 32 entries as `.npz` under `~/Library/Caches/Shuttrr/magi2-reference-v1`, keyed by fingerprint, shape, dtype and frame bytes; opt out with `MAGI2FULL_REF_CACHE=0`; corrupt entries are ignored and rewritten, writes are atomic. |
 | `engine/lora.py` | `code/magi2_mlx/lora.py` | Shuttrr patch: merges per-modality (3-D) LoRA tensors `A [M, r, in]` / `B [M, out, r]` into the `M` matrices of a GroupedLinear weight, and reads the rank from `A.shape[-2]`. The published file only handled 2-D A/B (rank `A.shape[0]`, weight shape `(B.shape[0], A.shape[1])`), so on the DMD2 6-step LoRA's `modality_gate_up_proj` / `modality_down_proj` tensors it raised "LoRA shape mismatch". |
 
 Not vendored: `cli.py` and `quantize.py` (download / quantization tooling).

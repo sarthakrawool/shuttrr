@@ -457,7 +457,12 @@ class MultiHeadMoE(nn.Module):
             if S >= 16:
                 flat = ids_h.reshape(-1)
                 order = mx.argsort(flat)
-                inv_order = mx.argsort(order)
+                # order is a permutation. Invert large batches with one unique write per slot.
+                if order.size >= 4600:
+                    inv_order = mx.zeros_like(order)
+                    inv_order[order] = mx.arange(order.size, dtype=order.dtype)
+                else:
+                    inv_order = mx.argsort(order)
                 rhs = flat[order]
                 xs = xh[order // K][:, None, :]
                 gu = mx.gather_qmm(

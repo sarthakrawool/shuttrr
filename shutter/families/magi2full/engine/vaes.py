@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from types import MethodType
 from typing import Optional
 
 import mlx.core as mx
@@ -51,6 +52,17 @@ def resizecrop(image: Image.Image, th: int, tw: int) -> Image.Image:
     return image.crop((left, top, (w + new_w) / 2, (h + new_h) / 2))
 
 
+def _fit_reference_frames(frames: np.ndarray, max_width: int, max_height: int) -> np.ndarray:
+    """Bound latent reference tokens while preserving the frame sequence."""
+    _, height, width, _ = frames.shape
+    scale = min(1.0, max_width / width, max_height / height)
+    if scale == 1.0:
+        return frames
+    size = (max(16, round(width * scale / 16) * 16), max(16, round(height * scale / 16) * 16))
+    return np.stack([np.asarray(Image.fromarray(frame).resize(size, Image.Resampling.LANCZOS))
+                     for frame in frames])
+
+
 def encode_media_conditions(
     *,
     wan_vae_path: str,
@@ -80,10 +92,43 @@ def encode_media_conditions(
     ref_audios: list[mx.array] = []
 
     if first_frame_path is not None or images or videos:
-        from inference.model.vae2_2 import get_vae2_2
+        from inference.model.vae2_2 import Wan2_2_VAE
 
         dev = _select_torch_device(prefer_mps=False)  # Wan2.2 CausalConv3d is safest in fp32 CPU on macOS
-        vae = get_vae2_2(wan_vae_path, dev, weight_dtype=torch.float32)
+        from .ref_cache import cached_encode
+        import inspect
+        import hashlib
+        vae = None
+        try:
+            with open(wan_vae_path, 'rb') as weights:
+                digest = hashlib.file_digest(weights, "sha256").hexdigest()
+            with open(inspect.getfile(Wan2_2_VAE), 'rb') as source:
+                code = hashlib.file_digest(source, "sha256").hexdigest()
+            fingerprint = (digest, code, torch.__version__, torch.get_num_threads(), str(dev))
+        except (OSError, TypeError, AttributeError):
+            fingerprint = None
+
+        def get_vae():
+            nonlocal vae
+            if vae is not None:
+                return vae
+            # The upstream factory constructs on CUDA before moving to its target device.
+            vae = Wan2_2_VAE(vae_pth=wan_vae_path, device=dev, dtype=torch.float32)
+            vae.to(dtype=torch.float32)
+            if dev.type == "cpu":
+                # Use eager forwards for the stateful causal-convolution cache on macOS.
+                for module in vae.vae.modules():
+                    eager_forward = getattr(module.forward, "_torchdynamo_orig_callable", None)
+                    if eager_forward is not None:
+                        module.forward = MethodType(eager_forward, module)
+            return vae
+
+        def reference(frames):
+            def encode():
+                val = torch.as_tensor(frames).to(dev).permute(3, 0, 1, 2).unsqueeze(0).float().div_(127.5).sub_(1.0)
+                return get_vae().encode(val)[0].cpu().numpy()
+            return mx.array(cached_encode(frames, fingerprint, encode))
+
         try:
             with torch.no_grad():
                 if first_frame_path is not None:
@@ -92,18 +137,20 @@ def encode_media_conditions(
                     )
                     pix = torch.from_numpy(np.asarray(img).astype(np.float32) / 255.0).permute(2, 0, 1)
                     pix = (2.0 * pix - 1.0).to(dev, torch.float32)
-                    lat = vae.encode(pix[None, :, None])[0].cpu().numpy()
+                    lat = get_vae().encode(pix[None, :, None])[0].cpu().numpy()
                     first_frame = mx.array(lat)
 
                 for p in images:
                     frames = prepare_reference_image(p)
-                    val = torch.as_tensor(frames).to(dev).permute(3, 0, 1, 2).unsqueeze(0).float().div_(127.5).sub_(1.0)
-                    ref_images.append(mx.array(vae.encode(val)[0].cpu().numpy()))
+                    if width * height <= 848 * 480:
+                        frames = _fit_reference_frames(frames, 640, 480)
+                    ref_images.append(reference(frames))
 
                 for p in videos:
                     frames = prepare_reference_video(p)
-                    val = torch.as_tensor(frames).to(dev).permute(3, 0, 1, 2).unsqueeze(0).float().div_(127.5).sub_(1.0)
-                    ref_videos.append(mx.array(vae.encode(val)[0].cpu().numpy()))
+                    if width * height <= 848 * 480:
+                        frames = _fit_reference_frames(frames, 512, 288)
+                    ref_videos.append(reference(frames))
         finally:
             del vae
             _cleanup_torch()
